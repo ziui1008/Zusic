@@ -47,7 +47,7 @@ jobs:
           }
           $item = Get-Item $exe
           Write-Host "Built $($item.FullName) ($($item.Length) bytes)"
-          & $exe --help
-          if ($LASTEXITCODE -ne 0) {
-            throw "Zusic.exe --help exited with code $LASTEXITCODE"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--help" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            throw "Zusic.exe --help exited with code $($proc.ExitCode)"
           }
