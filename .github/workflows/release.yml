@@ -54,8 +54,8 @@ jobs:
           }
           ffmpeg -version
 
-      - name: Run workspace test suite
-        run: cargo test --workspace
+      - name: Run workspace test suite (skip GPU OpenGL 2.0+ window smoke test on headless VM)
+        run: cargo test --workspace --all-targets -- --skip test_cli_withdraw_live_smoke_subprocess
 
       - name: Build release binary (Zusic.exe)
         run: cargo build --release -p zusic-gui
