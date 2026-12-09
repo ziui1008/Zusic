@@ -1,0 +1,22 @@
+[package]
+name = "zusic-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zusic-core.workspace = true
+zusic-net.workspace = true
+zusic-sources.workspace = true
+zusic-download.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

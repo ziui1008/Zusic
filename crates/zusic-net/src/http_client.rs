@@ -1,0 +1,467 @@
+//! Async HTTP client with 4-layer config merging, per-source cookie isolation, retries, TLS fallback, and cancellation.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use tokio_util::sync::CancellationToken;
+
+use zusic_core::{
+    merge_request_overrides, AppConfig, AppError, CookieInput, ErrorCode, RequestOverrides,
+    RequestPhase, ResolvedRequestOptions,
+};
+
+use crate::transport::{HttpTransport, ReqwestTransport, TransportRequest, TransportResponse};
+
+pub const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+const DESKTOP_USER_AGENTS: &[&str] = &[
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+];
+
+#[derive(Debug, Clone)]
+pub struct HttpRequestOptions {
+    pub source_id: Option<String>,
+    pub phase: RequestPhase,
+    pub base_headers: BTreeMap<String, String>,
+    pub base_cookies: Option<CookieInput>,
+    pub base_proxies: BTreeMap<String, String>,
+    pub request_overrides: Option<RequestOverrides>,
+    pub body: Option<Vec<u8>>,
+    pub allow_redirects: bool,
+    pub stream: bool,
+    pub raise_for_status: bool,
+    pub tls_fallback: bool,
+    pub max_retries: Option<usize>,
+    pub use_impersonate: Option<bool>,
+}
+
+impl Default for HttpRequestOptions {
+    fn default() -> Self {
+        Self {
+            source_id: None,
+            phase: RequestPhase::Search,
+            base_headers: BTreeMap::new(),
+            base_cookies: None,
+            base_proxies: BTreeMap::new(),
+            request_overrides: None,
+            body: None,
+            allow_redirects: true,
+            stream: false,
+            raise_for_status: true,
+            tls_fallback: false,
+            max_retries: None,
+            use_impersonate: None,
+        }
+    }
+}
+
+pub struct HttpClient {
+    config: RwLock<AppConfig>,
+    transport: Arc<dyn HttpTransport>,
+    #[cfg(feature = "tls-impersonate")]
+    impersonate_transport: Option<Arc<dyn HttpTransport>>,
+    cookie_jars: Mutex<HashMap<(String, bool), BTreeMap<String, String>>>,
+    warned_missing_impersonate: AtomicBool,
+}
+
+impl HttpClient {
+    pub fn new(config: AppConfig) -> Self {
+        Self {
+            config: RwLock::new(config),
+            transport: Arc::new(ReqwestTransport::new()),
+            #[cfg(feature = "tls-impersonate")]
+            impersonate_transport: Some(Arc::new(crate::transport::WreqImpersonateTransport)),
+            cookie_jars: Mutex::new(HashMap::new()),
+            warned_missing_impersonate: AtomicBool::new(false),
+        }
+    }
+
+    pub fn with_transport(config: AppConfig, transport: Arc<dyn HttpTransport>) -> Self {
+        Self {
+            config: RwLock::new(config),
+            transport,
+            #[cfg(feature = "tls-impersonate")]
+            impersonate_transport: None,
+            cookie_jars: Mutex::new(HashMap::new()),
+            warned_missing_impersonate: AtomicBool::new(false),
+        }
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn update_config(&self, config: AppConfig) {
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        *guard = config;
+    }
+
+    pub fn renew_session(&self, source_id: Option<&str>) {
+        let mut jars = self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
+        match source_id {
+            Some(sid) => {
+                let scope = if sid.is_empty() { "_global" } else { sid };
+                jars.retain(|(s, _), _| s != scope);
+            }
+            None => {
+                jars.clear();
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        self.renew_session(None);
+    }
+
+    pub fn jar_count(&self) -> usize {
+        self.cookie_jars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn random_user_agent() -> &'static str {
+        let idx = fastrand::usize(..DESKTOP_USER_AGENTS.len());
+        DESKTOP_USER_AGENTS[idx]
+    }
+
+    fn should_use_impersonate(&self, cfg: &AppConfig, phase: RequestPhase, explicit: Option<bool>) -> bool {
+        let requested = explicit.unwrap_or_else(|| cfg.enable_tls_impersonate(phase));
+        if !requested {
+            return false;
+        }
+        #[cfg(feature = "tls-impersonate")]
+        {
+            self.impersonate_transport.is_some()
+        }
+        #[cfg(not(feature = "tls-impersonate"))]
+        {
+            if !self
+                .warned_missing_impersonate
+                .swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "TLS impersonation (curl_cffi/wreq) requested in config, but zusic-net was compiled without `tls-impersonate`; falling back gracefully to ReqwestTransport."
+                );
+            }
+            false
+        }
+    }
+
+    pub fn build_request_options(&self, opts: &HttpRequestOptions) -> ResolvedRequestOptions {
+        let cfg = self.config();
+        let mut default_headers = BTreeMap::new();
+        default_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        for (k, v) in &opts.base_headers {
+            default_headers.insert(k.clone(), v.clone());
+        }
+
+        let mut merged = merge_request_overrides(
+            Some(&cfg),
+            opts.source_id.as_deref(),
+            opts.phase,
+            Some(&default_headers),
+            opts.base_cookies.as_ref(),
+            Some(&opts.base_proxies),
+            opts.request_overrides.as_ref(),
+        );
+
+        let has_explicit_ua = opts.request_overrides.as_ref().is_some_and(|ro| {
+            ro.headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("user-agent"))
+        });
+        if cfg.random_update_ua && !has_explicit_ua {
+            merged
+                .headers
+                .retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
+            merged
+                .headers
+                .insert("User-Agent".to_string(), Self::random_user_agent().to_string());
+        }
+
+        merged
+    }
+
+    fn is_tls_error(err: &AppError) -> bool {
+        let msg = err.message.to_ascii_lowercase();
+        msg.contains("tls")
+            || msg.contains("ssl")
+            || msg.contains("certificate")
+            || msg.contains("handshake")
+    }
+
+    fn scope_key(source_id: Option<&str>, use_impersonate: bool) -> (String, bool) {
+        let scope = source_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or("_global")
+            .to_string();
+        (scope, use_impersonate)
+    }
+
+    fn select_transport(&self, use_impersonate: bool) -> Arc<dyn HttpTransport> {
+        #[cfg(feature = "tls-impersonate")]
+        if use_impersonate {
+            if let Some(ref t) = self.impersonate_transport {
+                return Arc::clone(t);
+            }
+        }
+        let _ = use_impersonate;
+        Arc::clone(&self.transport)
+    }
+
+    pub async fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        opts: HttpRequestOptions,
+        cancel: CancellationToken,
+    ) -> Result<TransportResponse, AppError> {
+        let source_ref = opts.source_id.as_deref();
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("HTTP request cancelled.", source_ref));
+        }
+
+        let cfg = self.config();
+        let attempts = opts.max_retries.unwrap_or(cfg.max_retries).max(1);
+        let use_imp = self.should_use_impersonate(&cfg, opts.phase, opts.use_impersonate);
+        let transport = self.select_transport(use_imp);
+        let jar_key = Self::scope_key(source_ref, use_imp);
+
+        let mut last_err: Option<AppError> = None;
+
+        for attempt in 0..attempts {
+            if cancel.is_cancelled() {
+                return Err(AppError::cancelled("HTTP request cancelled.", source_ref));
+            }
+            let current_cfg = self.config();
+            let merged = self.build_request_options(&opts);
+
+            let mut effective_cookies = if current_cfg.maintain_session {
+                let jars = self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
+                jars.get(&jar_key).cloned().unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            for (k, v) in merged.cookies {
+                effective_cookies.insert(k, v);
+            }
+
+            let req = TransportRequest {
+                method: method.clone(),
+                url: url.to_string(),
+                headers: merged.headers,
+                cookies: effective_cookies,
+                proxies: merged.proxies,
+                body: opts.body.clone(),
+                timeout_connect_s: merged.timeout_connect_s,
+                timeout_read_s: merged.timeout_read_s,
+                verify_tls: merged.verify,
+                allow_redirects: opts.allow_redirects,
+                stream: opts.stream,
+            };
+
+            let res = transport.send(req.clone(), cancel.clone()).await;
+            match res {
+                Ok(resp) => {
+                    if current_cfg.maintain_session && !resp.set_cookies.is_empty() {
+                        let mut jars = self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = jars.entry(jar_key.clone()).or_default();
+                        for (k, v) in &resp.set_cookies {
+                            entry.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if opts.raise_for_status && resp.status_code >= 400 {
+                        let err = AppError::with_source(
+                            ErrorCode::NetworkError,
+                            format!("HTTP {} for {}", resp.status_code, resp.url),
+                            source_ref,
+                        );
+                        last_err = Some(err);
+                    } else {
+                        return Ok(resp);
+                    }
+                }
+                Err(err) => {
+                    if err.code == ErrorCode::Cancelled {
+                        return Err(AppError::cancelled(err.message, source_ref));
+                    }
+                    if opts.tls_fallback && req.verify_tls && Self::is_tls_error(&err) {
+                        if cancel.is_cancelled() {
+                            return Err(AppError::cancelled("HTTP request cancelled.", source_ref));
+                        }
+                        let mut insecure_req = req;
+                        insecure_req.verify_tls = false;
+                        match transport.send(insecure_req, cancel.clone()).await {
+                            Ok(resp) => {
+                                if current_cfg.maintain_session && !resp.set_cookies.is_empty() {
+                                    let mut jars =
+                                        self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
+                                    let entry = jars.entry(jar_key.clone()).or_default();
+                                    for (k, v) in &resp.set_cookies {
+                                        entry.insert(k.clone(), v.clone());
+                                    }
+                                }
+                                if opts.raise_for_status && resp.status_code >= 400 {
+                                    last_err = Some(AppError::with_source(
+                                        ErrorCode::NetworkError,
+                                        format!("HTTP {} for {}", resp.status_code, resp.url),
+                                        source_ref,
+                                    ));
+                                } else {
+                                    return Ok(resp);
+                                }
+                            }
+                            Err(fallback_err) => {
+                                if fallback_err.code == ErrorCode::Cancelled {
+                                    return Err(AppError::cancelled(
+                                        fallback_err.message,
+                                        source_ref,
+                                    ));
+                                }
+                                last_err = Some(fallback_err);
+                            }
+                        }
+                    } else {
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            tracing::debug!(
+                "HttpClient.{} failed (attempt {}/{}) for {}",
+                method,
+                attempt + 1,
+                attempts,
+                url
+            );
+        }
+
+        let msg = last_err
+            .as_ref()
+            .map(|e| e.message.as_str())
+            .unwrap_or("unknown error");
+        Err(AppError::with_source(
+            ErrorCode::NetworkError,
+            format!("HTTP {} failed for {}: {}", method, url, msg),
+            source_ref,
+        ))
+    }
+
+    pub async fn get(
+        &self,
+        url: &str,
+        opts: HttpRequestOptions,
+        cancel: CancellationToken,
+    ) -> Result<TransportResponse, AppError> {
+        self.request(reqwest::Method::GET, url, opts, cancel).await
+    }
+
+    pub async fn post(
+        &self,
+        url: &str,
+        opts: HttpRequestOptions,
+        cancel: CancellationToken,
+    ) -> Result<TransportResponse, AppError> {
+        self.request(reqwest::Method::POST, url, opts, cancel).await
+    }
+
+    pub async fn head(
+        &self,
+        url: &str,
+        opts: HttpRequestOptions,
+        cancel: CancellationToken,
+    ) -> Result<TransportResponse, AppError> {
+        self.request(reqwest::Method::HEAD, url, opts, cancel).await
+    }
+
+    pub async fn get_stream(
+        &self,
+        url: &str,
+        mut opts: HttpRequestOptions,
+        cancel: CancellationToken,
+    ) -> Result<TransportResponse, AppError> {
+        opts.stream = true;
+        self.request(reqwest::Method::GET, url, opts, cancel).await
+    }
+
+    pub async fn resolve_redirect_url(
+        &self,
+        url: &str,
+        source_id: Option<&str>,
+        phase: RequestPhase,
+        request_overrides: Option<RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<String, AppError> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let normalized = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Redirect resolution cancelled", source_id));
+        }
+
+        let head_opts = HttpRequestOptions {
+            source_id: source_id.map(str::to_string),
+            phase,
+            request_overrides: request_overrides.clone(),
+            allow_redirects: true,
+            raise_for_status: false,
+            max_retries: Some(1),
+            ..Default::default()
+        };
+
+        match self
+            .request(reqwest::Method::HEAD, &normalized, head_opts, cancel.clone())
+            .await
+        {
+            Ok(resp) => {
+                if (200..400).contains(&resp.status_code) && !resp.url.is_empty() {
+                    return Ok(resp.url);
+                }
+            }
+            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+            Err(_) => {}
+        }
+
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Redirect resolution cancelled", source_id));
+        }
+
+        let get_opts = HttpRequestOptions {
+            source_id: source_id.map(str::to_string),
+            phase,
+            request_overrides,
+            allow_redirects: true,
+            stream: true,
+            raise_for_status: false,
+            max_retries: Some(1),
+            ..Default::default()
+        };
+
+        match self
+            .request(reqwest::Method::GET, &normalized, get_opts, cancel)
+            .await
+        {
+            Ok(resp) => Ok(if resp.url.is_empty() {
+                normalized
+            } else {
+                resp.url
+            }),
+            Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+            Err(_) => Ok(normalized),
+        }
+    }
+}

@@ -1,0 +1,51 @@
+{
+  "secret_key_song": "ylzsxkwm",
+  "secret_key_lyric": "yeelion",
+  "encrypt_query": [
+    {
+      "name": "short",
+      "query": "short=1",
+      "expected_base64": "9slZbnqyCF0="
+    },
+    {
+      "name": "exact8ch",
+      "query": "exact8ch",
+      "expected_base64": "S5qmh8iRk2pqY0iIU+Qd0Q=="
+    },
+    {
+      "name": "convert_url2",
+      "query": "user=0&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format=flac&rid=123456",
+      "expected_base64": "3HxQnWXTNdQ6RbicYxLOyHAu64fVpKoBz43BshH4RFaGBPBi+8dZdGuvz4Hu9TAfA75CH9prKR/wLP/IiYIvJoWxgCvU/gETNIqiGvqcuuscRcbgESVmpm7oNjCqzuWEy03cbXspfYmceIkSyGW+ox09/uyZ254l"
+    }
+  ],
+  "build_lyrics_params": [
+    {
+      "music_id": "7654321",
+      "is_get_lyricx": true,
+      "expected_base64": "DBYAHlReXEpRUEAeCgxVEgAORRgLG0MXCRgaCwoRAB5UAwEaBAkEBhwaXxcAHVReSAsMAVEkOj0wJjpbX1paSldUSgUdDQFYVA=="
+    },
+    {
+      "music_id": "7654321",
+      "is_get_lyricx": false,
+      "expected_base64": "DBYAHlReXEpRUEAeCgxVEgAORRgLG0MXCRgaCwoRAB5UAwEaBAkEBhwaXxcAHVReSAsMAVEkOj0wJjpbX1paSldU"
+    }
+  ],
+  "decode_lyrics": [
+    {
+      "name": "lyricx_true",
+      "is_get_lyricx": true,
+      "payload_base64": "dHA9Y29udGVudA0KDQp4nA2NQQvCIBxHP1CHNqqVxxUzFA2c20/bLUhxzWrEiD5+/9vjHd4TGUDOwTQEHYcvpCBjP+9kLQcMT9FPYR4df1z4TvoS97ZkwXZp8A1ir/di2Yb1tzqx2/mwcWC9xVF5nqMuKISfvz7NSE3nkGtaQAPRTAspZWZIRVA7arbV6vUHg3MvNA==",
+      "expected_text": "[00:01.000]<0,100>晴<100,100>天\r\n[00:01.000]<0,0>翻译中文\r\n[00:05.000]<0,0>\r\n[00:06.500]<0,200>故<200,200>事"
+    },
+    {
+      "name": "lyricx_false",
+      "is_get_lyricx": false,
+      "payload_base64": "dHA9Y29udGVudA0KDQp4nIs2MLAyMNQzMDCItTHQMTQwsDv+3AZIgZln3vByRaMoMLDbvvbS62sXzh2BypgiZKAiZnqmEBEjoAk7T9kAKTDz1CEAlm8fUw==",
+      "expected_text": "[00:01.000]<0,100>晴<100,100>天\r\n[00:01.000]<0,0>翻译中文\r\n[00:05.000]<0,0>\r\n[00:06.500]<0,200>故<200,200>事"
+    }
+  ],
+  "convert_raw_lrc": {
+    "raw_lrc": "[00:01.000]<0,100>晴<100,100>天\r\n[00:01.000]<0,0>翻译中文\r\n[00:05.000]<0,0>\r\n[00:06.500]<0,200>故<200,200>事",
+    "expected": "[00:01.000]晴天\n[00:01.000]翻译中文\n[00:06.500]故事"
+  }
+}

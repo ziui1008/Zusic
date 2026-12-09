@@ -1,0 +1,28 @@
+# Build outputs & binaries
+/target/
+/dist/
+*.exe
+*.dll
+*.pdb
+*.msi
+*.lnk
+
+# Local machine Cargo target-dir override (contains local path)
+.cargo/config.toml
+
+# Logs, runtime configs, cookies & secrets
+*.log
+logs/
+config.json
+*.config.json
+cookies.txt
+*cookies*.json
+.env
+.env.*
+
+# Temp, backup & OS files
+*.part
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db

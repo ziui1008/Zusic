@@ -1,0 +1,81 @@
+{
+  "migu_decrypt_resp": {
+    "raw_base64": "q80BWmszQYaEgC0wLxIHRxsJQxohOhIZQmhDSAxUCjfNloLberAAQ0A9b1eDUflRC1Q1Wmtva0xLZv8TCjxSiVt+ZTAfQEF7jklwbnBdR4NQB3ZZbD1fYEBvCz9We003ZIs=",
+    "expected_json": {
+      "code": "000000",
+      "info": "成功",
+      "data": {
+        "playUrl": "https://cdn.example.com/migu.flac"
+      }
+    }
+  },
+  "qianqian_sign": {
+    "params": {
+      "word": "晴天",
+      "type": "1",
+      "pageNo": "1",
+      "pageSize": "5",
+      "appid": "16073360"
+    },
+    "timestamp": "1700000000",
+    "secret": "0b50b02fd0d73a9c4c8c3a781c30845f",
+    "expected_params": {
+      "word": "晴天",
+      "type": "1",
+      "pageNo": "1",
+      "pageSize": "5",
+      "appid": "16073360",
+      "timestamp": "1700000000",
+      "sign": "de6414262e0ab0f06f51f1c2169843de"
+    }
+  },
+  "ximalaya": {
+    "base62": [
+      {
+        "num": 0,
+        "expected": "00000000"
+      },
+      {
+        "num": 1700000000123,
+        "expected": "0tVCOKIH"
+      }
+    ],
+    "get_xm_sign": {
+      "now_ms": 1700000000123,
+      "random_hex": "11223344aabb",
+      "expected_sign": "&&WNTFgtydBddQrHjzPkr1axvwRl2_LRZjnWOeNw1mier_LHdbMYM4QUbbKVkcCU0C_2"
+    },
+    "decrypt_play_url": {
+      "encrypted_url": "cJUKT1qYe9q6rv8a2igUe_w5Hu-kiQZ4LAqX2V71CDLhiiy_cy_72pixHwfbZRKhnG2AccOcIOGtu3tR5exVMDEyMzQ1Njc4OWFiY2RlZg",
+      "expected_url": "https://audiopay.cos.xmcdn.com/download/123456/track_晴天.m4a"
+    }
+  },
+  "netease_znnu": {
+    "hmac_secret": "a09d0f3700a279584e1515354fbe08a7ee1c617f919543142fa625b82f1b5ad0",
+    "timestamp": 1700000000,
+    "domain": "music.znnu.com",
+    "params": {
+      "act": "song",
+      "id": "186016",
+      "level": "lossless",
+      "rawInput": "https://music.163.com/#/song?id=186016",
+      "ip": "1.2.3.4"
+    },
+    "expected_signature": "414a4d2d6cc848a6b99ab880d53a220a667a8e47c7bd3778f8a45b827df1fbcf",
+    "aes_gcm": {
+      "key_base64": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      "iv_base64": "MTIzNDU2Nzg5MDEy",
+      "ciphertext_base64": "8ni8gcpaCnw763WVddUsvPWOh1xdhHn9NzFh20kCyl5330PliILV4QM3mRs1Ztv8kh8zVMA7vjezE7Zx1zmNwuXjuJYlgEIrMsQ/LRpAqqE=",
+      "tag_base64": "7fFImwnJNglWG4HuV3lGuQ==",
+      "expected_plaintext": "{\"url\":\"https://cdn.example.com/znnu.flac\",\"name\":\"晴天\",\"artist\":\"周杰伦\"}"
+    }
+  },
+  "qqovo": {
+    "api_sign_key": "test-api-sign-key-123",
+    "url": "https://qqovo.top/api/meting?server=tencent&type=url&id=0039MnYb0qxYhV&quality=lossless",
+    "timestamp": "1700000000",
+    "nonce": "11111111-2222-3333-4444-555555555555",
+    "expected_payload": "GET\n/api/meting\nid=0039MnYb0qxYhV&quality=lossless&server=tencent&type=url\n\n1700000000\n11111111-2222-3333-4444-555555555555",
+    "expected_signature": "-_qIHxRYmTDv6AHKbqdi5vj0r2DGvj3PZwTrQQTJvsU"
+  }
+}

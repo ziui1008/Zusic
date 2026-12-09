@@ -1,0 +1,33 @@
+[package]
+name = "zusic-net"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+tls-impersonate = ["dep:wreq"]
+
+[dependencies]
+zusic-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+reqwest.workspace = true
+wreq = { version = "6.0.0-rc.31", optional = true }
+infer.workspace = true
+mime_guess.workspace = true
+scraper.workspace = true
+html-escape.workspace = true
+encoding_rs.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+fastrand.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,1904 @@
+//! NetEase Cloud Music adapter matching `musicdl 2.14.2`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde_json::{json, Value};
+use sha2::Sha256;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use zusic_core::{
+    is_valid_audio_ext, normalize_ext, AppError, AudioProbeResult, ErrorCode, PlaylistResult,
+    RequestOverrides, RequestPhase, SongInfo,
+};
+use zusic_net::{
+    byte2mb, clean_lrc, extract_duration_seconds_from_lrc, host_matches_suffix, legalize_string,
+    obtain_hostname, resp2json, safe_extract_from_dict, HttpRequestOptions, DEFAULT_USER_AGENT,
+    NETEASE_MUSIC_HOSTS,
+};
+
+use crate::base::{
+    build_song_info, encode_form_pairs, json_as_f64, json_as_string, AdapterContext,
+    BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+};
+use crate::crypto_netease::{EapiCryptoUtils, DEFAULT_COOKIES, MUSIC_QUALITIES};
+use crate::third_party::{fetch_lzmhhh, parse_duration_text_to_seconds};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const NON_PLAYLIST_SEGMENTS: &[&str] = &[
+    "song", "album", "artist", "mv", "dj", "program", "radio", "user",
+];
+
+static RE_OUTER_URL: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^https://music\.163\.com/song/media/outer/url\?id=").unwrap());
+
+/// Compute HMAC-SHA256 signature for `music.znnu.com`.
+pub fn znnu_sign_params(
+    hmac_secret: &[u8],
+    params: &BTreeMap<String, String>,
+    ts: i64,
+    domain: &str,
+) -> String {
+    let mut msg = format!("{ts}{domain}");
+    for (k, v) in params {
+        if !matches!(
+            k.as_str(),
+            "signature" | "timestamp" | "domain" | "ver"
+        ) {
+            msg.push_str(k);
+            msg.push('=');
+            msg.push_str(v);
+        }
+    }
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(hmac_secret).expect("HMAC accepts any key length");
+    mac.update(msg.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Decrypt AES-GCM payload returned by `music.znnu.com`.
+pub fn znnu_aes_gcm_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    if iv.len() != 12 {
+        return Err(AppError::new(
+            ErrorCode::ParseFailed,
+            "Invalid AES-GCM IV length",
+        ));
+    }
+    let mut combined = Vec::with_capacity(ciphertext.len() + tag.len());
+    combined.extend_from_slice(ciphertext);
+    combined.extend_from_slice(tag);
+    let nonce = Nonce::from_slice(iv);
+
+    match key.len() {
+        16 => {
+            let cipher = Aes128Gcm::new_from_slice(key).map_err(|e| {
+                AppError::new(ErrorCode::ParseFailed, format!("Invalid AES-128 key: {e}"))
+            })?;
+            cipher.decrypt(nonce, combined.as_slice()).map_err(|e| {
+                AppError::new(ErrorCode::ParseFailed, format!("AES-GCM decrypt failed: {e}"))
+            })
+        }
+        32 => {
+            let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| {
+                AppError::new(ErrorCode::ParseFailed, format!("Invalid AES-256 key: {e}"))
+            })?;
+            cipher.decrypt(nonce, combined.as_slice()).map_err(|e| {
+                AppError::new(ErrorCode::ParseFailed, format!("AES-GCM decrypt failed: {e}"))
+            })
+        }
+        _ => Err(AppError::new(
+            ErrorCode::ParseFailed,
+            "Unsupported AES-GCM key length",
+        )),
+    }
+}
+
+fn guess_ext_from_bytes(data: &[u8]) -> String {
+    if data.is_empty() {
+        return "mp3".to_string();
+    }
+    if let Some(kind) = infer::get(data) {
+        if let Some(ext) = normalize_ext(Some(kind.extension())) {
+            if is_valid_audio_ext(Some(&ext)) {
+                return ext;
+            }
+        }
+    }
+    "mp3".to_string()
+}
+
+pub struct NeteaseAdapter {
+    metadata: SourceMetadata,
+    pub helper: BaseAdapterHelper,
+}
+
+impl Default for NeteaseAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NeteaseAdapter {
+    pub fn new() -> Self {
+        let metadata = SourceMetadata {
+            source_id: "NeteaseMusicClient".to_string(),
+            display_name: "NetEase Cloud Music".to_string(),
+            supports_search: true,
+            supports_playlist: true,
+            supports_episodes: false,
+            default_search_size: 5,
+            default_threads: 5,
+        };
+        let mut helper = BaseAdapterHelper::new(&metadata.source_id);
+        helper
+            .default_search_headers
+            .insert("Referer".to_string(), "https://music.163.com/".to_string());
+        helper
+            .default_parse_headers
+            .insert("Referer".to_string(), "https://music.163.com/".to_string());
+        helper.default_download_headers.clear();
+        helper.default_search_cookies = DEFAULT_COOKIES.clone();
+        helper.default_parse_cookies = DEFAULT_COOKIES.clone();
+        helper.default_download_cookies = DEFAULT_COOKIES.clone();
+        Self { metadata, helper }
+    }
+
+    pub fn third_party_allowed(
+        &self,
+        ctx: &AdapterContext,
+        phase: RequestPhase,
+        request_overrides: Option<&RequestOverrides>,
+    ) -> bool {
+        let user_cookies = self.helper.get_user_cookies(ctx, phase, request_overrides);
+        user_cookies.is_empty() || user_cookies == *DEFAULT_COOKIES
+    }
+
+    fn construct_search_pages(
+        &self,
+        keyword: &str,
+        rule: &BTreeMap<String, Value>,
+        limit: usize,
+        page_size: usize,
+    ) -> Vec<Value> {
+        let mut pages = Vec::new();
+        let mut count = 0usize;
+        while limit > count {
+            let mut obj = serde_json::Map::new();
+            obj.insert("s".to_string(), json!(keyword));
+            obj.insert("type".to_string(), json!(1));
+            obj.insert("limit".to_string(), json!(page_size));
+            obj.insert("offset".to_string(), json!((count / page_size) * page_size));
+            for (k, v) in rule {
+                obj.insert(k.clone(), v.clone());
+            }
+            obj.insert("limit".to_string(), json!(page_size));
+            obj.insert("offset".to_string(), json!((count / page_size) * page_size));
+            pages.push(Value::Object(obj));
+            count += page_size;
+        }
+        pages
+    }
+
+    async fn get_song_meta_info(
+        &self,
+        ctx: &AdapterContext,
+        song_id: &str,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, AppError> {
+        self.helper.check_cancelled(cancel)?;
+        let c_val = format!("[{{\"id\":{song_id},\"v\":0}}]");
+        let body = encode_form_pairs([("c", c_val.as_str())]).into_bytes();
+        let mut extra_headers = BTreeMap::new();
+        extra_headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+        match self
+            .helper
+            .post(
+                ctx,
+                "https://interface3.music.163.com/api/v3/song/detail",
+                RequestPhase::Parse,
+                Some(&extra_headers),
+                None,
+                request_overrides,
+                Some(body),
+                cancel,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let json_val = resp2json(&resp.bytes().await?);
+                Ok(safe_extract_from_dict(&json_val, &["songs", "0"])
+                    .cloned()
+                    .unwrap_or_else(|| json!({})))
+            }
+            Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+            Err(_) => Ok(json!({})),
+        }
+    }
+
+    async fn ensure_song_meta(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, AppError> {
+        if json_as_string(search_result.get("name")).is_some() {
+            return Ok(search_result.clone());
+        }
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(search_result.clone());
+        };
+        let meta = self
+            .get_song_meta_info(ctx, &song_id, request_overrides, cancel)
+            .await?;
+        let Some(meta_obj) = meta.as_object() else {
+            return Ok(search_result.clone());
+        };
+        let mut merged = search_result.as_object().cloned().unwrap_or_default();
+        for (k, v) in meta_obj {
+            let missing = match merged.get(k) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) if s.is_empty() => true,
+                Some(Value::Array(a)) if a.is_empty() => true,
+                _ => false,
+            };
+            if missing {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Value::Object(merged))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_song_from_meta(
+        &self,
+        search_result: &Value,
+        download_result: Value,
+        probe: AudioProbeResult,
+        song_id: &str,
+        quality: &str,
+        duration_s_override: Option<u64>,
+        lyric: Option<String>,
+        song_name_override: Option<String>,
+        singers_override: Option<String>,
+        album_override: Option<String>,
+        cover_url_override: Option<String>,
+        downloaded_contents: Option<Vec<u8>>,
+    ) -> SongInfo {
+        let duration_s = duration_s_override.unwrap_or_else(|| {
+            json_as_f64(search_result.get("dt"))
+                .map(|ms| (ms / 1000.0) as u64)
+                .unwrap_or(0)
+        });
+        let song_name = song_name_override
+            .or_else(|| json_as_string(search_result.get("name")));
+        let singers = singers_override.or_else(|| {
+            search_result
+                .get("ar")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| json_as_string(s.get("name")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+        });
+        let album = album_override.or_else(|| {
+            json_as_string(safe_extract_from_dict(search_result, &["al", "name"]))
+        });
+        let cover_url = cover_url_override.or_else(|| {
+            json_as_string(safe_extract_from_dict(search_result, &["al", "picUrl"]))
+        });
+
+        build_song_info(
+            &self.metadata.source_id,
+            json!({
+                "search": search_result,
+                "download": download_result,
+                "lyric": {},
+                "quality": quality,
+            }),
+            song_name.as_deref(),
+            singers.as_deref(),
+            album.as_deref(),
+            probe,
+            song_id,
+            duration_s,
+            lyric,
+            cover_url,
+            downloaded_contents,
+        )
+    }
+
+    fn apply_lossless_guard(&self, song: SongInfo) -> SongInfo {
+        if song.with_valid_download_url()
+            && BaseAdapterHelper::is_below_320kbps(
+                song.file_size_bytes.unwrap_or(0),
+                song.duration_s.unwrap_or(0) as f64,
+            )
+        {
+            return SongInfo {
+                source: Some(self.metadata.source_id.clone()),
+                raw_data: json!({"quality": MUSIC_QUALITIES.last().copied().unwrap_or("standard")}),
+                ..Default::default()
+            };
+        }
+        song
+    }
+
+    fn empty_song(&self) -> SongInfo {
+        SongInfo {
+            source: Some(self.metadata.source_id.clone()),
+            raw_data: json!({"quality": MUSIC_QUALITIES.last().copied().unwrap_or("standard")}),
+            ..Default::default()
+        }
+    }
+
+    async fn parse_with_xiaoqin_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("Accept".to_string(), "*/*".to_string());
+        headers.insert("Origin".to_string(), "https://wyapi.toubiec.cn".to_string());
+        headers.insert("Referer".to_string(), "https://wyapi.toubiec.cn/".to_string());
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+
+        self.helper.check_cancelled(cancel)?;
+        let ts_ms = chrono::Utc::now().timestamp_millis();
+        let ip_resp = ctx
+            .http_client
+            .post(
+                "https://nextmusic.toubiec.cn/api/ip",
+                HttpRequestOptions {
+                    source_id: Some(self.metadata.source_id.clone()),
+                    phase: RequestPhase::Parse,
+                    base_headers: headers.clone(),
+                    request_overrides: request_overrides.cloned(),
+                    body: Some(serde_json::to_vec(&json!({"timestamp": ts_ms})).unwrap()),
+                    tls_fallback: true,
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await?;
+        let ip_json = resp2json(&ip_resp.bytes().await?);
+        let ip_address =
+            json_as_string(safe_extract_from_dict(&ip_json, &["data", "ip"])).unwrap_or_default();
+
+        let mut song_info = self.empty_song();
+        for &music_quality in MUSIC_QUALITIES {
+            self.helper.check_cancelled(cancel)?;
+            let payload = json!({
+                "id": song_id,
+                "level": music_quality,
+                "timestamp": chrono::Utc::now().timestamp_millis(),
+                "ip": ip_address,
+            });
+            let body = serde_json::to_vec(&payload).unwrap();
+            let mut url_resp = match ctx
+                .http_client
+                .post(
+                    "https://nextmusic.toubiec.cn/api/getSongUrl",
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: headers.clone(),
+                        request_overrides: request_overrides.cloned(),
+                        body: Some(body.clone()),
+                        tls_fallback: true,
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(r) => Some(resp2json(&r.bytes().await?)),
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => None,
+            };
+
+            let matched_level = url_resp
+                .as_ref()
+                .and_then(|v| json_as_string(safe_extract_from_dict(v, &["data", "url"])))
+                .as_deref()
+                == Some(music_quality);
+            if !matched_level {
+                if let Ok(r) = ctx
+                    .http_client
+                    .post(
+                        "https://nextmusic.toubiec.cn/api/getMusicUrl",
+                        HttpRequestOptions {
+                            source_id: Some(self.metadata.source_id.clone()),
+                            phase: RequestPhase::Parse,
+                            base_headers: headers.clone(),
+                            request_overrides: request_overrides.cloned(),
+                            body: Some(body),
+                            tls_fallback: true,
+                            ..Default::default()
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    url_resp = Some(resp2json(&r.bytes().await?));
+                }
+            }
+
+            let mut download_result = url_resp.unwrap_or_else(|| json!({}));
+            let Some(dl_url) =
+                json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
+                    .filter(|u| u.starts_with("http"))
+            else {
+                break;
+            };
+
+            let info_body = serde_json::to_vec(&json!({
+                "id": song_id,
+                "timestamp": chrono::Utc::now().timestamp_millis(),
+                "ip": ip_address,
+            }))
+            .unwrap();
+            let info_resp = ctx
+                .http_client
+                .post(
+                    "https://nextmusic.toubiec.cn/api/getSongInfo",
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: headers.clone(),
+                        request_overrides: request_overrides.cloned(),
+                        body: Some(info_body),
+                        tls_fallback: true,
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await?;
+            let info_json = resp2json(&info_resp.bytes().await?);
+            if let Some(obj) = download_result.as_object_mut() {
+                obj.insert("song_info".to_string(), info_json);
+            }
+            let probe = self
+                .helper
+                .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+                .await?;
+            let dur_str = json_as_string(safe_extract_from_dict(
+                &download_result,
+                &["song_info", "data", "duration"],
+            ))
+            .unwrap_or_default();
+            let dur_s = parse_duration_text_to_seconds(&dur_str);
+            song_info = self.build_song_from_meta(
+                search_result,
+                download_result.clone(),
+                probe,
+                &song_id,
+                music_quality,
+                Some(dur_s),
+                None,
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["song_info", "data", "name"],
+                )),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["song_info", "data", "singer"],
+                ))
+                .map(|s| s.replace('/', ",")),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["song_info", "data", "album"],
+                )),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["song_info", "data", "picimg"],
+                )),
+                None,
+            );
+            if BaseAdapterHelper::is_valid_song(&song_info) {
+                break;
+            }
+        }
+        song_info = self.apply_lossless_guard(song_info);
+        if !BaseAdapterHelper::is_valid_song(&song_info) {
+            return Ok(song_info);
+        }
+
+        if let Ok(lrc_resp) = ctx
+            .http_client
+            .post(
+                "https://nextmusic.toubiec.cn/api/getSongLyric",
+                HttpRequestOptions {
+                    source_id: Some(self.metadata.source_id.clone()),
+                    phase: RequestPhase::Parse,
+                    base_headers: headers,
+                    request_overrides: request_overrides.cloned(),
+                    body: Some(
+                        serde_json::to_vec(&json!({
+                            "id": song_id,
+                            "timestamp": chrono::Utc::now().timestamp_millis(),
+                            "ip": ip_address,
+                        }))
+                        .unwrap(),
+                    ),
+                    tls_fallback: true,
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await
+        {
+            let lrc_json = resp2json(&lrc_resp.bytes().await?);
+            let lrc_txt = clean_lrc(
+                json_as_string(safe_extract_from_dict(&lrc_json, &["data", "lrc"])).as_deref(),
+            );
+            if let Some(obj) = song_info.raw_data.as_object_mut() {
+                obj.insert("lyric".to_string(), lrc_json);
+            }
+            if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                song_info.lyric = Some(lrc_txt);
+            }
+        }
+        Ok(song_info)
+    }
+
+    async fn parse_with_xuanluoge_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        let mut song_info = self.empty_song();
+
+        for &music_quality in MUSIC_QUALITIES {
+            self.helper.check_cancelled(cancel)?;
+            let url = format!(
+                "https://music.qinglvai.top/api/index.php?route=%2Fmusic%2Furl&id={song_id}&level={music_quality}&use=play&source=netease"
+            );
+            let resp = ctx
+                .http_client
+                .get(
+                    &url,
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: headers.clone(),
+                        request_overrides: request_overrides.cloned(),
+                        tls_fallback: true,
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await?;
+            let mut download_result = resp2json(&resp.bytes().await?);
+            let Some(dl_url) = json_as_string(safe_extract_from_dict(
+                &download_result,
+                &["data", "song", "url"],
+            ))
+            .filter(|u| u.starts_with("http")) else {
+                break;
+            };
+
+            let detail_url = format!(
+                "https://music.qinglvai.top/api/index.php?route=%2Fmusic%2Fdetail&id={song_id}&source=netease"
+            );
+            if let Ok(detail_resp) = ctx
+                .http_client
+                .get(
+                    &detail_url,
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: headers.clone(),
+                        request_overrides: request_overrides.cloned(),
+                        tls_fallback: true,
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await
+            {
+                let detail_json = resp2json(&detail_resp.bytes().await?);
+                if let Some(obj) = download_result.as_object_mut() {
+                    obj.insert("songDetail".to_string(), detail_json);
+                }
+            }
+
+            let probe = self
+                .helper
+                .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+                .await?;
+            let dur_s = json_as_f64(safe_extract_from_dict(
+                &download_result,
+                &["songDetail", "data", "dt"],
+            ))
+            .map(|ms| (ms / 1000.0) as u64)
+            .unwrap_or(0);
+            let singers = safe_extract_from_dict(&download_result, &["songDetail", "data", "ar"])
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| json_as_string(s.get("name")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+
+            song_info = self.build_song_from_meta(
+                search_result,
+                download_result.clone(),
+                probe,
+                &song_id,
+                music_quality,
+                Some(dur_s),
+                None,
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["songDetail", "data", "name"],
+                )),
+                singers,
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["songDetail", "data", "al", "name"],
+                )),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["songDetail", "data", "al", "picUrl"],
+                )),
+                None,
+            );
+            if BaseAdapterHelper::is_valid_song(&song_info) {
+                break;
+            }
+        }
+        song_info = self.apply_lossless_guard(song_info);
+        if !BaseAdapterHelper::is_valid_song(&song_info) {
+            return Ok(song_info);
+        }
+
+        let lrc_url = format!(
+            "https://music.qinglvai.top/api/index.php?route=%2Fmusic%2Flyric&id={song_id}&source=netease"
+        );
+        if let Ok(lrc_resp) = ctx
+            .http_client
+            .get(
+                &lrc_url,
+                HttpRequestOptions {
+                    source_id: Some(self.metadata.source_id.clone()),
+                    phase: RequestPhase::Parse,
+                    base_headers: headers,
+                    request_overrides: request_overrides.cloned(),
+                    tls_fallback: true,
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await
+        {
+            let lrc_json = resp2json(&lrc_resp.bytes().await?);
+            let lrc_txt = clean_lrc(
+                json_as_string(safe_extract_from_dict(&lrc_json, &["data", "lrc"])).as_deref(),
+            );
+            if let Some(obj) = song_info.raw_data.as_object_mut() {
+                obj.insert("lyric".to_string(), lrc_json);
+            }
+            if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                song_info.lyric = Some(lrc_txt);
+            }
+        }
+        Ok(song_info)
+    }
+
+    pub async fn parse_with_znnu_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        const HMAC_SECRET: &[u8] =
+            b"a09d0f3700a279584e1515354fbe08a7ee1c617f919543142fa625b82f1b5ad0";
+        const BASE_URL: &str = "https://music.znnu.com";
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let random_ip = format!(
+            "{}.{}.{}.{}",
+            fastrand::u8(1..=254),
+            fastrand::u8(0..=254),
+            fastrand::u8(0..=254),
+            fastrand::u8(1..=254)
+        );
+
+        self.helper.check_cancelled(cancel)?;
+        let mut key_headers = BTreeMap::new();
+        key_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        let key_resp = ctx
+            .http_client
+            .get(
+                &format!("{BASE_URL}/api/key"),
+                HttpRequestOptions {
+                    source_id: Some(self.metadata.source_id.clone()),
+                    phase: RequestPhase::Parse,
+                    base_headers: key_headers,
+                    request_overrides: request_overrides.cloned(),
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await?;
+        let key_data = resp2json(&key_resp.bytes().await?);
+        let Some(key_token) =
+            json_as_string(safe_extract_from_dict(&key_data, &["data", "keyToken"]))
+        else {
+            return Ok(self.empty_song());
+        };
+        let Some(b64_key) = json_as_string(safe_extract_from_dict(&key_data, &["data", "key"]))
+        else {
+            return Ok(self.empty_song());
+        };
+        let Ok(aes_key) = BASE64_STANDARD.decode(b64_key.trim()) else {
+            return Ok(self.empty_song());
+        };
+
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Key-Token".to_string(), key_token);
+        headers.insert("X-Referer".to_string(), "musicParser".to_string());
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        headers.insert("Referer".to_string(), format!("{BASE_URL}/"));
+        headers.insert("Origin".to_string(), BASE_URL.to_string());
+        headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+
+        let mut song_info = self.empty_song();
+        for &music_quality in MUSIC_QUALITIES {
+            self.helper.check_cancelled(cancel)?;
+            let ts = chrono::Utc::now().timestamp();
+            let domain = "music.znnu.com";
+            let mut params = BTreeMap::new();
+            params.insert("act".to_string(), "song".to_string());
+            params.insert("id".to_string(), song_id.clone());
+            params.insert("level".to_string(), music_quality.to_string());
+            params.insert(
+                "rawInput".to_string(),
+                format!("https://music.163.com/#/song?id={song_id}"),
+            );
+            params.insert("ip".to_string(), random_ip.clone());
+
+            let sig = znnu_sign_params(HMAC_SECRET, &params, ts, domain);
+            let ts_str = ts.to_string();
+            let mut form_pairs: Vec<(&str, &str)> = params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            form_pairs.push(("timestamp", &ts_str));
+            form_pairs.push(("domain", domain));
+            form_pairs.push(("signature", &sig));
+            let body = encode_form_pairs(form_pairs).into_bytes();
+
+            let resp = ctx
+                .http_client
+                .post(
+                    &format!("{BASE_URL}/api/song"),
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: headers.clone(),
+                        request_overrides: request_overrides.cloned(),
+                        body: Some(body),
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await?;
+            let resp_json = resp2json(&resp.bytes().await?);
+            let Some(enc_data) = safe_extract_from_dict(&resp_json, &["data"]) else {
+                break;
+            };
+            let (Some(iv_b64), Some(ct_b64), Some(tag_b64)) = (
+                json_as_string(enc_data.get("iv")),
+                json_as_string(enc_data.get("ciphertext")),
+                json_as_string(enc_data.get("tag")),
+            ) else {
+                break;
+            };
+            let (Ok(iv), Ok(ct), Ok(tag)) = (
+                BASE64_STANDARD.decode(iv_b64.trim()),
+                BASE64_STANDARD.decode(ct_b64.trim()),
+                BASE64_STANDARD.decode(tag_b64.trim()),
+            ) else {
+                break;
+            };
+            let decrypted = znnu_aes_gcm_decrypt(&aes_key, &iv, &ct, &tag)?;
+            let download_result = resp2json(&decrypted);
+            let Some(dl_url) = json_as_string(download_result.get("url"))
+                .filter(|u| u.starts_with("http"))
+            else {
+                break;
+            };
+            let probe = self
+                .helper
+                .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+                .await?;
+            let lyric = clean_lrc(json_as_string(download_result.get("lrc")).as_deref());
+            let dur_s = extract_duration_seconds_from_lrc(Some(&lyric)).unwrap_or(0.0) as u64;
+            song_info = self.build_song_from_meta(
+                search_result,
+                download_result.clone(),
+                probe,
+                &song_id,
+                music_quality,
+                Some(dur_s),
+                if lyric.is_empty() { None } else { Some(lyric) },
+                json_as_string(download_result.get("name")),
+                json_as_string(download_result.get("artist"))
+                    .map(|s| s.replace('/', ", ")),
+                json_as_string(download_result.get("album")),
+                json_as_string(download_result.get("cover")),
+                None,
+            );
+            if BaseAdapterHelper::is_valid_song(&song_info) {
+                break;
+            }
+        }
+        Ok(self.apply_lossless_guard(song_info))
+    }
+
+    async fn parse_with_bugpk_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        let mut song_info = self.empty_song();
+
+        for &music_quality in MUSIC_QUALITIES {
+            self.helper.check_cancelled(cancel)?;
+            let resp = ctx
+                .http_client
+                .get(
+                    &format!("https://api.bugpk.com/api/163_music?ids={song_id}&level={music_quality}&type=json"),
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: headers.clone(),
+                        request_overrides: request_overrides.cloned(),
+                        tls_fallback: true,
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await?;
+            let download_result = resp2json(&resp.bytes().await?);
+            let Some(dl_url) = json_as_string(download_result.get("url"))
+                .filter(|u| u.starts_with("http") && !RE_OUTER_URL.is_match(u))
+            else {
+                break;
+            };
+            let probe = self
+                .helper
+                .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+                .await?;
+            let lyric = clean_lrc(json_as_string(download_result.get("lyric")).as_deref());
+            let dur_s = extract_duration_seconds_from_lrc(Some(&lyric)).unwrap_or(0.0) as u64;
+            song_info = self.build_song_from_meta(
+                search_result,
+                download_result.clone(),
+                probe,
+                &song_id,
+                music_quality,
+                Some(dur_s),
+                if lyric.is_empty() { None } else { Some(lyric) },
+                json_as_string(download_result.get("name")),
+                json_as_string(download_result.get("ar_name"))
+                    .map(|s| s.replace('/', ", ")),
+                json_as_string(download_result.get("al_name")),
+                json_as_string(download_result.get("pic")),
+                None,
+            );
+            if BaseAdapterHelper::is_valid_song(&song_info) {
+                break;
+            }
+        }
+        Ok(self.apply_lossless_guard(song_info))
+    }
+
+    async fn parse_with_tmetu_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        headers.insert("Referer".to_string(), "https://music.tmetu.cn/".to_string());
+        let mut song_info = self.empty_song();
+
+        for &music_quality in MUSIC_QUALITIES {
+            self.helper.check_cancelled(cancel)?;
+            let resp = ctx
+                .http_client
+                .get(
+                    &format!("https://music.tmetu.cn/api/?miss=songAll&id={song_id}&level={music_quality}&withLyric=true"),
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: headers.clone(),
+                        request_overrides: request_overrides.cloned(),
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await?;
+            let download_result = resp2json(&resp.bytes().await?);
+            let Some(dl_url) = json_as_string(safe_extract_from_dict(
+                &download_result,
+                &["data", "audioUrl"],
+            ))
+            .filter(|u| u.starts_with("http")) else {
+                break;
+            };
+            let probe = self
+                .helper
+                .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+                .await?;
+            let dur_s = json_as_f64(safe_extract_from_dict(
+                &download_result,
+                &["data", "duration"],
+            ))
+            .map(|ms| (ms / 1000.0) as u64)
+            .unwrap_or(0);
+            let lyric = clean_lrc(
+                json_as_string(safe_extract_from_dict(&download_result, &["data", "lyric"]))
+                    .as_deref(),
+            );
+            song_info = self.build_song_from_meta(
+                search_result,
+                download_result.clone(),
+                probe,
+                &song_id,
+                music_quality,
+                Some(dur_s),
+                if lyric.is_empty() { None } else { Some(lyric) },
+                json_as_string(safe_extract_from_dict(&download_result, &["data", "name"])),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["data", "artists"],
+                ))
+                .map(|s| s.replace('/', ",")),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["data", "album"],
+                )),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["data", "picUrl"],
+                )),
+                None,
+            );
+            if BaseAdapterHelper::is_valid_song(&song_info) {
+                break;
+            }
+        }
+        Ok(self.apply_lossless_guard(song_info))
+    }
+
+    async fn parse_with_gdstudio_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let search_result = self
+            .ensure_song_meta(ctx, search_result, request_overrides, cancel)
+            .await?;
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        self.helper.check_cancelled(cancel)?;
+        let resp = ctx
+            .http_client
+            .get(
+                &format!("https://music-api.gdstudio.xyz/api.php?types=url&id={song_id}&source=netease&br=999"),
+                HttpRequestOptions {
+                    source_id: Some(self.metadata.source_id.clone()),
+                    phase: RequestPhase::Parse,
+                    base_headers: headers,
+                    request_overrides: request_overrides.cloned(),
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await?;
+        let download_result = resp2json(&resp.bytes().await?);
+        let Some(dl_url) =
+            json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
+        else {
+            return Ok(self.empty_song());
+        };
+        let probe = self
+            .helper
+            .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+            .await?;
+        Ok(self.build_song_from_meta(
+            &search_result,
+            download_result,
+            probe,
+            &song_id,
+            "hires",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+    }
+
+    async fn parse_with_byfuns_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let search_result = self
+            .ensure_song_meta(ctx, search_result, request_overrides, cancel)
+            .await?;
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        self.helper.check_cancelled(cancel)?;
+        let resp = ctx
+            .http_client
+            .get(
+                &format!("https://api.byfuns.top/1/?id={song_id}&level=hires"),
+                HttpRequestOptions {
+                    source_id: Some(self.metadata.source_id.clone()),
+                    phase: RequestPhase::Parse,
+                    base_headers: headers,
+                    request_overrides: request_overrides.cloned(),
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await?;
+        let dl_url = resp.text().await?.trim().to_string();
+        if !dl_url.starts_with("http") {
+            return Ok(self.empty_song());
+        }
+        let probe = self
+            .helper
+            .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+            .await?;
+        Ok(self.build_song_from_meta(
+            &search_result,
+            json!({}),
+            probe,
+            &song_id,
+            "hires",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+    }
+
+    async fn parse_with_lzmhhh_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let search_result = self
+            .ensure_song_meta(ctx, search_result, request_overrides, cancel)
+            .await?;
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let Some((download_result, probe)) =
+            fetch_lzmhhh(&self.helper, ctx, &song_id, "wy", request_overrides, cancel).await?
+        else {
+            return Ok(self.empty_song());
+        };
+        Ok(self.build_song_from_meta(
+            &search_result,
+            download_result,
+            probe,
+            &song_id,
+            "exhigh",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+    }
+
+    async fn parse_with_manshuo_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let search_result = self
+            .ensure_song_meta(ctx, search_result, request_overrides, cancel)
+            .await?;
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        headers.insert("Accept".to_string(), "*/*".to_string());
+        headers.insert("Origin".to_string(), "https://api.manshuo.ink".to_string());
+        headers.insert(
+            "Referer".to_string(),
+            "https://api.manshuo.ink/wyy".to_string(),
+        );
+        headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+        let body = encode_form_pairs([("id", song_id.as_str()), ("quality", MUSIC_QUALITIES[0])])
+            .into_bytes();
+
+        self.helper.check_cancelled(cancel)?;
+        let resp = ctx
+            .http_client
+            .post(
+                "https://api.manshuo.ink/wyy/Download",
+                HttpRequestOptions {
+                    source_id: Some(self.metadata.source_id.clone()),
+                    phase: RequestPhase::Parse,
+                    base_headers: headers,
+                    request_overrides: request_overrides.cloned(),
+                    body: Some(body),
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .await?;
+        let content_type = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+        if !content_type.contains("audio") && !content_type.contains("octet-stream") {
+            return Ok(self.empty_song());
+        }
+        let raw_bytes = resp.bytes().await?;
+        let size_bytes = raw_bytes.len() as u64;
+        let probe = AudioProbeResult {
+            ok: true,
+            ctype: content_type,
+            ext: guess_ext_from_bytes(&raw_bytes),
+            original_download_url: "https://api.manshuo.ink/wyy/Download".to_string(),
+            download_url: "https://api.manshuo.ink/wyy/Download".to_string(),
+            file_size: byte2mb(size_bytes),
+            file_size_bytes: size_bytes,
+            method: "manshuo".to_string(),
+            status_code: 200,
+            reason: Vec::new(),
+        };
+        let song = self.build_song_from_meta(
+            &search_result,
+            json!({}),
+            probe,
+            &song_id,
+            "hires",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(raw_bytes),
+        );
+        Ok(self.apply_lossless_guard(song))
+    }
+
+    pub async fn parse_with_third_party_apis(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(cancel)?;
+        if !self.third_party_allowed(ctx, RequestPhase::Parse, request_overrides) {
+            return Ok(self.empty_song());
+        }
+
+        for idx in 0..9 {
+            self.helper.check_cancelled(cancel)?;
+            let res = match idx {
+                0 => {
+                    self.parse_with_tmetu_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                1 => {
+                    self.parse_with_xuanluoge_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                2 => {
+                    self.parse_with_znnu_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                3 => {
+                    self.parse_with_xiaoqin_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                4 => {
+                    self.parse_with_bugpk_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                5 => {
+                    self.parse_with_gdstudio_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                6 => {
+                    self.parse_with_byfuns_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                7 => {
+                    self.parse_with_lzmhhh_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+                _ => {
+                    self.parse_with_manshuo_api(ctx, search_result, request_overrides, cancel)
+                        .await
+                }
+            };
+            match res {
+                Ok(cand) if BaseAdapterHelper::is_valid_song(&cand) => return Ok(cand),
+                Ok(_) => continue,
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => continue,
+            }
+        }
+        Ok(self.empty_song())
+    }
+
+    async fn parse_with_official_api(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        song_info_flac: SongInfo,
+        lossless_quality_is_sufficient: bool,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(cancel)?;
+        let Some(song_id) = json_as_string(search_result.get("id")) else {
+            return Ok(self.empty_song());
+        };
+        let mut song_info = self.empty_song();
+
+        let flac_ext_ok = matches!(song_info_flac.ext.as_deref(), Some("flac" | "m4a"));
+        if lossless_quality_is_sufficient && song_info_flac.with_valid_download_url() && flac_ext_ok
+        {
+            song_info = song_info_flac.clone();
+        } else {
+            let search_result = self
+                .ensure_song_meta(ctx, search_result, request_overrides, cancel)
+                .await?;
+            let flac_quality = song_info_flac
+                .raw_data
+                .get("quality")
+                .and_then(|v| v.as_str())
+                .unwrap_or("standard");
+            let flac_idx = MUSIC_QUALITIES.iter().position(|&q| q == flac_quality);
+
+            let mut extra_cookies = BTreeMap::new();
+            extra_cookies.insert("os".to_string(), "pc".to_string());
+            extra_cookies.insert("appver".to_string(), String::new());
+            extra_cookies.insert("osver".to_string(), String::new());
+            extra_cookies.insert("deviceId".to_string(), "pyncm!".to_string());
+            let mut extra_headers = BTreeMap::new();
+            extra_headers.insert(
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            );
+
+            for (q_idx, &music_quality) in MUSIC_QUALITIES.iter().enumerate() {
+                self.helper.check_cancelled(cancel)?;
+                if song_info_flac.with_valid_download_url() {
+                    if let Some(fi) = flac_idx {
+                        if q_idx >= fi {
+                            song_info = song_info_flac.clone();
+                            break;
+                        }
+                    }
+                }
+
+                let req_id = fastrand::u32(20_000_000..30_000_000).to_string();
+                let header_json = serde_json::to_string(&json!({
+                    "os": "pc",
+                    "appver": "",
+                    "osver": "",
+                    "deviceId": "pyncm!",
+                    "requestId": req_id,
+                }))
+                .unwrap();
+
+                let mut payload_obj = serde_json::Map::new();
+                let id_val = song_id
+                    .parse::<i64>()
+                    .map(Value::from)
+                    .unwrap_or_else(|_| Value::String(song_id.clone()));
+                payload_obj.insert("ids".to_string(), Value::Array(vec![id_val]));
+                payload_obj.insert("level".to_string(), json!(music_quality));
+                payload_obj.insert(
+                    "encodeType".to_string(),
+                    json!(if music_quality == "dolby" { "mp4" } else { "flac" }),
+                );
+                payload_obj.insert("header".to_string(), json!(header_json));
+                if music_quality == "sky" {
+                    payload_obj.insert("immerseType".to_string(), json!("c51"));
+                }
+
+                let encrypted_params = EapiCryptoUtils::encrypt_params(
+                    "https://interface3.music.163.com/eapi/song/enhance/player/url/v1",
+                    &Value::Object(payload_obj),
+                );
+                let body = encode_form_pairs([("params", encrypted_params.as_str())]).into_bytes();
+
+                let resp = match self
+                    .helper
+                    .post(
+                        ctx,
+                        "https://interface3.music.163.com/eapi/song/enhance/player/url/v1",
+                        RequestPhase::Parse,
+                        Some(&extra_headers),
+                        Some(&extra_cookies),
+                        request_overrides,
+                        Some(body),
+                        cancel,
+                    )
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => continue,
+                };
+
+                let download_result = resp2json(&resp.bytes().await?);
+                let Some(dl_url) = json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["data", "0", "url"],
+                ))
+                .filter(|u| u.starts_with("http")) else {
+                    continue;
+                };
+
+                let probe = self
+                    .helper
+                    .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+                    .await?;
+                song_info = self.build_song_from_meta(
+                    &search_result,
+                    download_result,
+                    probe,
+                    &song_id,
+                    music_quality,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                if song_info_flac.with_valid_download_url()
+                    && song_info_flac.larger_than(&song_info)
+                {
+                    song_info = song_info_flac.clone();
+                }
+                if BaseAdapterHelper::is_valid_song(&song_info) {
+                    break;
+                }
+            }
+        }
+
+        let mut chosen = if song_info.with_valid_download_url() {
+            song_info
+        } else {
+            song_info_flac
+        };
+        if !BaseAdapterHelper::is_valid_song(&chosen) {
+            return Ok(chosen);
+        }
+
+        // Supplement lyric
+        let mut lrc_headers = BTreeMap::new();
+        lrc_headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+        let lrc_body = encode_form_pairs([
+            ("id", song_id.as_str()),
+            ("cp", "false"),
+            ("tv", "0"),
+            ("lv", "0"),
+            ("rv", "0"),
+            ("kv", "0"),
+            ("yv", "0"),
+            ("ytv", "0"),
+            ("yrv", "0"),
+        ])
+        .into_bytes();
+
+        match self
+            .helper
+            .post(
+                ctx,
+                "https://interface3.music.163.com/api/song/lyric",
+                RequestPhase::Parse,
+                Some(&lrc_headers),
+                None,
+                request_overrides,
+                Some(lrc_body),
+                cancel,
+            )
+            .await
+        {
+            Ok(lrc_resp) => {
+                let lrc_json = resp2json(&lrc_resp.bytes().await?);
+                let lrc_txt = clean_lrc(
+                    json_as_string(safe_extract_from_dict(&lrc_json, &["lrc", "lyric"])).as_deref(),
+                );
+                if let Some(obj) = chosen.raw_data.as_object_mut() {
+                    obj.insert("lyric".to_string(), lrc_json);
+                }
+                if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                    chosen.lyric = Some(lrc_txt);
+                }
+            }
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(_) => {}
+        }
+
+        if chosen
+            .duration
+            .as_deref()
+            .is_none_or(|d| d.is_empty() || d == "-:-:-")
+        {
+            if let Some(dur) = extract_duration_seconds_from_lrc(chosen.lyric.as_deref()) {
+                let dur_u = dur as u64;
+                chosen.duration_s = Some(dur_u);
+                chosen.duration = Some(zusic_net::seconds_to_hms(dur_u as f64));
+            }
+        }
+
+        Ok(chosen)
+    }
+
+    async fn parse_single_track(
+        &self,
+        ctx: &AdapterContext,
+        track_meta: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(cancel)?;
+        let lossless_is_sufficient =
+            self.third_party_allowed(ctx, RequestPhase::Parse, request_overrides);
+        let song_info_flac = self
+            .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
+            .await?;
+        let song_info = match self
+            .parse_with_official_api(
+                ctx,
+                track_meta,
+                song_info_flac.clone(),
+                lossless_is_sufficient,
+                request_overrides,
+                cancel,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(_) => song_info_flac.clone(),
+        };
+        if song_info.with_valid_download_url() {
+            Ok(song_info)
+        } else {
+            Ok(song_info_flac)
+        }
+    }
+
+    pub fn extract_playlist_id(url: &str) -> Option<String> {
+        let normalized = BaseAdapterHelper::normalize_url(url);
+        if normalized.is_empty() {
+            return None;
+        }
+        let hostname = obtain_hostname(&normalized)?;
+        if !host_matches_suffix(Some(&hostname), NETEASE_MUSIC_HOSTS) {
+            return None;
+        }
+        let parsed = Url::parse(&normalized).ok()?;
+        let frag_parsed = parsed.fragment().and_then(|f| {
+            let fake = if f.starts_with('/') {
+                format!("https://dummy.local{f}")
+            } else {
+                format!("https://dummy.local/{f}")
+            };
+            Url::parse(&fake).ok()
+        });
+
+        let combined_path = format!(
+            "{}/{}",
+            parsed.path(),
+            frag_parsed.as_ref().map(|u| u.path()).unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        let path_segments: Vec<&str> = combined_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if path_segments
+            .iter()
+            .any(|seg| NON_PLAYLIST_SEGMENTS.contains(seg))
+            && !path_segments.contains(&"playlist")
+        {
+            return None;
+        }
+
+        for (k, v) in parsed.query_pairs() {
+            if k == "id" && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+        if let Some(ref fp) = frag_parsed {
+            for (k, v) in fp.query_pairs() {
+                if k == "id" && !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+
+        let segs_list = [
+            parsed
+                .path()
+                .trim_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>(),
+            frag_parsed
+                .as_ref()
+                .map(|u| {
+                    u.path()
+                        .trim_matches('/')
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        ];
+        for segs in segs_list {
+            if let Some(pos) = segs.iter().position(|&s| s == "playlist") {
+                if pos + 1 < segs.len() {
+                    let cand = segs[pos + 1]
+                        .trim_end_matches(".html")
+                        .trim_end_matches(".htm")
+                        .trim();
+                    if !cand.is_empty() {
+                        return Some(cand.to_string());
+                    }
+                }
+            } else if let Some(&last) = segs.last() {
+                let cand = last
+                    .trim_end_matches(".html")
+                    .trim_end_matches(".htm")
+                    .trim();
+                if !cand.is_empty()
+                    && !matches!(cand.to_ascii_lowercase().as_str(), "playlist" | "discover" | "m")
+                    && hostname != "163cn.tv"
+                {
+                    return Some(cand.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for NeteaseAdapter {
+    fn metadata(&self) -> &SourceMetadata {
+        &self.metadata
+    }
+
+    async fn search(
+        &self,
+        ctx: &AdapterContext,
+        keyword: &str,
+        opts: SearchOptions,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> Result<Vec<SongInfo>, AppError> {
+        let (total_limit, page_size) = self.helper.effective_search_limits(ctx, opts.limit);
+        let pages = self.construct_search_pages(keyword.trim(), &opts.rule, total_limit, page_size);
+        let helper = self.helper.clone();
+
+        self.helper
+            .run_paginated_search(
+                ctx,
+                keyword,
+                &opts,
+                &cancel,
+                on_progress.as_ref(),
+                pages,
+                move |ctx, _kw, page_data, page_size, req_ov, cancel| {
+                    let helper = helper.clone();
+                    async move {
+                        helper.check_cancelled(&cancel)?;
+                        let adapter = NeteaseAdapter::new();
+                        let mut form_pairs: Vec<(String, String)> = Vec::new();
+                        if let Some(obj) = page_data.as_object() {
+                            for (k, v) in obj {
+                                let vs = match v {
+                                    Value::String(s) => s.clone(),
+                                    Value::Number(n) => n.to_string(),
+                                    Value::Bool(b) => b.to_string(),
+                                    _ => serde_json::to_string(v).unwrap_or_default(),
+                                };
+                                form_pairs.push((k.clone(), vs));
+                            }
+                        }
+                        let refs: Vec<(&str, &str)> = form_pairs
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        let body = encode_form_pairs(refs).into_bytes();
+                        let mut extra_headers = BTreeMap::new();
+                        extra_headers.insert(
+                            "Content-Type".to_string(),
+                            "application/x-www-form-urlencoded".to_string(),
+                        );
+
+                        let resp = helper
+                            .post(
+                                &ctx,
+                                "https://music.163.com/api/cloudsearch/pc",
+                                RequestPhase::Search,
+                                Some(&extra_headers),
+                                None,
+                                req_ov.as_ref(),
+                                Some(body),
+                                &cancel,
+                            )
+                            .await?;
+
+                        let json_val = resp2json(&resp.bytes().await?);
+                        let songs = safe_extract_from_dict(&json_val, &["result", "songs"])
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+
+                        let mut results = Vec::new();
+                        let mut seen_ids = HashSet::new();
+                        for item in songs {
+                            helper.check_cancelled(&cancel)?;
+                            if !item.is_object() {
+                                continue;
+                            }
+                            if let Some(id) = json_as_string(item.get("id")) {
+                                if seen_ids.contains(&id) {
+                                    continue;
+                                }
+                            }
+                            let song = adapter
+                                .parse_single_track(&ctx, &item, req_ov.as_ref(), &cancel)
+                                .await?;
+                            if BaseAdapterHelper::is_valid_song(&song) {
+                                if let Some(ref ident) = song.identifier {
+                                    seen_ids.insert(ident.clone());
+                                }
+                                results.push(song);
+                            }
+                            if ctx.config.strict_limit_search_size_per_page
+                                && results.len() >= page_size
+                            {
+                                break;
+                            }
+                        }
+                        Ok(results)
+                    }
+                },
+            )
+            .await
+    }
+
+    fn can_handle_playlist(&self, playlist_url: &str) -> bool {
+        Self::extract_playlist_id(playlist_url).is_some()
+    }
+
+    async fn can_handle_playlist_async(
+        &self,
+        ctx: &AdapterContext,
+        playlist_url: &str,
+        cancel: CancellationToken,
+    ) -> Result<bool, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let normalized = BaseAdapterHelper::normalize_url(playlist_url);
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+        let Some(hostname) = obtain_hostname(&normalized) else {
+            return Ok(false);
+        };
+        if !host_matches_suffix(Some(&hostname), NETEASE_MUSIC_HOSTS) {
+            return Ok(false);
+        }
+        if hostname == "163cn.tv" {
+            let resolved = match self
+                .helper
+                .resolve_playlist_url(ctx, &normalized, None, &cancel)
+                .await
+            {
+                Ok(u) => u,
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => return Ok(false),
+            };
+            return Ok(Self::extract_playlist_id(&resolved).is_some());
+        }
+        Ok(Self::extract_playlist_id(&normalized).is_some())
+    }
+
+    async fn parse_playlist(
+        &self,
+        ctx: &AdapterContext,
+        playlist_url: &str,
+        opts: RequestOverrides,
+        cancel: CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> Result<PlaylistResult, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let resolved_url = self
+            .helper
+            .resolve_playlist_url(ctx, playlist_url, Some(&opts), &cancel)
+            .await?;
+        let Some(playlist_id) = Self::extract_playlist_id(&resolved_url) else {
+            return Err(AppError::with_source(
+                ErrorCode::UnsupportedUrl,
+                format!("Unsupported NetEase playlist URL: {playlist_url}"),
+                Some(&self.metadata.source_id),
+            ));
+        };
+
+        let mut extra_headers = BTreeMap::new();
+        extra_headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+        let body = encode_form_pairs([("id", playlist_id.as_str())]).into_bytes();
+        let resp = self
+            .helper
+            .post(
+                ctx,
+                "https://music.163.com/api/v6/playlist/detail",
+                RequestPhase::Parse,
+                Some(&extra_headers),
+                None,
+                Some(&opts),
+                Some(body),
+                &cancel,
+            )
+            .await?;
+        let playlist_result = resp2json(&resp.bytes().await?);
+        let raw_track_ids =
+            safe_extract_from_dict(&playlist_result, &["playlist", "trackIds"])
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+        let raw_tracks = safe_extract_from_dict(&playlist_result, &["playlist", "tracks"])
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut tracks_by_id: HashMap<String, Value> = HashMap::new();
+        for t in raw_tracks {
+            if let Some(tid) = json_as_string(t.get("id")) {
+                tracks_by_id.insert(tid, t);
+            }
+        }
+
+        let mut tracks_to_parse = Vec::new();
+        for entry in raw_track_ids {
+            let Some(tid) = json_as_string(entry.get("id")) else {
+                continue;
+            };
+            let mut merged = entry.as_object().cloned().unwrap_or_default();
+            if let Some(full) = tracks_by_id.get(&tid).and_then(|v| v.as_object()) {
+                for (k, v) in full {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            tracks_to_parse.push(Value::Object(merged));
+        }
+
+        let raw_pl_name = json_as_string(safe_extract_from_dict(
+            &playlist_result,
+            &["playlist", "name"],
+        ))
+        .unwrap_or_else(|| format!("playlist-{playlist_id}"));
+        let playlist_name = legalize_string(&raw_pl_name, true, 255, true, "NULL");
+
+        let opts_arc = Arc::new(opts);
+        self.helper
+            .resolve_playlist_tracks(
+                ctx,
+                tracks_to_parse,
+                &playlist_id,
+                &playlist_name,
+                &resolved_url,
+                &cancel,
+                on_progress.as_ref(),
+                move |ctx, track, cancel| {
+                    let opts_clone = (*opts_arc).clone();
+                    async move {
+                        let adapter = NeteaseAdapter::new();
+                        adapter
+                            .parse_single_track(&ctx, &track, Some(&opts_clone), &cancel)
+                            .await
+                    }
+                },
+            )
+            .await
+    }
+}

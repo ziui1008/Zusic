@@ -1,0 +1,737 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use tracing_subscriber::filter::LevelFilter;
+
+use crate::*;
+
+#[test]
+fn test_dependency_boundaries_via_cargo_metadata() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_manifest = manifest_dir.parent().unwrap().parent().unwrap().join("Cargo.toml");
+
+    let mut cmd = cargo_metadata::MetadataCommand::new();
+    cmd.manifest_path(&workspace_manifest);
+    cmd.no_deps();
+    if let Ok(cargo_bin) = std::env::var("CARGO") {
+        cmd.cargo_path(cargo_bin);
+    }
+    let metadata = cmd.exec().expect("cargo metadata failed");
+    let core_pkg = metadata
+        .packages
+        .iter()
+        .find(|p| p.name == "zusic-core")
+        .expect("zusic-core package not found");
+
+    let forbidden = [
+        "zusic-net",
+        "zusic-sources",
+        "zusic-download",
+        "zusic-app",
+        "zusic-gui",
+        "reqwest",
+        "wreq",
+        "eframe",
+        "egui",
+        "ratatui",
+        "axum",
+        "tauri",
+    ];
+    for dep in &core_pkg.dependencies {
+        if dep.kind == cargo_metadata::DependencyKind::Normal {
+            assert!(
+                !forbidden.contains(&dep.name.as_str()),
+                "zusic-core must not depend on {}",
+                dep.name
+            );
+        }
+    }
+}
+
+#[test]
+fn test_enums_and_app_error() {
+    assert_eq!(TaskStatus::Queued.as_str(), "queued");
+    assert_eq!(TaskStatus::Completed.as_str(), "completed");
+    assert_eq!(
+        serde_json::to_string(&TaskStatus::Tagging).unwrap(),
+        "\"tagging\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ErrorCode::AudioProbeFailed).unwrap(),
+        "\"audio_probe_failed\""
+    );
+
+    let err_with_src = AppError::with_source(
+        ErrorCode::NetworkError,
+        "timeout",
+        Some("NeteaseMusicClient"),
+    );
+    assert_eq!(err_with_src.code, ErrorCode::NetworkError);
+    assert_eq!(
+        err_with_src.source.as_deref(),
+        Some("NeteaseMusicClient")
+    );
+    assert_eq!(
+        err_with_src.to_string(),
+        "[NeteaseMusicClient] network_error: timeout"
+    );
+
+    let err_no_src = AppError::new(ErrorCode::Cancelled, "aborted");
+    assert_eq!(err_no_src.to_string(), "cancelled: aborted");
+}
+
+#[test]
+fn test_audio_probe_result_and_song_info_basics() {
+    let probe = AudioProbeResult {
+        ok: true,
+        ext: "flac".to_string(),
+        file_size: "12.5 MB".to_string(),
+        file_size_bytes: 13_107_200,
+        ..Default::default()
+    };
+    assert!(probe.ok);
+    assert_eq!(probe.ext, "flac");
+    let probe_json = serde_json::to_value(&probe).unwrap();
+    assert_eq!(probe_json["file_size_bytes"], 13_107_200);
+
+    let mut song = SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        song_name: Some("Track A".to_string()),
+        singers: Some("Artist".to_string()),
+        ext: normalize_ext(Some(".FLAC")),
+        download_url: Some("https://example.com/a.flac".to_string()),
+        download_url_status: Some(AudioProbeResult {
+            ok: true,
+            ..Default::default()
+        }),
+        file_size_bytes: Some(20_000_000),
+        file_size: Some("19.07 MB".to_string()),
+        identifier: Some("1001".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(song.ext.as_deref(), Some("flac"));
+    assert!(song.with_valid_download_url());
+
+    song.set_ext(Some("x-m4a"));
+    assert_eq!(song.ext.as_deref(), Some("m4a"));
+    assert_eq!(normalize_ext(Some("NULL")), None);
+    assert_eq!(normalize_ext(Some("  .MPGA ")).as_deref(), Some("mp3"));
+
+    let smaller = SongInfo {
+        song_name: Some("Track B".to_string()),
+        ext: Some("mp3".to_string()),
+        file_size_bytes: Some(5_000_000),
+        file_size: Some("4.77 MB".to_string()),
+        ..Default::default()
+    };
+    assert!(song.larger_than(&smaller));
+    assert!(!smaller.larger_than(&song));
+
+    // Fallback comparison via file_size string when bytes absent
+    let s1 = SongInfo {
+        file_size: Some("10.5 MB".to_string()),
+        ..Default::default()
+    };
+    let s2 = SongInfo {
+        file_size: Some("3.2 MB".to_string()),
+        ..Default::default()
+    };
+    assert!(s1.larger_than(&s2));
+}
+
+#[test]
+fn test_song_info_episodes_and_roundtrip() {
+    let ep1 = SongInfo {
+        source: Some("XimalayaMusicClient".to_string()),
+        song_name: Some("Ep 1".to_string()),
+        ext: Some("m4a".to_string()),
+        download_url: Some("https://example.com/ep1.m4a".to_string()),
+        download_url_status: Some(AudioProbeResult {
+            ok: true,
+            ..Default::default()
+        }),
+        identifier: Some("e1".to_string()),
+        parent_folder: Some("Album - Host".to_string()),
+        ..Default::default()
+    };
+    let ep2 = SongInfo {
+        source: Some("XimalayaMusicClient".to_string()),
+        song_name: Some("Ep 2".to_string()),
+        ext: Some("m4a".to_string()),
+        download_url: Some(String::new()),
+        download_url_status: Some(AudioProbeResult {
+            ok: false,
+            ..Default::default()
+        }),
+        identifier: Some("e2".to_string()),
+        ..Default::default()
+    };
+    let mut parent = SongInfo {
+        source: Some("XimalayaMusicClient".to_string()),
+        song_name: Some("Album".to_string()),
+        episodes: Some(vec![ep1, ep2]),
+        ..Default::default()
+    };
+    assert!(!parent.with_valid_download_url());
+
+    if let Some(ref mut eps) = parent.episodes {
+        eps[1].download_url = Some("https://example.com/ep2.m4a".to_string());
+        eps[1].download_url_status = Some(AudioProbeResult {
+            ok: true,
+            ..Default::default()
+        });
+    }
+    assert!(parent.with_valid_download_url());
+
+    let serialized = serde_json::to_string(&parent).unwrap();
+    let restored: SongInfo = serde_json::from_str(&serialized).unwrap();
+    let eps = restored.episodes.expect("episodes missing after roundtrip");
+    assert_eq!(eps.len(), 2);
+    assert_eq!(eps[0].parent_folder.as_deref(), Some("Album - Host"));
+}
+
+#[test]
+fn test_song_info_save_path_sanitization_length_and_no_side_effect_mkdir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nonexistent_dir = tmp.path().join("never_created_on_get");
+    let non_dir_str = nonexistent_dir.to_string_lossy().into_owned();
+
+    // Missing/invalid ext or song_name returns None cleanly
+    assert_eq!(
+        SongInfo {
+            song_name: Some("A".into()),
+            ext: None,
+            work_dir: non_dir_str.clone(),
+            ..Default::default()
+        }
+        .save_path(),
+        None
+    );
+    assert_eq!(
+        SongInfo {
+            song_name: Some("A".into()),
+            ext: Some("".into()),
+            work_dir: non_dir_str.clone(),
+            ..Default::default()
+        }
+        .save_path(),
+        None
+    );
+    assert_eq!(
+        SongInfo {
+            song_name: Some("A".into()),
+            ext: Some("NULL".into()),
+            work_dir: non_dir_str.clone(),
+            ..Default::default()
+        }
+        .save_path(),
+        None
+    );
+    assert_eq!(
+        SongInfo {
+            song_name: Some("A".into()),
+            ext: Some("exe".into()),
+            work_dir: non_dir_str.clone(),
+            ..Default::default()
+        }
+        .save_path(),
+        None
+    );
+    assert_eq!(
+        SongInfo {
+            song_name: None,
+            ext: Some("mp3".into()),
+            work_dir: non_dir_str.clone(),
+            ..Default::default()
+        }
+        .save_path(),
+        None
+    );
+    assert_eq!(
+        SongInfo {
+            song_name: Some("".into()),
+            ext: Some("mp3".into()),
+            work_dir: non_dir_str.clone(),
+            ..Default::default()
+        }
+        .save_path(),
+        None
+    );
+
+    // Reserved Windows names and path separators sanitized individually
+    let song = SongInfo {
+        song_name: Some("CON".into()),
+        identifier: Some("sub/id\\bad:name*?".into()),
+        ext: Some(".MP3".into()),
+        work_dir: non_dir_str.clone(),
+        ..Default::default()
+    };
+    let sp = song.save_path().expect("expected valid save_path");
+    assert!(
+        !nonexistent_dir.exists(),
+        "save_path getter must NOT create directories on disk"
+    );
+    let p = Path::new(&sp);
+    assert_eq!(p.parent().unwrap(), lexical_absolute(&nonexistent_dir));
+    assert_eq!(p.extension().unwrap(), "mp3");
+    let stem = p.file_stem().unwrap().to_string_lossy();
+    assert!(!stem.to_ascii_uppercase().starts_with("CON "));
+    let fname = p.file_name().unwrap().to_string_lossy();
+    assert!(!fname.contains('/') && !fname.contains('\\'));
+
+    // Max path length <= 240
+    let long_song = SongInfo {
+        song_name: Some("X".repeat(260)),
+        identifier: Some("Y".repeat(100)),
+        ext: Some("flac".into()),
+        work_dir: non_dir_str.clone(),
+        ..Default::default()
+    };
+    let long_sp = long_song.save_path().unwrap();
+    assert!(long_sp.chars().count() <= 240);
+    assert!(long_sp.ends_with(".flac"));
+    assert!(!nonexistent_dir.exists());
+
+    // Dynamic work_dir and collision index
+    let real_dir = tmp.path().join("real_out");
+    fs::create_dir_all(&real_dir).unwrap();
+    let mut dyn_song = SongInfo {
+        song_name: Some("Hello".into()),
+        identifier: Some("42".into()),
+        ext: Some("mp3".into()),
+        work_dir: non_dir_str.clone(),
+        ..Default::default()
+    };
+    let first_path = dyn_song.save_path().unwrap();
+    assert_eq!(
+        Path::new(&first_path).parent().unwrap(),
+        lexical_absolute(&nonexistent_dir)
+    );
+    dyn_song.work_dir = real_dir.to_string_lossy().into_owned();
+    let second_path = dyn_song.save_path().unwrap();
+    assert_eq!(
+        Path::new(&second_path).parent().unwrap(),
+        lexical_absolute(&real_dir)
+    );
+    fs::write(&second_path, b"abc").unwrap();
+    let third_path = dyn_song.save_path().unwrap();
+    assert_ne!(third_path, second_path);
+    assert!(Path::new(&third_path)
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .contains("(1)"));
+
+    // Long path collision resolves uniquely within 240 chars without infinite loop
+    let long_existing = SongInfo {
+        song_name: Some("Z".repeat(260)),
+        identifier: Some("id1".into()),
+        ext: Some("mp3".into()),
+        work_dir: real_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let lp1 = long_existing.save_path().unwrap();
+    assert!(lp1.chars().count() <= 240);
+    fs::write(&lp1, b"123").unwrap();
+    let lp2 = long_existing.save_path().unwrap();
+    assert_ne!(lp2, lp1);
+    assert!(lp2.chars().count() <= 240);
+
+    // parent_folder support for episodes without creating directory
+    let ep_song = SongInfo {
+        song_name: Some("Ep 1".into()),
+        identifier: Some("10".into()),
+        ext: Some("m4a".into()),
+        work_dir: non_dir_str,
+        parent_folder: Some("Podcast/Show:Name".into()),
+        ..Default::default()
+    };
+    let ep_sp = ep_song.save_path().unwrap();
+    assert_eq!(
+        Path::new(&ep_sp).parent().unwrap().file_name().unwrap(),
+        "Podcast_Show_Name"
+    );
+    assert!(!nonexistent_dir.exists());
+}
+
+#[test]
+fn test_golden_vectors_save_path_and_legalize_path_length() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let golden_path = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("golden")
+        .join("text_and_paths.json");
+    let raw = fs::read_to_string(&golden_path).expect("golden text_and_paths.json missing");
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+    for case in doc["song_info_save_path"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let song = SongInfo {
+            song_name: case["song_name"].as_str().map(str::to_string),
+            identifier: case["identifier"].as_str().map(str::to_string),
+            ext: case["ext"].as_str().map(str::to_string),
+            work_dir: case["work_dir"].as_str().unwrap().to_string(),
+            parent_folder: case["parent_folder"].as_str().map(str::to_string),
+            ..Default::default()
+        };
+        let actual = song.save_path();
+        let expected = case["expected_save_path"].as_str().map(str::to_string);
+        assert_eq!(actual, expected, "song_info_save_path mismatch for {name}");
+        if let Some(exp_len) = case["expected_len"].as_u64() {
+            assert_eq!(
+                actual.as_ref().unwrap().chars().count() as u64,
+                exp_len,
+                "length mismatch for {name}"
+            );
+        }
+    }
+
+    for case in doc["legalize_path_length"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let raw_path = case["raw_path"].as_str().unwrap();
+        let max_path = case["max_path"].as_u64().unwrap() as usize;
+        let keep_ext = case["keep_ext"].as_bool().unwrap();
+        let with_hash = case["with_hash_suffix"].as_bool().unwrap();
+        let expected = case["expected"].as_str().map(str::to_string);
+        let actual = SongInfo::legalize_path_length(raw_path, max_path, keep_ext, with_hash);
+        assert_eq!(actual, expected, "legalize_path_length mismatch for {name}");
+    }
+}
+
+#[test]
+fn test_request_playlist_and_download_task_models() {
+    let req = SearchRequest {
+        keyword: "hello".into(),
+        sources: vec!["NeteaseMusicClient".into()],
+        search_size_per_source: Some(10),
+        ..Default::default()
+    };
+    assert_eq!(req.keyword, "hello");
+
+    let pl = PlaylistResult {
+        source: "NeteaseMusicClient".into(),
+        playlist_id: "123".into(),
+        playlist_name: "Favs".into(),
+        playlist_url: "https://music.163.com/playlist?id=123".into(),
+        ..Default::default()
+    };
+    assert_eq!(pl.failed_count, 0);
+
+    let task = DownloadTask::new(
+        "t1",
+        SongInfo {
+            song_name: Some("Test".into()),
+            ext: Some("mp3".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(task.status, TaskStatus::Queued);
+}
+
+#[test]
+fn test_config_persistence_and_proxy_graceful_fallback() {
+    assert!(default_work_dir().ends_with("zusic_outputs"));
+    assert!(default_config_path()
+        .to_string_lossy()
+        .contains("zusic"));
+
+    let proxy_cfg = ProxyConfig {
+        auto_set_proxies: true,
+        ..Default::default()
+    };
+    let proxies = proxy_cfg.to_proxies_map();
+    assert!(proxies.is_empty());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_file = tmp.path().join("nested").join("config.json");
+    let mut source_overrides = BTreeMap::new();
+    source_overrides.insert(
+        "NeteaseMusicClient".to_string(),
+        SourceOverrideConfig {
+            enabled: true,
+            search_size_per_source: Some(15),
+            thread_count: Some(4),
+            search_cookies: CookieInput::Map(BTreeMap::from([(
+                "MUSIC_U".to_string(),
+                "src_search".to_string(),
+            )])),
+            parse_cookies: CookieInput::Raw("MUSIC_U=src_parse".to_string()),
+            download_cookies: CookieInput::Raw(r#"{"MUSIC_U": "src_dl"}"#.to_string()),
+            headers: BTreeMap::from([(
+                "Referer".to_string(),
+                "https://music.163.com/".to_string(),
+            )]),
+            proxies: BTreeMap::from([("https".to_string(), "http://127.0.0.1:8888".to_string())]),
+        },
+    );
+
+    let cfg = AppConfig {
+        work_dir: tmp.path().join("downloads").to_string_lossy().into_owned(),
+        search_size_per_source: 12,
+        default_threads: 8,
+        proxy: ProxyConfig {
+            http: "http://127.0.0.1:7890".into(),
+            https: "http://127.0.0.1:7890".into(),
+            auto_set_proxies: false,
+        },
+        global_headers: BTreeMap::from([("X-Global".into(), "1".into())]),
+        global_cookies: CookieInput::Raw("g_ck=abc".into()),
+        source_overrides,
+        ..Default::default()
+    };
+
+    let saved_path = cfg.save(Some(&cfg_file)).unwrap();
+    assert_eq!(saved_path, cfg_file);
+
+    let loaded = AppConfig::load(Some(&cfg_file));
+    assert_eq!(loaded.search_size_per_source, 12);
+    assert_eq!(loaded.default_threads, 8);
+    assert_eq!(loaded.proxy.http, "http://127.0.0.1:7890");
+    assert_eq!(loaded.effective_search_size(Some("NeteaseMusicClient"), None), 15);
+    assert_eq!(
+        loaded.effective_search_size(Some("NeteaseMusicClient"), Some(3)),
+        3
+    );
+    assert_eq!(loaded.effective_threads(Some("NeteaseMusicClient")), 4);
+    assert_eq!(
+        loaded.source_overrides["NeteaseMusicClient"]
+            .download_cookies
+            .to_map()
+            .get("MUSIC_U")
+            .map(String::as_str),
+        Some("src_dl")
+    );
+
+    // Corrupt JSON falls back cleanly to defaults
+    fs::write(&cfg_file, "{broken json").unwrap();
+    let fallback = AppConfig::load(Some(&cfg_file));
+    assert_eq!(fallback.search_size_per_source, 5);
+}
+
+#[test]
+fn test_override_merge_precedence_and_owned_isolation() {
+    let mut source_overrides = BTreeMap::new();
+    source_overrides.insert(
+        "QQMusicClient".to_string(),
+        SourceOverrideConfig {
+            headers: BTreeMap::from([
+                ("X-Level".into(), "source".into()),
+                ("X-Source".into(), "yes".into()),
+            ]),
+            search_cookies: CookieInput::Map(BTreeMap::from([
+                ("shared".into(), "source_search".into()),
+                ("s".into(), "1".into()),
+            ])),
+            parse_cookies: CookieInput::Raw("shared=source_parse; p=1".into()),
+            download_cookies: CookieInput::Raw(r#"{"shared": "source_dl", "d": "1"}"#.into()),
+            proxies: BTreeMap::from([("https".into(), "http://source:9090".into())]),
+            ..Default::default()
+        },
+    );
+
+    let cfg = AppConfig {
+        timeout_connect_s: 4.0,
+        timeout_read_s: 12.0,
+        verify_tls: true,
+        proxy: ProxyConfig {
+            http: "http://global:8080".into(),
+            https: "http://global:8080".into(),
+            auto_set_proxies: false,
+        },
+        global_headers: BTreeMap::from([
+            ("User-Agent".into(), "GlobalUA".into()),
+            ("X-Level".into(), "global".into()),
+            ("X-Global".into(), "yes".into()),
+        ]),
+        global_cookies: CookieInput::Raw("shared=global; g=1".into()),
+        source_overrides,
+        ..Default::default()
+    };
+
+    let caller_overrides = RequestOverrides {
+        headers: BTreeMap::from([
+            ("X-Level".into(), "call".into()),
+            ("X-Call".into(), "yes".into()),
+        ]),
+        cookies: Some(CookieInput::Map(BTreeMap::from([(
+            "shared".into(),
+            "call_cookie".into(),
+        )]))),
+        timeout_connect_s: Some(2.0),
+        timeout_read_s: Some(5.0),
+        verify: Some(false),
+        ..Default::default()
+    };
+
+    let base_headers = BTreeMap::from([
+        ("User-Agent".into(), "BaseUA".into()),
+        ("X-Level".into(), "base".into()),
+        ("X-Base".into(), "yes".into()),
+    ]);
+    let base_cookies = CookieInput::Map(BTreeMap::from([
+        ("shared".into(), "base".into()),
+        ("b".into(), "1".into()),
+    ]));
+
+    let mut opts = merge_request_overrides(
+        Some(&cfg),
+        Some("QQMusicClient"),
+        RequestPhase::Parse,
+        Some(&base_headers),
+        Some(&base_cookies),
+        None,
+        Some(&caller_overrides),
+    );
+
+    assert_eq!(opts.headers["X-Base"], "yes");
+    assert_eq!(opts.headers["X-Global"], "yes");
+    assert_eq!(opts.headers["X-Source"], "yes");
+    assert_eq!(opts.headers["X-Call"], "yes");
+    assert_eq!(opts.headers["X-Level"], "call");
+    assert_eq!(opts.headers["User-Agent"], "GlobalUA");
+
+    assert_eq!(opts.cookies["b"], "1");
+    assert_eq!(opts.cookies["g"], "1");
+    assert_eq!(opts.cookies["p"], "1");
+    assert_eq!(opts.cookies["shared"], "call_cookie");
+
+    assert_eq!(opts.proxies["http"], "http://global:8080");
+    assert_eq!(opts.proxies["https"], "http://source:9090");
+    assert_eq!(opts.timeout_connect_s, 2.0);
+    assert_eq!(opts.timeout_read_s, 5.0);
+    assert!(!opts.verify);
+
+    // Mutating returned owned options must not mutate AppConfig or caller_overrides
+    opts.headers.insert("X-Source".into(), "mutated".into());
+    opts.cookies.insert("p".into(), "mutated".into());
+    opts.proxies.insert("http".into(), "mutated".into());
+    assert_eq!(
+        cfg.source_overrides["QQMusicClient"].headers["X-Source"],
+        "yes"
+    );
+    assert_eq!(cfg.proxy.http, "http://global:8080");
+    assert_eq!(caller_overrides.headers["X-Level"], "call");
+}
+
+#[test]
+fn test_event_bus_thread_safety_and_drain() {
+    let bus = Arc::new(EventBus::new());
+    let received = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let wakeup_count = Arc::new(Mutex::new(0usize));
+
+    let rec_clone = Arc::clone(&received);
+    bus.add_listener(Arc::new(move |ev| {
+        rec_clone.lock().unwrap().push(ev.event_type());
+    }));
+
+    let wc_clone = Arc::clone(&wakeup_count);
+    bus.set_wakeup_callback(Some(Arc::new(move || {
+        *wc_clone.lock().unwrap() += 1;
+    })));
+
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let b = Arc::clone(&bus);
+        handles.push(thread::spawn(move || {
+            for j in 0..25 {
+                b.publish(AppEvent::DownloadProgress {
+                    timestamp: now_epoch_seconds(),
+                    task_id: format!("{idx}-{j}"),
+                    bytes_downloaded: j as u64,
+                    total_bytes: 100,
+                    speed_bps: 1.0,
+                    progress_pct: j as f64,
+                });
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert_eq!(bus.qsize(), 100);
+    assert_eq!(received.lock().unwrap().len(), 100);
+    assert_eq!(*wakeup_count.lock().unwrap(), 100);
+
+    let first_batch = bus.drain(60);
+    let second_batch = bus.drain(60);
+    assert_eq!(first_batch.len(), 60);
+    assert_eq!(second_batch.len(), 40);
+    assert_eq!(bus.qsize(), 0);
+
+    bus.publish(AppEvent::SearchStarted {
+        timestamp: 0.0,
+        search_id: "s1".into(),
+        keyword: "k".into(),
+        sources: vec![],
+    });
+    bus.publish(AppEvent::SearchCompleted {
+        timestamp: 0.0,
+        search_id: "s1".into(),
+        keyword: "k".into(),
+        results: vec![],
+        errors: BTreeMap::new(),
+        cancelled: false,
+    });
+    bus.publish(AppEvent::DownloadStateChanged {
+        timestamp: 0.0,
+        task_id: "t1".into(),
+        status: TaskStatus::Completed,
+        output_path: None,
+        error_message: None,
+        warning_message: None,
+        song_info: None,
+    });
+    assert_eq!(bus.qsize(), 3);
+    assert!(bus.get_nowait().is_some());
+    assert_eq!(bus.qsize(), 2);
+    bus.clear();
+    assert_eq!(bus.qsize(), 0);
+}
+
+#[test]
+fn test_logging_ring_buffer_file_and_windows_null_handle_safety() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bus = Arc::new(EventBus::new());
+    let log_cfg = LoggingConfig {
+        level: LevelFilter::INFO,
+        log_dir: Some(tmp.path().to_path_buf()),
+        log_filename: "app.log".to_string(),
+        max_records: 5,
+        enable_file: true,
+        enable_stream: false, // simulate missing console stream safely
+    };
+
+    let (subscriber, handle) = build_logging_subscriber(&log_cfg, Some(Arc::clone(&bus))).unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        for i in 0..8 {
+            tracing::info!("log line {i}");
+        }
+    });
+
+    let records = handle.ring.get_records();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[0].message, "log line 3");
+    assert_eq!(records[4].message, "log line 7");
+    assert!(!records[4].formatted.contains("\x1b["));
+
+    let events = bus.drain(20);
+    assert_eq!(events.len(), 8);
+    assert!(events
+        .iter()
+        .all(|ev| matches!(ev, AppEvent::Log { .. })));
+
+    let log_text = fs::read_to_string(tmp.path().join("app.log")).unwrap();
+    assert!(log_text.contains("log line 7"));
+
+    // Verify Windows GetStdHandle helper does not panic
+    let _ = has_valid_stderr_handle();
+}

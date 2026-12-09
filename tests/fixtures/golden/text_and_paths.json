@@ -1,0 +1,197 @@
+{
+  "clean_lrc": [
+    {
+      "input": "﻿[00:00.00]   \r\n[00:01.25]First Line\n[00:03.00]​\n[01:02:03.456]  \r\n[00:05.50]Second Line",
+      "expected": "[00:01.25]First Line\n[00:05.50]Second Line"
+    },
+    {
+      "input": "[ti:Test]\n[ar:Singer]\n[00:10.00]\n[00:12.00]Hello\n",
+      "expected": "[ti:Test]\n[ar:Singer]\n[00:12.00]Hello"
+    },
+    {
+      "input": "   \n[00:00.000]\n",
+      "expected": ""
+    }
+  ],
+  "legalize_string": [
+    {
+      "name": "html_and_emoji",
+      "input": "<b>晴天</b> &amp;amp; 周杰伦 🎵🚀 <script>x</script>",
+      "fit_gbk": true,
+      "max_len": 255,
+      "expected": "晴天 & 周杰伦"
+    },
+    {
+      "name": "escaped_unicode",
+      "input": "Track\\u0020Name<\\/b> \\\"Live\\\"",
+      "fit_gbk": true,
+      "max_len": 255,
+      "expected": "Track Name _Live_"
+    },
+    {
+      "name": "illegal_chars",
+      "input": "a/b:c*?\"<>|  \t  end",
+      "fit_gbk": true,
+      "max_len": 255,
+      "expected": "a_b_c______ end"
+    },
+    {
+      "name": "empty_after_strip",
+      "input": "🎵🔥   ​",
+      "fit_gbk": true,
+      "max_len": 255,
+      "expected": "NULL"
+    },
+    {
+      "name": "reserved_con",
+      "input": "CON",
+      "fit_gbk": true,
+      "max_len": 255,
+      "expected": "CON_"
+    }
+  ],
+  "cookies": [
+    {
+      "name": "semicolon_str",
+      "input": "MUSIC_U=abc123; __csrf=xyz; empty=",
+      "expected_dict": {
+        "MUSIC_U": "abc123",
+        "__csrf": "xyz",
+        "empty": ""
+      },
+      "expected_string_from_dict": "MUSIC_U=abc123; __csrf=xyz; empty=\"\""
+    },
+    {
+      "name": "json_str",
+      "input": "{\"uin\": \"1001\", \"skey\": \"@test\"}",
+      "expected_dict": {
+        "uin": "1001",
+        "skey": "@test"
+      },
+      "expected_string_from_dict": "uin=1001; skey=\"@test\""
+    },
+    {
+      "name": "blank",
+      "input": "   ",
+      "expected_dict": {},
+      "expected_string_from_dict": ""
+    }
+  ],
+  "hosts": [
+    {
+      "url": "https://music.163.com/#/playlist?id=1001",
+      "expected_host": "music.163.com",
+      "matches_netease": true,
+      "matches_qq": false
+    },
+    {
+      "url": "sub.y.qq.com/n/ryqq/playlist/2002",
+      "expected_host": "sub.y.qq.com",
+      "matches_netease": false,
+      "matches_qq": true
+    },
+    {
+      "url": "m.music.migu.cn/v4/music/playlist/3003",
+      "expected_host": "m.music.migu.cn",
+      "matches_migu": true
+    }
+  ],
+  "song_info_save_path": [
+    {
+      "name": "normal",
+      "song_name": "Sunny Day",
+      "identifier": "id001",
+      "ext": "mp3",
+      "work_dir": "C:\\musicdl_golden_out",
+      "parent_folder": null,
+      "expected_save_path": "C:\\musicdl_golden_out\\Sunny Day - id001.mp3",
+      "expected_len": 43
+    },
+    {
+      "name": "long_200",
+      "song_name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "identifier": "999",
+      "ext": "mp3",
+      "work_dir": "C:\\musicdl_golden_out",
+      "parent_folder": null,
+      "expected_save_path": "C:\\musicdl_golden_out\\AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA - 999.mp3",
+      "expected_len": 232
+    },
+    {
+      "name": "long_260",
+      "song_name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "identifier": "999",
+      "ext": "mp3",
+      "work_dir": "C:\\musicdl_golden_out",
+      "parent_folder": null,
+      "expected_save_path": "C:\\musicdl_golden_out\\AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.mp3",
+      "expected_len": 240
+    },
+    {
+      "name": "illegal_chars",
+      "song_name": "a/b:c*?",
+      "identifier": "x\\y",
+      "ext": "MP3",
+      "work_dir": "C:\\musicdl_golden_out",
+      "parent_folder": null,
+      "expected_save_path": "C:\\musicdl_golden_out\\a_b_c__ - x_y.mp3",
+      "expected_len": 39
+    },
+    {
+      "name": "reserved_con",
+      "song_name": "CON",
+      "identifier": "NUL",
+      "ext": "flac",
+      "work_dir": "C:\\musicdl_golden_out",
+      "parent_folder": null,
+      "expected_save_path": "C:\\musicdl_golden_out\\CON_ - NUL_.flac",
+      "expected_len": 38
+    },
+    {
+      "name": "missing_ext",
+      "song_name": "NoExt",
+      "identifier": "1",
+      "ext": null,
+      "work_dir": "C:\\musicdl_golden_out",
+      "parent_folder": null,
+      "expected_save_path": null,
+      "expected_len": null
+    },
+    {
+      "name": "with_parent",
+      "song_name": "Ep 01",
+      "identifier": "42",
+      "ext": "m4a",
+      "work_dir": "C:\\musicdl_golden_out",
+      "parent_folder": "Album: Title?",
+      "expected_save_path": "C:\\musicdl_golden_out\\Album_ Title_\\Ep 01 - 42.m4a",
+      "expected_len": 50
+    }
+  ],
+  "legalize_path_length": [
+    {
+      "name": "short",
+      "raw_path": "C:\\musicdl_golden_out\\Track - 101.flac",
+      "max_path": 240,
+      "keep_ext": true,
+      "with_hash_suffix": false,
+      "expected": "C:\\musicdl_golden_out\\Track - 101.flac"
+    },
+    {
+      "name": "long_260_no_hash",
+      "raw_path": "C:\\musicdl_golden_out\\BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB.mp3",
+      "max_path": 240,
+      "keep_ext": true,
+      "with_hash_suffix": false,
+      "expected": "C:\\musicdl_golden_out\\BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB.mp3"
+    },
+    {
+      "name": "long_260_with_hash",
+      "raw_path": "C:\\musicdl_golden_out\\BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB.mp3",
+      "max_path": 240,
+      "keep_ext": true,
+      "with_hash_suffix": true,
+      "expected": "C:\\musicdl_golden_out\\BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB-bab3.mp3"
+    }
+  ]
+}

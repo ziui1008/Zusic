@@ -1,0 +1,107 @@
+{
+  "sign": [
+    {
+      "name": "cgi_get_evkey",
+      "request": {
+        "comm": {
+          "cv": 13020508,
+          "v": 13020508,
+          "ct": "19",
+          "format": "json"
+        },
+        "music.vkey.GetEVkey.CgiGetEVkey": {
+          "module": "music.vkey.GetEVkey",
+          "method": "CgiGetEVkey",
+          "param": {
+            "filename": [
+              "AI00abcabc.flac"
+            ],
+            "guid": "00000000000000000000000000000000",
+            "songmid": [
+              "abc"
+            ],
+            "songtype": [
+              0
+            ]
+          }
+        }
+      },
+      "expected_sign": "zzc7e2e794z6btvzudxrrjcfl8hxkf3xjzmhg76f642ee"
+    },
+    {
+      "name": "search_mobile_unicode",
+      "request": {
+        "comm": {
+          "ct": "11",
+          "uid": "3931641530"
+        },
+        "music.search.SearchCgiService.DoSearchForQQMusicMobile": {
+          "module": "music.search.SearchCgiService",
+          "method": "DoSearchForQQMusicMobile",
+          "param": {
+            "query": "稻香",
+            "num_per_page": 10,
+            "page_num": 1,
+            "highlight": 1
+          }
+        }
+      },
+      "expected_sign": "zzc43187f7h6fpieix48vka4lfevo6aonrp8766d7a3c"
+    }
+  ],
+  "hash33": [
+    {
+      "s": "abc123",
+      "h": 0,
+      "expected": 1768482556
+    },
+    {
+      "s": "@e0a1b2c3d4",
+      "h": 5381,
+      "expected": 1531468526
+    },
+    {
+      "s": "稻香",
+      "h": 0,
+      "expected": 1071924
+    }
+  ],
+  "calc_md5": [
+    {
+      "parts": [
+        "qimei_qq_androidpzAuCmaFAaFaHrdakPjLIEqKrGnSOOvH",
+        "1700000000"
+      ],
+      "expected": "e5b20b202fdb7288521634a7de434a9b"
+    },
+    {
+      "parts": [
+        "abc",
+        "稻香"
+      ],
+      "expected": "528577feb679ff64fc9165e100874bcc"
+    }
+  ],
+  "aes_encrypt": [
+    {
+      "key_utf8": "1234567890abcdef",
+      "plaintext_utf8": "{\"androidId\":\"0011223344556677\",\"brand\":\"Xiaomi\",\"query\":\"稻香\"}",
+      "expected_hex": "57feee79d2f42412e0a4718abbf8f64c054161894195e19cc7438259980309fd4e6e6caceee8e058f56e7efb589cd9ac60d5936a5c42ebf52243355f18e647992c995e58ba3fdfa958d54bf373654a37",
+      "expected_base64": "V/7uedL0JBLgpHGKu/j2TAVBYYlBleGcx0OCWZgDCf1Obmys7ujgWPVufvtYnNmsYNWTalxC6/UiQzVfGOZHmSyZXli6P9+pWNVL83NlSjc="
+    }
+  ],
+  "credential_from_cookies": {
+    "cookies": {
+      "uin": "o123456789",
+      "qqmusic_key": "W_X_test_key",
+      "wxopenid": "openid_1"
+    },
+    "expected": {
+      "musicid": 123456789,
+      "musickey": "W_X_test_key",
+      "openid": "openid_1",
+      "str_musicid": "o123456789",
+      "login_type": 1
+    }
+  }
+}

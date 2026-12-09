@@ -1,0 +1,90 @@
+{
+  "eapi_encrypt_params": [
+    {
+      "name": "player_url_v1",
+      "url": "https://interface3.music.163.com/eapi/song/enhance/player/url/v1",
+      "payload": {
+        "ids": [
+          186016
+        ],
+        "level": "lossless",
+        "encodeType": "flac"
+      },
+      "expected_hex": "fa90b329e9614f79e79598f37dc2edb487f00d1bc4c9b24cd57e6c318b9073569338432cd7d98d1a3626e997a2c5312150bdbb6c8c7119a2bd207f68e6ccbb4d9378e8cf39169f2847b255bfe12a3ba0bb8bf5864e830c92efd81bd2d82fb752c44fccd68d7cf70a99d124c9b8b6d908d3e29647ba6b67e900d0430198cf9bbe22919417eaf5e34cc145823a8898f1a9f6f91da5d9f305e93408437e67cbe452",
+      "expected_payload_json": "{\"ids\": [186016], \"level\": \"lossless\", \"encodeType\": \"flac\"}"
+    },
+    {
+      "name": "v3_song_detail_unicode",
+      "url": "https://interface3.music.163.com/eapi/v3/song/detail",
+      "payload": {
+        "c": "[{\"id\": 123456, \"v\": 0}]",
+        "unicode": "晴天"
+      },
+      "expected_hex": "11675d69cf25e0559750ef4bf81ecc680607c372872a3914f346ed123220a487ea0ab20255cea6a962b0a31caabbfa24e67de404c05f1b15ca18cca300c14bb65876d7c453ea65b8e0de6ddc0b3872ac9608f0bedf440c7deb1c2ff043b83a5ade6446adfa03e68bea762a2b200f98f47459e58d66d90c16ac637cc25d92f958ef58492d798969c6d6790a4bdda24de4",
+      "expected_payload_json": "{\"c\": \"[{\\\"id\\\": 123456, \\\"v\\\": 0}]\", \"unicode\": \"\\u6674\\u5929\"}"
+    }
+  ],
+  "weapi_aes_encrypt": [
+    {
+      "name": "ascii",
+      "plaintext": "hello-world",
+      "key": "1234567890abcdef",
+      "expected_base64": "a3W0m3v6tuXVCq6SUJ1Qjw=="
+    },
+    {
+      "name": "unicode_zh",
+      "plaintext": "周杰伦 - 晴天",
+      "key": "1234567890abcdef",
+      "expected_base64": "/dno0KDi8KHtXscgPxDO0CSGNV1CbV3jDbhPuZ7GIrQ="
+    }
+  ],
+  "weapi_rsa_encrypt": [
+    {
+      "input": "1234567890abcdef",
+      "pub_key": "010001",
+      "modulus": "00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7",
+      "expected_hex": "bc05a756cb87b1a2674efda9e90a27d641dcbbe2e6b7be3b61193e47315c298183d409578ac80502bd441d82bf1611d6d9238bcaf64794d096417b726373fdd8cf4a9e9d31d198d6d785ffa3d0a2e8c621b4d6c019fabe0ca6f3a815d9f2a4875a0bcab968f331f394566e1162603ed1dd002aa89b47fd8dcbc77d2c6976efed"
+    }
+  ],
+  "weapi_encrypt_params": [
+    {
+      "name": "song_zh",
+      "payload": {
+        "id": "186016",
+        "lv": -1,
+        "tv": -1,
+        "title": "周杰伦"
+      },
+      "expected_payload_json": "{\"id\": \"186016\", \"lv\": -1, \"tv\": -1, \"title\": \"\\u5468\\u6770\\u4f26\"}",
+      "sec_key": "1234567890abcdef",
+      "expected_params_base64": "CHm5RVajse9H4OPZHx3MtzJxzPC/d5WociYLy/+f2K4j/aHuHk5ClnA5LJgMLjnRg3r0bgdMsqZYAh1vim94qnVCo7UrPane6FRIe0eebQR9GzkV+l/x3WY7mphsM/+nS9rDn/rAnVNCkLg1uMJn5g==",
+      "expected_enc_sec_key": "bc05a756cb87b1a2674efda9e90a27d641dcbbe2e6b7be3b61193e47315c298183d409578ac80502bd441d82bf1611d6d9238bcaf64794d096417b726373fdd8cf4a9e9d31d198d6d785ffa3d0a2e8c621b4d6c019fabe0ca6f3a815d9f2a4875a0bcab968f331f394566e1162603ed1dd002aa89b47fd8dcbc77d2c6976efed"
+    },
+    {
+      "name": "search_zh",
+      "payload": {
+        "s": "晴天",
+        "type": 1,
+        "limit": 10,
+        "offset": 0
+      },
+      "expected_payload_json": "{\"s\": \"\\u6674\\u5929\", \"type\": 1, \"limit\": 10, \"offset\": 0}",
+      "sec_key": "1234567890abcdef",
+      "expected_params_base64": "wN568xlcjXWlyDjYevL9LYdgDAfcmQ/DdicbM9Usa+WCqIAUmtNjuni5M1vM03HJpLGCwHew1ozdNlK2FAGY6q+3vmLvABRJ3dul80IdwZcDCpT9yZHqSvWa7iHNmuk9",
+      "expected_enc_sec_key": "bc05a756cb87b1a2674efda9e90a27d641dcbbe2e6b7be3b61193e47315c298183d409578ac80502bd441d82bf1611d6d9238bcaf64794d096417b726373fdd8cf4a9e9d31d198d6d785ffa3d0a2e8c621b4d6c019fabe0ca6f3a815d9f2a4875a0bcab968f331f394566e1162603ed1dd002aa89b47fd8dcbc77d2c6976efed"
+    },
+    {
+      "name": "parity_monkeypatched_urandom",
+      "payload": {
+        "id": "186016",
+        "lv": -1,
+        "tv": -1,
+        "title": "周杰伦"
+      },
+      "expected_payload_json": "{\"id\": \"186016\", \"lv\": -1, \"tv\": -1, \"title\": \"\\u5468\\u6770\\u4f26\"}",
+      "sec_key": "6227414243444546",
+      "expected_params_base64": "GNTs2B0oqbNw7HTujAtfCf9Sf2s2SlQtU4fF1zf8XMAx2Eu5R23DoEypHCH9Ajoq8uYwNZStlD/FP1Uq9ZY7sSSSeglwETxnuH9xWTVTNY+vtPfor5FC1PPrOg9OKUFLXxtbPdUQHECgpcVzZ1EZ/g==",
+      "expected_enc_sec_key": "2b1488449d7120896cff62c211e7a7ea735bb4ead4e74871becad32da76fb89867711e79fdb7c9f7875b30bb1a3349cdbb9a7f4d6cd99c3679d057e39088f49a22b5f1fb4fbc35b311dff2db877bc49de17f7d7bd6e96a573d04d216b7366ea9621eb8aff7124c533de128488ebc00500fb8f1c73028a9f7336f29446d141b05"
+    }
+  ]
+}

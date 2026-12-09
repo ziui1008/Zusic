@@ -1,0 +1,79 @@
+{
+  "constants": {
+    "appid": 3116,
+    "clientver": 11440,
+    "signature_web_secret": "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt",
+    "sign_key_secret": "185672dd44712f60bb1736df5a377e82",
+    "signature_android_secret": "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
+  },
+  "signature_android": {
+    "params": {
+      "dfid": "-",
+      "mid": "123456789",
+      "uuid": "-",
+      "appid": 3116,
+      "clientver": 11440,
+      "clienttime": 1700000000,
+      "hash": "AABBCCDDEEFF00112233445566778899",
+      "quality": "flac",
+      "meta": {
+        "nested": [
+          1,
+          2,
+          "测试"
+        ]
+      }
+    },
+    "data": "{\"cmd\":21,\"behavior\":\"download\"}",
+    "expected": "722cdb9297e63af213e009699a6f4a3b"
+  },
+  "signature_android_with_secret": {
+    "params": {
+      "dfid": "-",
+      "mid": "123456789",
+      "uuid": "-",
+      "appid": 3116,
+      "clientver": 11440,
+      "clienttime": 1700000000,
+      "hash": "AABBCCDDEEFF00112233445566778899",
+      "quality": "flac",
+      "meta": {
+        "nested": [
+          1,
+          2,
+          "测试"
+        ]
+      }
+    },
+    "data": "{\"cmd\":21,\"behavior\":\"download\"}",
+    "secret": "OIlwieks28dk2k092lksi2UIkp",
+    "expected": "12e023f93996cd884acad0730f295861"
+  },
+  "signature_web": {
+    "params": {
+      "album_id": "998877",
+      "page": 1,
+      "pagesize": 30,
+      "userid": 0,
+      "keyword": "晴天"
+    },
+    "expected": "ecb17437f7453df17576f8bbfaaa1a02"
+  },
+  "sign_key": {
+    "hash_value": "HASH123",
+    "mid": "MID456",
+    "userid": 0,
+    "appid": 3116,
+    "expected": "15a1a388b2b5eb6a6fac40bf4ecabaa3"
+  },
+  "calculate_mid": [
+    {
+      "seed": "seed-guid-1",
+      "expected": "7741087915172425794460292190428133178"
+    },
+    {
+      "seed": "00000000-0000-0000-0000-000000000001",
+      "expected": "267702046759589088034232510392201703263"
+    }
+  ]
+}

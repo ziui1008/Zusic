@@ -1,0 +1,1946 @@
+//! Headless `ZusicAppService` facade coordinating search, playlist parsing, downloads, covers, and config.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use tokio::sync::Semaphore;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use zusic_core::{
+    now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput, DownloadTask, ErrorCode,
+    EventBus, LogEntry, PlaylistResult, RequestOverrides, RequestPhase, RingBufferHandle,
+    SearchRequest, SongInfo,
+};
+use zusic_download::DownloadManager;
+use zusic_net::{AudioProbe, HttpClient, HttpRequestOptions, HttpTransport};
+use zusic_sources::{
+    make_factory, AdapterContext, ProgressCallback, SearchOptions, SourceAdapter,
+    SourceAdapterFactory, SourceMetadata, SourceRegistry, MAINSTREAM_FIVE_IDS,
+};
+
+const DEFAULT_WORKER_THREADS: usize = 4;
+
+struct ServiceState {
+    operations: HashMap<String, CancellationToken>,
+    op_handles: HashMap<String, JoinHandle<()>>,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+pub struct ZusicAppServiceBuilder {
+    config: Option<AppConfig>,
+    config_path: Option<PathBuf>,
+    event_bus: Option<Arc<EventBus>>,
+    transport: Option<Arc<dyn HttpTransport>>,
+    http_client: Option<Arc<HttpClient>>,
+    audio_probe: Option<Arc<AudioProbe>>,
+    registry: Option<Arc<SourceRegistry>>,
+    download_manager: Option<Arc<DownloadManager>>,
+    log_ring: Option<RingBufferHandle>,
+    worker_threads: Option<usize>,
+}
+
+impl ZusicAppServiceBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn config(mut self, config: AppConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    pub fn config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(path.into());
+        self
+    }
+
+    pub fn event_bus(mut self, event_bus: Arc<EventBus>) -> Self {
+        self.event_bus = Some(event_bus);
+        self
+    }
+
+    pub fn transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    pub fn http_client(mut self, http_client: Arc<HttpClient>) -> Self {
+        self.http_client = Some(http_client);
+        self
+    }
+
+    pub fn audio_probe(mut self, audio_probe: Arc<AudioProbe>) -> Self {
+        self.audio_probe = Some(audio_probe);
+        self
+    }
+
+    pub fn registry(mut self, registry: Arc<SourceRegistry>) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    pub fn download_manager(mut self, download_manager: Arc<DownloadManager>) -> Self {
+        self.download_manager = Some(download_manager);
+        self
+    }
+
+    pub fn log_ring(mut self, log_ring: RingBufferHandle) -> Self {
+        self.log_ring = Some(log_ring);
+        self
+    }
+
+    pub fn worker_threads(mut self, threads: usize) -> Self {
+        self.worker_threads = Some(threads.max(1));
+        self
+    }
+
+    pub fn build(self) -> ZusicAppService {
+        let threads = self.worker_threads.unwrap_or(DEFAULT_WORKER_THREADS).max(1);
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(threads)
+                .thread_name("zusic-app-worker")
+                .enable_all()
+                .build()
+                .expect("failed to build ZusicAppService Tokio runtime"),
+        );
+        let runtime_handle = runtime.handle().clone();
+
+        let resolved_config = match (self.config, &self.config_path) {
+            (Some(cfg), _) => cfg,
+            (None, Some(path)) => AppConfig::load(Some(path.as_path())),
+            (None, None) => AppConfig::default(),
+        };
+
+        let event_bus = self.event_bus.unwrap_or_else(|| Arc::new(EventBus::new()));
+        if let Some(ref ring) = self.log_ring {
+            ring.set_event_bus(Some(Arc::clone(&event_bus)));
+        }
+
+        let http_client = match self.http_client {
+            Some(client) => {
+                client.update_config(resolved_config.clone());
+                client
+            }
+            None => match self.transport {
+                Some(t) => Arc::new(HttpClient::with_transport(resolved_config.clone(), t)),
+                None => Arc::new(HttpClient::new(resolved_config.clone())),
+            },
+        };
+
+        let audio_probe = self
+            .audio_probe
+            .unwrap_or_else(|| Arc::new(AudioProbe::new(Arc::clone(&http_client))));
+        let registry = self
+            .registry
+            .unwrap_or_else(|| Arc::new(SourceRegistry::new(true)));
+        let download_manager = self.download_manager.unwrap_or_else(|| {
+            Arc::new(
+                DownloadManager::new(
+                    resolved_config.clone(),
+                    Arc::clone(&event_bus),
+                    Arc::clone(&http_client),
+                )
+                .with_runtime_handle(runtime_handle.clone()),
+            )
+        });
+
+        ZusicAppService {
+            runtime: Mutex::new(Some(runtime)),
+            runtime_handle,
+            config: Arc::new(RwLock::new(resolved_config)),
+            config_path: self.config_path,
+            event_bus,
+            http_client,
+            audio_probe,
+            registry,
+            download_manager,
+            log_ring: self.log_ring,
+            state: Arc::new(Mutex::new(ServiceState {
+                operations: HashMap::new(),
+                op_handles: HashMap::new(),
+                shutdown: false,
+            })),
+        }
+    }
+}
+
+/// Headless application service facade owning the shared Tokio runtime, config,
+/// `EventBus`, `HttpClient`, `AudioProbe`, `SourceRegistry`, and `DownloadManager`.
+pub struct ZusicAppService {
+    runtime: Mutex<Option<Arc<tokio::runtime::Runtime>>>,
+    runtime_handle: tokio::runtime::Handle,
+    config: Arc<RwLock<AppConfig>>,
+    config_path: Option<PathBuf>,
+    event_bus: Arc<EventBus>,
+    http_client: Arc<HttpClient>,
+    audio_probe: Arc<AudioProbe>,
+    registry: Arc<SourceRegistry>,
+    download_manager: Arc<DownloadManager>,
+    log_ring: Option<RingBufferHandle>,
+    state: Arc<Mutex<ServiceState>>,
+}
+
+impl ZusicAppService {
+    /// Construct a `ZusicAppService`.
+    ///
+    /// When both `config` and `config_path` are `None` (e.g. in isolated tests),
+    /// `AppConfig::default()` is used directly without reading `%APPDATA%`.
+    pub fn new(
+        config: Option<AppConfig>,
+        config_path: Option<PathBuf>,
+        transport: Option<Arc<dyn HttpTransport>>,
+        log_ring: Option<RingBufferHandle>,
+    ) -> Self {
+        let mut builder = ZusicAppServiceBuilder::new();
+        if let Some(cfg) = config {
+            builder = builder.config(cfg);
+        }
+        if let Some(path) = config_path {
+            builder = builder.config_path(path);
+        }
+        if let Some(t) = transport {
+            builder = builder.transport(t);
+        }
+        if let Some(ring) = log_ring {
+            builder = builder.log_ring(ring);
+        }
+        builder.build()
+    }
+
+    pub fn with_defaults() -> Self {
+        Self::new(None, None, None, None)
+    }
+
+    pub fn builder() -> ZusicAppServiceBuilder {
+        ZusicAppServiceBuilder::new()
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_path.clone()
+    }
+
+    pub fn event_bus(&self) -> &Arc<EventBus> {
+        &self.event_bus
+    }
+
+    pub fn http_client(&self) -> &Arc<HttpClient> {
+        &self.http_client
+    }
+
+    pub fn audio_probe(&self) -> &Arc<AudioProbe> {
+        &self.audio_probe
+    }
+
+    pub fn registry(&self) -> &Arc<SourceRegistry> {
+        &self.registry
+    }
+
+    pub fn download_manager(&self) -> &Arc<DownloadManager> {
+        &self.download_manager
+    }
+
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime_handle.clone()
+    }
+
+    pub fn list_source_metadata(&self) -> Vec<SourceMetadata> {
+        self.registry.list_metadata()
+    }
+
+    pub fn available_source_ids(&self) -> Vec<String> {
+        self.registry.available_source_ids()
+    }
+
+    pub fn mainstream_five_ids(&self) -> &'static [&'static str] {
+        MAINSTREAM_FIVE_IDS
+    }
+
+    pub fn register_source_adapter(
+        &self,
+        factory: Arc<dyn SourceAdapterFactory>,
+    ) -> Result<String, AppError> {
+        self.registry.register(factory)
+    }
+
+    pub fn register_adapter_fn<F>(
+        &self,
+        metadata: SourceMetadata,
+        ctor: F,
+    ) -> Result<String, AppError>
+    where
+        F: Fn() -> Arc<dyn SourceAdapter> + Send + Sync + 'static,
+    {
+        self.registry.register(make_factory(metadata, ctor))
+    }
+
+    fn resolve_search_sources(&self, request: &SearchRequest, cfg: &AppConfig) -> Vec<String> {
+        if !request.sources.is_empty() {
+            return request.sources.clone();
+        }
+        let mut resolved = Vec::new();
+        for sid in &cfg.enabled_sources {
+            if !self.registry.contains(sid) {
+                continue;
+            }
+            if let Some(ov) = cfg.get_source_override(Some(sid)) {
+                if !ov.enabled {
+                    continue;
+                }
+            }
+            resolved.push(sid.clone());
+        }
+        resolved
+    }
+
+    fn run_on_service_runtime<F, T>(&self, fut: F) -> Result<T, AppError>
+    where
+        F: Future<Output = Result<T, AppError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.runtime_handle.spawn(async move {
+            let res = fut.await;
+            let _ = tx.send(res);
+        });
+        rx.recv().map_err(|_| {
+            AppError::cancelled("ZusicAppService runtime terminated before completion.", None)
+        })?
+    }
+
+    pub fn start_search(&self, request: SearchRequest) -> Result<String, AppError> {
+        let op_id = Uuid::new_v4().simple().to_string();
+        let cancel_token = CancellationToken::new();
+        let cfg = self.config();
+        let target_sources = self.resolve_search_sources(&request, &cfg);
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+            guard.op_handles.retain(|_, h| !h.is_finished());
+            guard
+                .operations
+                .insert(op_id.clone(), cancel_token.clone());
+        }
+
+        self.event_bus.publish(AppEvent::SearchStarted {
+            timestamp: now_epoch_seconds(),
+            search_id: op_id.clone(),
+            keyword: request.keyword.clone(),
+            sources: target_sources.clone(),
+        });
+
+        let event_bus = Arc::clone(&self.event_bus);
+        let http_client = Arc::clone(&self.http_client);
+        let audio_probe = Arc::clone(&self.audio_probe);
+        let registry = Arc::clone(&self.registry);
+        let state = Arc::clone(&self.state);
+        let op_id_task = op_id.clone();
+
+        let jh = self.runtime_handle.spawn(async move {
+            let (all_results, errors) = run_search_internal(
+                &op_id_task,
+                &request,
+                &target_sources,
+                &cfg,
+                &cancel_token,
+                &event_bus,
+                &http_client,
+                &audio_probe,
+                &registry,
+                true,
+            )
+            .await;
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.operations.remove(&op_id_task);
+            }
+
+            event_bus.publish(AppEvent::SearchCompleted {
+                timestamp: now_epoch_seconds(),
+                search_id: op_id_task,
+                keyword: request.keyword,
+                results: all_results,
+                errors,
+                cancelled: cancel_token.is_cancelled(),
+            });
+        });
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown {
+                guard.op_handles.insert(op_id.clone(), jh);
+            }
+        }
+
+        Ok(op_id)
+    }
+
+    pub async fn search_async(
+        &self,
+        request: SearchRequest,
+        cancel: CancellationToken,
+    ) -> Result<Vec<SongInfo>, AppError> {
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Search cancelled.", None));
+        }
+        let keyword = request.keyword.trim();
+        if keyword.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Search keyword must not be empty.",
+            ));
+        }
+        let cfg = self.config();
+        let target_sources = self.resolve_search_sources(&request, &cfg);
+        let op_id = Uuid::new_v4().simple().to_string();
+
+        let (results, _errors) = run_search_internal(
+            &op_id,
+            &request,
+            &target_sources,
+            &cfg,
+            &cancel,
+            &self.event_bus,
+            &self.http_client,
+            &self.audio_probe,
+            &self.registry,
+            false,
+        )
+        .await;
+
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Search cancelled.", None));
+        }
+        Ok(results)
+    }
+
+    pub fn search_sync(&self, request: SearchRequest) -> Result<Vec<SongInfo>, AppError> {
+        let cfg = self.config();
+        let target_sources = self.resolve_search_sources(&request, &cfg);
+        if request.keyword.trim().is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Search keyword must not be empty.",
+            ));
+        }
+        let event_bus = Arc::clone(&self.event_bus);
+        let http_client = Arc::clone(&self.http_client);
+        let audio_probe = Arc::clone(&self.audio_probe);
+        let registry = Arc::clone(&self.registry);
+        self.run_on_service_runtime(async move {
+            let op_id = Uuid::new_v4().simple().to_string();
+            let cancel = CancellationToken::new();
+            let (results, _errors) = run_search_internal(
+                &op_id,
+                &request,
+                &target_sources,
+                &cfg,
+                &cancel,
+                &event_bus,
+                &http_client,
+                &audio_probe,
+                &registry,
+                false,
+            )
+            .await;
+            Ok(results)
+        })
+    }
+
+    fn normalize_url(url: &str) -> String {
+        let text = url.trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        if !text.contains("://") {
+            format!("https://{text}")
+        } else {
+            text.to_string()
+        }
+    }
+
+    pub async fn parse_playlist_async(
+        &self,
+        playlist_url: &str,
+        cancel: &CancellationToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> Result<PlaylistResult, AppError> {
+        parse_playlist_internal(
+            playlist_url,
+            &self.config(),
+            &self.http_client,
+            &self.audio_probe,
+            &self.registry,
+            cancel,
+            on_progress,
+        )
+        .await
+    }
+
+    pub fn parse_playlist(
+        &self,
+        playlist_url: &str,
+        cancel: Option<&CancellationToken>,
+        on_progress: Option<ProgressCallback>,
+    ) -> Result<PlaylistResult, AppError> {
+        let cancel_tok = cancel.cloned().unwrap_or_default();
+        let url = playlist_url.to_string();
+        let cfg = self.config();
+        let http_client = Arc::clone(&self.http_client);
+        let audio_probe = Arc::clone(&self.audio_probe);
+        let registry = Arc::clone(&self.registry);
+        self.run_on_service_runtime(async move {
+            parse_playlist_internal(
+                &url,
+                &cfg,
+                &http_client,
+                &audio_probe,
+                &registry,
+                &cancel_tok,
+                on_progress,
+            )
+            .await
+        })
+    }
+
+    pub fn start_playlist_parse(&self, playlist_url: &str) -> Result<String, AppError> {
+        let op_id = Uuid::new_v4().simple().to_string();
+        let cancel_token = CancellationToken::new();
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+            guard.op_handles.retain(|_, h| !h.is_finished());
+            guard
+                .operations
+                .insert(op_id.clone(), cancel_token.clone());
+        }
+
+        self.event_bus.publish(AppEvent::PlaylistStarted {
+            timestamp: now_epoch_seconds(),
+            request_id: op_id.clone(),
+            playlist_url: playlist_url.to_string(),
+        });
+
+        let cfg = self.config();
+        let event_bus = Arc::clone(&self.event_bus);
+        let http_client = Arc::clone(&self.http_client);
+        let audio_probe = Arc::clone(&self.audio_probe);
+        let registry = Arc::clone(&self.registry);
+        let state = Arc::clone(&self.state);
+        let op_id_task = op_id.clone();
+        let url_owned = playlist_url.to_string();
+
+        let jh = self.runtime_handle.spawn(async move {
+            let bus_prog = Arc::clone(&event_bus);
+            let req_id_prog = op_id_task.clone();
+            let on_prog: ProgressCallback = Arc::new(move |src, completed, total| {
+                bus_prog.publish(AppEvent::PlaylistProgress {
+                    timestamp: now_epoch_seconds(),
+                    request_id: req_id_prog.clone(),
+                    source: src.to_string(),
+                    completed,
+                    total,
+                    message: format!("{src}: {completed}/{total}"),
+                });
+            });
+
+            let res = parse_playlist_internal(
+                &url_owned,
+                &cfg,
+                &http_client,
+                &audio_probe,
+                &registry,
+                &cancel_token,
+                Some(on_prog),
+            )
+            .await;
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.operations.remove(&op_id_task);
+            }
+
+            match res {
+                Ok(result) => {
+                    event_bus.publish(AppEvent::PlaylistCompleted {
+                        timestamp: now_epoch_seconds(),
+                        request_id: op_id_task,
+                        source: result.source,
+                        playlist_id: result.playlist_id,
+                        playlist_name: result.playlist_name,
+                        playlist_url: result.playlist_url,
+                        tracks: result.tracks,
+                        failed_count: result.failed_count,
+                        warnings: result.warnings,
+                        cancelled: cancel_token.is_cancelled(),
+                    });
+                }
+                Err(err) => {
+                    if err.code == ErrorCode::Cancelled || cancel_token.is_cancelled() {
+                        event_bus.publish(AppEvent::PlaylistCompleted {
+                            timestamp: now_epoch_seconds(),
+                            request_id: op_id_task,
+                            source: String::new(),
+                            playlist_id: String::new(),
+                            playlist_name: String::new(),
+                            playlist_url: url_owned,
+                            tracks: Vec::new(),
+                            failed_count: 0,
+                            warnings: Vec::new(),
+                            cancelled: true,
+                        });
+                    } else {
+                        event_bus.publish(AppEvent::PlaylistFailed {
+                            timestamp: now_epoch_seconds(),
+                            request_id: op_id_task,
+                            playlist_url: url_owned,
+                            error_message: err.to_string(),
+                            error_code: err.code.as_str().to_string(),
+                        });
+                    }
+                }
+            }
+        });
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown {
+                guard.op_handles.insert(op_id.clone(), jh);
+            }
+        }
+
+        Ok(op_id)
+    }
+
+    pub fn cancel_operation(&self, op_id: &str) -> bool {
+        let token = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.operations.get(op_id).cloned()
+        };
+        if let Some(tok) = token {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_all_operations(&self) -> usize {
+        let tokens: Vec<CancellationToken> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.operations.values().cloned().collect()
+        };
+        let count = tokens.len();
+        for tok in tokens {
+            tok.cancel();
+        }
+        count
+    }
+
+    pub fn enqueue_downloads(
+        &self,
+        songs: &[SongInfo],
+        context_label: &str,
+    ) -> Result<Vec<DownloadTask>, AppError> {
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+        }
+        self.download_manager.enqueue(songs, context_label)
+    }
+
+    pub fn cancel_download(&self, task_id: &str) -> bool {
+        self.download_manager.cancel_task(task_id)
+    }
+
+    pub fn cancel_all_downloads(&self) -> usize {
+        self.download_manager.cancel_all()
+    }
+
+    pub fn retry_failed_downloads(&self) -> Vec<DownloadTask> {
+        self.download_manager.retry_failed()
+    }
+
+    pub fn clear_completed_downloads(&self, include_cancelled: bool) -> usize {
+        self.download_manager.clear_completed(include_cancelled)
+    }
+
+    pub fn list_download_tasks(&self) -> Vec<DownloadTask> {
+        self.download_manager.list_tasks()
+    }
+
+    pub fn get_download_task(&self, task_id: &str) -> Option<DownloadTask> {
+        self.download_manager.get_task(task_id)
+    }
+
+    pub async fn fetch_cover_bytes_async(
+        &self,
+        cover_url: &str,
+        song_info: Option<&SongInfo>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, AppError> {
+        let (bytes, _) =
+            fetch_cover_with_mime(&self.http_client, cover_url, song_info, cancel).await?;
+        Ok(bytes)
+    }
+
+    pub fn fetch_cover_bytes(
+        &self,
+        cover_url: &str,
+        song_info: Option<&SongInfo>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<u8>, AppError> {
+        let url = cover_url.to_string();
+        let song_owned = song_info.cloned();
+        let cancel_tok = cancel.cloned().unwrap_or_default();
+        let http_client = Arc::clone(&self.http_client);
+        self.run_on_service_runtime(async move {
+            let (bytes, _) =
+                fetch_cover_with_mime(&http_client, &url, song_owned.as_ref(), &cancel_tok).await?;
+            Ok(bytes)
+        })
+    }
+
+    pub fn start_cover_fetch(
+        &self,
+        identifier: impl Into<String>,
+        cover_url: impl Into<String>,
+        song_info: Option<SongInfo>,
+    ) -> String {
+        let identifier = identifier.into();
+        let cover_url = cover_url.into();
+        let op_id = Uuid::new_v4().simple().to_string();
+        let cancel_token = CancellationToken::new();
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return String::new();
+            }
+            guard.op_handles.retain(|_, h| !h.is_finished());
+            guard
+                .operations
+                .insert(op_id.clone(), cancel_token.clone());
+        }
+
+        let http_client = Arc::clone(&self.http_client);
+        let event_bus = Arc::clone(&self.event_bus);
+        let state = Arc::clone(&self.state);
+        let op_id_task = op_id.clone();
+
+        let jh = self.runtime_handle.spawn(async move {
+            let res =
+                fetch_cover_with_mime(&http_client, &cover_url, song_info.as_ref(), &cancel_token)
+                    .await;
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.operations.remove(&op_id_task);
+            }
+
+            match res {
+                Ok((bytes, mime_type)) => {
+                    event_bus.publish(AppEvent::CoverFetched {
+                        timestamp: now_epoch_seconds(),
+                        identifier,
+                        cover_url,
+                        image_bytes: bytes,
+                        mime_type,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::debug!("Cover preview fetch failed for {}: {}", cover_url, err);
+                    event_bus.publish(AppEvent::CoverFetched {
+                        timestamp: now_epoch_seconds(),
+                        identifier,
+                        cover_url,
+                        image_bytes: Vec::new(),
+                        mime_type: String::new(),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        });
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown {
+                guard.op_handles.insert(op_id.clone(), jh);
+            }
+        }
+
+        op_id
+    }
+
+    pub fn update_config(
+        &self,
+        new_config: AppConfig,
+        save: bool,
+    ) -> Result<AppConfig, AppError> {
+        let cfg = new_config.normalized();
+        {
+            let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+            *guard = cfg.clone();
+        }
+        self.http_client.update_config(cfg.clone());
+        self.download_manager.update_config(cfg.clone());
+        if save {
+            cfg.save(self.config_path.as_deref()).map_err(|e| {
+                AppError::with_cause(
+                    ErrorCode::InvalidInput,
+                    format!("Failed to save config: {e}"),
+                    None,
+                    e,
+                )
+            })?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn get_logs(&self) -> Vec<LogEntry> {
+        match self.log_ring {
+            Some(ref ring) => ring.get_records(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn shutdown(&self, cancel_active: bool) {
+        let op_handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            if cancel_active {
+                for tok in guard.operations.values() {
+                    tok.cancel();
+                }
+                guard.operations.clear();
+            }
+            guard.op_handles.drain().map(|(_, h)| h).collect()
+        };
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            let rt_opt = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(rt) = rt_opt {
+                let dm = Arc::clone(&self.download_manager);
+                rt.block_on(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        dm.shutdown_and_wait(cancel_active).await;
+                        for h in op_handles {
+                            let _ = h.await;
+                        }
+                    })
+                    .await;
+                });
+            } else {
+                self.download_manager.shutdown(cancel_active);
+            }
+        } else {
+            self.download_manager.shutdown(cancel_active);
+            if cancel_active {
+                for h in op_handles {
+                    h.abort();
+                }
+            }
+        }
+
+        self.http_client.close();
+    }
+}
+
+impl Drop for ZusicAppService {
+    fn drop(&mut self) {
+        let already_shutdown = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown
+        };
+        if !already_shutdown {
+            self.shutdown(true);
+        }
+        let rt_opt = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(rt) = rt_opt {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Dropping a Tokio Runtime on a Tokio runtime thread panics; offload cleanly.
+                let _ = std::thread::spawn(move || {
+                    if let Ok(owned) = Arc::try_unwrap(rt) {
+                        owned.shutdown_timeout(Duration::from_millis(250));
+                    }
+                })
+                .join();
+            } else if let Ok(owned) = Arc::try_unwrap(rt) {
+                owned.shutdown_timeout(Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_search_internal(
+    op_id: &str,
+    request: &SearchRequest,
+    target_sources: &[String],
+    cfg: &AppConfig,
+    cancel: &CancellationToken,
+    event_bus: &Arc<EventBus>,
+    http_client: &Arc<HttpClient>,
+    audio_probe: &Arc<AudioProbe>,
+    registry: &Arc<SourceRegistry>,
+    emit_events: bool,
+) -> (Vec<SongInfo>, BTreeMap<String, String>) {
+    let mut all_results = Vec::new();
+    let mut errors = BTreeMap::new();
+
+    let keyword = request.keyword.trim();
+    if keyword.is_empty() {
+        let err_msg = "Search keyword must not be empty.".to_string();
+        errors.insert("_input".to_string(), err_msg.clone());
+        if emit_events {
+            event_bus.publish(AppEvent::SearchFailed {
+                timestamp: now_epoch_seconds(),
+                search_id: op_id.to_string(),
+                source: String::new(),
+                error_message: err_msg,
+                error_code: ErrorCode::InvalidInput.as_str().to_string(),
+            });
+        }
+        return (all_results, errors);
+    }
+
+    if target_sources.is_empty() || cancel.is_cancelled() {
+        return (all_results, errors);
+    }
+
+    let max_workers = cfg.default_threads.min(target_sources.len()).max(1);
+    let sem = Arc::new(Semaphore::new(max_workers));
+    let mut join_set: JoinSet<(usize, String, Result<Vec<SongInfo>, AppError>)> = JoinSet::new();
+
+    for (idx, sid) in target_sources.iter().enumerate() {
+        let sem_clone = Arc::clone(&sem);
+        let sid_owned = sid.clone();
+        let kw_owned = keyword.to_string();
+        let limit = request.search_size_per_source;
+        let rule = request.search_rules.get(sid).cloned().unwrap_or_default();
+        let cfg_clone = cfg.clone();
+        let http_clone = Arc::clone(http_client);
+        let probe_clone = Arc::clone(audio_probe);
+        let reg_clone = Arc::clone(registry);
+        let cancel_clone = cancel.clone();
+        let bus_clone = Arc::clone(event_bus);
+        let op_id_owned = op_id.to_string();
+
+        join_set.spawn(async move {
+            let _permit = match sem_clone.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        idx,
+                        sid_owned.clone(),
+                        Err(AppError::cancelled("Search semaphore closed", Some(&sid_owned))),
+                    );
+                }
+            };
+            if cancel_clone.is_cancelled() {
+                return (
+                    idx,
+                    sid_owned.clone(),
+                    Err(AppError::cancelled("Search cancelled.", Some(&sid_owned))),
+                );
+            }
+            let adapter = match reg_clone.create(&sid_owned) {
+                Ok(a) => a,
+                Err(e) => return (idx, sid_owned, Err(e)),
+            };
+            let ctx = AdapterContext::new(cfg_clone, http_clone, probe_clone);
+            let opts = SearchOptions {
+                limit,
+                rule,
+                request_overrides: None,
+            };
+            let on_progress: Option<ProgressCallback> = if emit_events {
+                Some(Arc::new(move |src, completed, total| {
+                    bus_clone.publish(AppEvent::SearchProgress {
+                        timestamp: now_epoch_seconds(),
+                        search_id: op_id_owned.clone(),
+                        source: src.to_string(),
+                        completed,
+                        total,
+                        message: format!("{src}: {completed}/{total}"),
+                    });
+                }))
+            } else {
+                None
+            };
+
+            let res = adapter
+                .search(&ctx, &kw_owned, opts, cancel_clone, on_progress)
+                .await;
+            (idx, sid_owned, res)
+        });
+    }
+
+    let mut per_source_results: Vec<Vec<SongInfo>> = vec![Vec::new(); target_sources.len()];
+
+    loop {
+        if cancel.is_cancelled() {
+            join_set.abort_all();
+            break;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                join_set.abort_all();
+                break;
+            }
+            joined = join_set.join_next() => {
+                match joined {
+                    None => break,
+                    Some(Ok((idx, sid, Ok(songs)))) => {
+                        per_source_results[idx] = songs;
+                        let _ = sid;
+                    }
+                    Some(Ok((_idx, sid, Err(err)))) => {
+                        if err.code == ErrorCode::Cancelled {
+                            continue;
+                        }
+                        let msg = err.to_string();
+                        errors.insert(sid.clone(), msg.clone());
+                        if emit_events {
+                            event_bus.publish(AppEvent::SearchFailed {
+                                timestamp: now_epoch_seconds(),
+                                search_id: op_id.to_string(),
+                                source: sid,
+                                error_message: msg,
+                                error_code: err.code.as_str().to_string(),
+                            });
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        if join_err.is_cancelled() {
+                            continue;
+                        }
+                        tracing::warn!("Search task panicked: {}", join_err);
+                    }
+                }
+            }
+        }
+    }
+
+    for list in per_source_results {
+        all_results.extend(list);
+    }
+
+    (all_results, errors)
+}
+
+async fn parse_playlist_internal(
+    playlist_url: &str,
+    cfg: &AppConfig,
+    http_client: &Arc<HttpClient>,
+    audio_probe: &Arc<AudioProbe>,
+    registry: &Arc<SourceRegistry>,
+    cancel: &CancellationToken,
+    on_progress: Option<ProgressCallback>,
+) -> Result<PlaylistResult, AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled("Playlist parsing cancelled.", None));
+    }
+
+    let normalized = ZusicAppService::normalize_url(playlist_url);
+    if normalized.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Playlist URL must not be empty.",
+        ));
+    }
+
+    let resolved_url = http_client
+        .resolve_redirect_url(&normalized, None, RequestPhase::Parse, None, cancel.clone())
+        .await?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled("Playlist parsing cancelled.", None));
+    }
+
+    let ctx = AdapterContext::new(
+        cfg.clone(),
+        Arc::clone(http_client),
+        Arc::clone(audio_probe),
+    );
+
+    for source_id in registry.available_source_ids() {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Playlist parsing cancelled.", None));
+        }
+        let Ok(adapter) = registry.create(&source_id) else {
+            continue;
+        };
+        let can_handle = match adapter
+            .can_handle_playlist_async(&ctx, &resolved_url, cancel.clone())
+            .await
+        {
+            Ok(flag) => flag,
+            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+            Err(_) => false,
+        };
+        if can_handle {
+            return adapter
+                .parse_playlist(
+                    &ctx,
+                    &resolved_url,
+                    RequestOverrides::default(),
+                    cancel.clone(),
+                    on_progress,
+                )
+                .await;
+        }
+    }
+
+    Err(AppError::new(
+        ErrorCode::UnsupportedUrl,
+        format!("No registered source adapter can handle playlist URL: {resolved_url}"),
+    ))
+}
+
+async fn fetch_cover_with_mime(
+    http_client: &HttpClient,
+    cover_url: &str,
+    song_info: Option<&SongInfo>,
+    cancel: &CancellationToken,
+) -> Result<(Vec<u8>, String), AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled("Cover fetch cancelled.", None));
+    }
+    let url = cover_url.trim();
+    if url.is_empty() || !url.starts_with("http") {
+        return Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Cover URL must be an HTTP/HTTPS URL.",
+        ));
+    }
+
+    let opts = HttpRequestOptions {
+        source_id: song_info.and_then(|s| s.source.clone()),
+        phase: RequestPhase::Download,
+        base_headers: song_info
+            .map(|s| s.default_download_headers.clone())
+            .unwrap_or_default(),
+        base_cookies: song_info
+            .filter(|s| !s.default_download_cookies.is_empty())
+            .map(|s| CookieInput::Map(s.default_download_cookies.clone())),
+        allow_redirects: true,
+        tls_fallback: true,
+        ..Default::default()
+    };
+
+    let resp = http_client.get(url, opts, cancel.clone()).await?;
+    let mime = resp
+        .header("content-type")
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let bytes = resp.bytes().await?;
+    if bytes.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::NetworkError,
+            "Failed to fetch cover image: empty response body.",
+        ));
+    }
+    Ok((bytes, mime))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+
+    use zusic_core::{
+        build_logging_subscriber, default_config_path, AudioProbeResult, LoggingConfig,
+        ProxyConfig, SourceOverrideConfig, TaskStatus,
+    };
+    use zusic_net::{MockTransport, TransportResponse};
+
+    struct StubAdapter {
+        meta: SourceMetadata,
+        songs: Vec<SongInfo>,
+        fail: bool,
+        delay: Duration,
+    }
+
+    impl StubAdapter {
+        fn new(
+            source_id: &str,
+            songs: Vec<SongInfo>,
+            fail: bool,
+            delay: Duration,
+            supports_playlist: bool,
+        ) -> Self {
+            let mut meta = SourceMetadata::new(source_id, source_id);
+            meta.supports_playlist = supports_playlist;
+            Self {
+                meta,
+                songs,
+                fail,
+                delay,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SourceAdapter for StubAdapter {
+        fn metadata(&self) -> &SourceMetadata {
+            &self.meta
+        }
+
+        async fn search(
+            &self,
+            _ctx: &AdapterContext,
+            _keyword: &str,
+            _opts: SearchOptions,
+            cancel: CancellationToken,
+            on_progress: Option<ProgressCallback>,
+        ) -> Result<Vec<SongInfo>, AppError> {
+            if let Some(ref cb) = on_progress {
+                cb(&self.meta.source_id, 0, 1);
+            }
+            if !self.delay.is_zero() {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(AppError::cancelled("Cancelled", Some(&self.meta.source_id)));
+                    }
+                    _ = tokio::time::sleep(self.delay) => {}
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(AppError::cancelled("Cancelled", Some(&self.meta.source_id)));
+            }
+            if self.fail {
+                return Err(AppError::with_source(
+                    ErrorCode::NetworkError,
+                    "Simulated search error",
+                    Some(&self.meta.source_id),
+                ));
+            }
+            if let Some(ref cb) = on_progress {
+                cb(&self.meta.source_id, 1, 1);
+            }
+            Ok(self.songs.clone())
+        }
+
+        fn can_handle_playlist(&self, playlist_url: &str) -> bool {
+            self.meta.supports_playlist && playlist_url.contains("stub-playlist.test")
+        }
+
+        async fn parse_playlist(
+            &self,
+            _ctx: &AdapterContext,
+            playlist_url: &str,
+            _opts: RequestOverrides,
+            cancel: CancellationToken,
+            on_progress: Option<ProgressCallback>,
+        ) -> Result<PlaylistResult, AppError> {
+            if cancel.is_cancelled() {
+                return Err(AppError::cancelled("Cancelled", Some(&self.meta.source_id)));
+            }
+            if let Some(ref cb) = on_progress {
+                cb(&self.meta.source_id, 1, 1);
+            }
+            Ok(PlaylistResult {
+                source: self.meta.source_id.clone(),
+                playlist_id: "pl-123".to_string(),
+                playlist_name: "Stub Playlist".to_string(),
+                playlist_url: playlist_url.to_string(),
+                tracks: self.songs.clone(),
+                failed_count: 0,
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    fn wait_until<F>(mut predicate: F, timeout: Duration) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
+    }
+
+    fn make_valid_song(source: &str, name: &str, id: &str) -> SongInfo {
+        SongInfo {
+            source: Some(source.to_string()),
+            song_name: Some(name.to_string()),
+            singers: Some("Singer".to_string()),
+            ext: Some("mp3".to_string()),
+            identifier: Some(id.to_string()),
+            download_url: Some(format!("https://cdn.test/{id}.mp3")),
+            download_url_status: Some(AudioProbeResult {
+                ok: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_config_isolation_and_explicit_path_loading() {
+        let svc_isolated = ZusicAppService::new(None, None, None, None);
+        assert_eq!(svc_isolated.config_path(), None);
+        assert_eq!(svc_isolated.config(), AppConfig::default());
+        assert_eq!(svc_isolated.list_source_metadata().len(), 8);
+        assert_eq!(svc_isolated.available_source_ids().len(), 8);
+        assert_eq!(svc_isolated.mainstream_five_ids(), MAINSTREAM_FIVE_IDS);
+        svc_isolated.shutdown(true);
+
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("custom_config.json");
+        let custom_cfg = AppConfig {
+            default_threads: 9,
+            work_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        custom_cfg.save(Some(&cfg_path)).unwrap();
+
+        let svc_loaded = ZusicAppService::new(None, Some(cfg_path.clone()), None, None);
+        assert_eq!(svc_loaded.config_path(), Some(cfg_path));
+        assert_eq!(svc_loaded.config().default_threads, 9);
+        assert_ne!(
+            svc_loaded.config_path(),
+            Some(default_config_path())
+        );
+        svc_loaded.shutdown(true);
+    }
+
+    #[test]
+    fn test_app_service_search_partial_failure_and_cancellation() {
+        let tmp = TempDir::new().unwrap();
+        let registry = Arc::new(SourceRegistry::new(false));
+        let good_song = make_valid_song("GoodSource", "Found Song", "g1");
+
+        registry
+            .register(make_factory(
+                SourceMetadata::new("GoodSource", "Good"),
+                move || {
+                    Arc::new(StubAdapter::new(
+                        "GoodSource",
+                        vec![good_song.clone()],
+                        false,
+                        Duration::ZERO,
+                        false,
+                    ))
+                },
+            ))
+            .unwrap();
+        registry
+            .register(make_factory(
+                SourceMetadata::new("BadSource", "Bad"),
+                || {
+                    Arc::new(StubAdapter::new(
+                        "BadSource",
+                        Vec::new(),
+                        true,
+                        Duration::ZERO,
+                        false,
+                    ))
+                },
+            ))
+            .unwrap();
+        registry
+            .register(make_factory(
+                SourceMetadata::new("SlowSource", "Slow"),
+                || {
+                    Arc::new(StubAdapter::new(
+                        "SlowSource",
+                        Vec::new(),
+                        false,
+                        Duration::from_secs(2),
+                        false,
+                    ))
+                },
+            ))
+            .unwrap();
+
+        let cfg = AppConfig {
+            work_dir: tmp.path().to_string_lossy().into_owned(),
+            enabled_sources: vec!["GoodSource".to_string(), "BadSource".to_string()],
+            ..Default::default()
+        };
+        let svc = ZusicAppService::builder()
+            .config(cfg)
+            .registry(registry)
+            .transport(Arc::new(MockTransport::new(|req| {
+                Ok(TransportResponse::from_bytes(
+                    200,
+                    &req.url,
+                    BTreeMap::new(),
+                    Vec::new(),
+                ))
+            })))
+            .build();
+
+        // 1. Partial failure resilience
+        let op_id = svc
+            .start_search(SearchRequest {
+                keyword: "hello".to_string(),
+                sources: vec!["GoodSource".to_string(), "BadSource".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let bus = svc.event_bus();
+        let mut events = Vec::new();
+        assert!(wait_until(
+            || {
+                events.extend(bus.drain(100));
+                events.iter().any(|e| {
+                    matches!(e, AppEvent::SearchCompleted { search_id, .. } if search_id == &op_id)
+                })
+            },
+            Duration::from_secs(5),
+        ));
+
+        let completed = events
+            .iter()
+            .find_map(|e| match e {
+                AppEvent::SearchCompleted {
+                    search_id,
+                    results,
+                    errors,
+                    cancelled,
+                    ..
+                } if search_id == &op_id => Some((results, errors, *cancelled)),
+                _ => None,
+            })
+            .unwrap();
+
+        assert!(!completed.2);
+        assert_eq!(completed.0.len(), 1);
+        assert_eq!(completed.0[0].song_name.as_deref(), Some("Found Song"));
+        assert!(completed.1.contains_key("BadSource"));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AppEvent::SearchStarted { search_id, .. } if search_id == &op_id)));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AppEvent::SearchProgress { search_id, .. } if search_id == &op_id)));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AppEvent::SearchFailed { search_id, source, .. }
+                if search_id == &op_id && source == "BadSource"
+        )));
+
+        // 2. Slow search cancellation
+        bus.clear();
+        let op2 = svc
+            .start_search(SearchRequest {
+                keyword: "slow".to_string(),
+                sources: vec!["SlowSource".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(svc.cancel_operation(&op2));
+
+        let mut events2 = Vec::new();
+        assert!(wait_until(
+            || {
+                events2.extend(bus.drain(100));
+                events2.iter().any(|e| {
+                    matches!(e, AppEvent::SearchCompleted { search_id, .. } if search_id == &op2)
+                })
+            },
+            Duration::from_secs(5),
+        ));
+        let cancelled2 = events2
+            .iter()
+            .find_map(|e| match e {
+                AppEvent::SearchCompleted {
+                    search_id,
+                    cancelled,
+                    ..
+                } if search_id == &op2 => Some(*cancelled),
+                _ => None,
+            })
+            .unwrap();
+        assert!(cancelled2);
+
+        // 3. Empty keyword validation
+        bus.clear();
+        let op3 = svc
+            .start_search(SearchRequest {
+                keyword: "   ".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut events3 = Vec::new();
+        assert!(wait_until(
+            || {
+                events3.extend(bus.drain(100));
+                events3.iter().any(|e| {
+                    matches!(e, AppEvent::SearchCompleted { search_id, .. } if search_id == &op3)
+                })
+            },
+            Duration::from_secs(5),
+        ));
+        assert!(events3.iter().any(|e| matches!(
+            e,
+            AppEvent::SearchFailed { search_id, error_code, .. }
+                if search_id == &op3 && error_code == "invalid_input"
+        )));
+
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_app_service_playlist_redirect_cover_live_config_and_downloads() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let cfg = AppConfig {
+            work_dir: tmp.path().join("initial").to_string_lossy().into_owned(),
+            auto_supplement_tags: false,
+            ..Default::default()
+        };
+
+        let transport = Arc::new(MockTransport::new(|req| {
+            if req.url.contains("short.test") {
+                return Ok(TransportResponse::from_bytes(
+                    200,
+                    "https://stub-playlist.test/list/123",
+                    BTreeMap::new(),
+                    Vec::new(),
+                ));
+            }
+            if req.url.contains("cover.test/art.png") {
+                let mut headers = BTreeMap::new();
+                headers.insert("Content-Type".to_string(), "image/png".to_string());
+                return Ok(TransportResponse::from_bytes(
+                    200,
+                    &req.url,
+                    headers,
+                    b"\x89PNG\r\n\x1a\nPNGDATA".to_vec(),
+                ));
+            }
+            Ok(TransportResponse::from_bytes(
+                404,
+                &req.url,
+                BTreeMap::new(),
+                Vec::new(),
+            ))
+        }));
+
+        let registry = Arc::new(SourceRegistry::new(false));
+        let track = make_valid_song("StubSource", "PL Track", "p1");
+        let mut stub_meta = SourceMetadata::new("StubSource", "Stub");
+        stub_meta.supports_playlist = true;
+        registry
+            .register(make_factory(stub_meta, move || {
+                Arc::new(StubAdapter::new(
+                    "StubSource",
+                    vec![track.clone()],
+                    false,
+                    Duration::ZERO,
+                    true,
+                ))
+            }))
+            .unwrap();
+
+        let svc = ZusicAppService::builder()
+            .config(cfg)
+            .config_path(cfg_path.clone())
+            .transport(Arc::clone(&transport) as Arc<dyn HttpTransport>)
+            .registry(registry)
+            .build();
+
+        // 1. Normalizes missing scheme and resolves redirect once
+        let res = svc.parse_playlist("  short.test/abc  ", None, None).unwrap();
+        assert_eq!(res.source, "StubSource");
+        assert_eq!(res.playlist_id, "pl-123");
+        assert_eq!(res.tracks.len(), 1);
+        let redirect_calls = transport
+            .recorded_requests()
+            .into_iter()
+            .filter(|r| r.url.contains("short.test"))
+            .count();
+        assert_eq!(redirect_calls, 1);
+
+        // 2. Unsupported URL returns ErrorCode::UnsupportedUrl
+        let err = svc
+            .parse_playlist("https://unknown-platform.test/list/1", None, None)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedUrl);
+
+        // 3. Async playlist parse emits events
+        let bus = svc.event_bus();
+        bus.clear();
+        let req_id = svc
+            .start_playlist_parse("https://stub-playlist.test/list/123")
+            .unwrap();
+        let mut pl_events = Vec::new();
+        assert!(wait_until(
+            || {
+                pl_events.extend(bus.drain(100));
+                pl_events.iter().any(|e| {
+                    matches!(e, AppEvent::PlaylistCompleted { request_id, .. } if request_id == &req_id)
+                })
+            },
+            Duration::from_secs(5),
+        ));
+        assert!(pl_events
+            .iter()
+            .any(|e| matches!(e, AppEvent::PlaylistStarted { request_id, .. } if request_id == &req_id)));
+        assert!(pl_events
+            .iter()
+            .any(|e| matches!(e, AppEvent::PlaylistProgress { request_id, .. } if request_id == &req_id)));
+
+        // 4. Cover fetch routes via HttpClient with song headers & async CoverFetched event
+        let mut cover_headers = BTreeMap::new();
+        cover_headers.insert("X-Cover".to_string(), "yes".to_string());
+        let cover_song = SongInfo {
+            source: Some("StubSource".to_string()),
+            default_download_headers: cover_headers,
+            ..Default::default()
+        };
+        let cover_bytes = svc
+            .fetch_cover_bytes("https://cover.test/art.png", Some(&cover_song), None)
+            .unwrap();
+        assert_eq!(cover_bytes, b"\x89PNG\r\n\x1a\nPNGDATA");
+        assert!(transport.recorded_requests().iter().any(|r| {
+            r.url.contains("cover.test/art.png")
+                && r.headers.get("X-Cover").map(String::as_str) == Some("yes")
+        }));
+
+        bus.clear();
+        let _cover_op = svc.start_cover_fetch("cov1", "https://cover.test/art.png", Some(cover_song));
+        let mut cover_events = Vec::new();
+        assert!(wait_until(
+            || {
+                cover_events.extend(bus.drain(100));
+                cover_events
+                    .iter()
+                    .any(|e| matches!(e, AppEvent::CoverFetched { identifier, .. } if identifier == "cov1"))
+            },
+            Duration::from_secs(5),
+        ));
+        let fetched = cover_events
+            .iter()
+            .find_map(|e| match e {
+                AppEvent::CoverFetched {
+                    identifier,
+                    image_bytes,
+                    mime_type,
+                    error,
+                    ..
+                } if identifier == "cov1" => Some((image_bytes, mime_type, error)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fetched.0.as_slice(), b"\x89PNG\r\n\x1a\nPNGDATA");
+        assert_eq!(fetched.1, "image/png");
+        assert!(fetched.2.is_none());
+
+        // 5. Live config update + persistence
+        let updated_dir = tmp.path().join("updated_out");
+        let mut overrides = BTreeMap::new();
+        let mut ov_headers = BTreeMap::new();
+        ov_headers.insert("X-New".to_string(), "1".to_string());
+        overrides.insert(
+            "StubSource".to_string(),
+            SourceOverrideConfig {
+                headers: ov_headers,
+                ..Default::default()
+            },
+        );
+        let updated_cfg = AppConfig {
+            work_dir: updated_dir.to_string_lossy().into_owned(),
+            default_threads: 7,
+            auto_supplement_tags: false,
+            proxy: ProxyConfig {
+                http: "http://127.0.0.1:8888".to_string(),
+                ..Default::default()
+            },
+            source_overrides: overrides,
+            ..Default::default()
+        };
+        svc.update_config(updated_cfg, true).unwrap();
+        assert!(cfg_path.exists());
+        let reloaded = AppConfig::load(Some(&cfg_path));
+        assert_eq!(reloaded.default_threads, 7);
+        assert_eq!(svc.http_client().config().default_threads, 7);
+        assert_eq!(
+            svc.download_manager().config().work_dir,
+            updated_dir.to_string_lossy()
+        );
+
+        // 6. Download delegation via ZusicAppService
+        let dl_song = SongInfo {
+            source: Some("StubSource".to_string()),
+            song_name: Some("Preloaded".to_string()),
+            ext: Some("mp3".to_string()),
+            identifier: Some("pre1".to_string()),
+            downloaded_contents: Some(b"PRELOADED_DATA".to_vec()),
+            ..Default::default()
+        };
+        let dl_tasks = svc.enqueue_downloads(&[dl_song], "pl").unwrap();
+        assert_eq!(dl_tasks.len(), 1);
+        assert!(wait_until(
+            || svc.list_download_tasks()[0].status == TaskStatus::Completed,
+            Duration::from_secs(5),
+        ));
+        let out_path = PathBuf::from(svc.list_download_tasks()[0].output_path.as_ref().unwrap());
+        assert_eq!(
+            out_path
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("StubSource")
+        );
+        assert_eq!(svc.clear_completed_downloads(false), 1);
+
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_logs_and_sync_shutdown_blocks_subsequent_ops() {
+        let log_dir = TempDir::new().unwrap();
+        let logging_cfg = LoggingConfig {
+            log_dir: Some(log_dir.path().to_path_buf()),
+            enable_file: false,
+            enable_stream: false,
+            ..Default::default()
+        };
+        let (sub, log_handle) = build_logging_subscriber(&logging_cfg, None).unwrap();
+        let svc = ZusicAppService::new(None, None, None, Some(log_handle.ring));
+
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!("Service initialized test message");
+        });
+
+        let logs = svc.get_logs();
+        assert!(logs
+            .iter()
+            .any(|l| l.message.contains("Service initialized test message")));
+        let evs = svc.event_bus().drain(50);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AppEvent::Log { message, .. } if message.contains("Service initialized test message")
+        )));
+
+        svc.shutdown(true);
+        let err = svc.start_search(SearchRequest::default()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        let err2 = svc.start_playlist_parse("https://example.com").unwrap_err();
+        assert_eq!(err2.code, ErrorCode::Cancelled);
+        let err3 = svc.enqueue_downloads(&[], "").unwrap_err();
+        assert_eq!(err3.code, ErrorCode::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_and_drop_inside_tokio_runtime_does_not_panic() {
+        let svc = ZusicAppService::new(None, None, None, None);
+        let res = svc
+            .search_async(
+                SearchRequest {
+                    keyword: "   ".to_string(),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(res.unwrap_err().code, ErrorCode::InvalidInput);
+        svc.shutdown(true);
+        drop(svc);
+    }
+
+    #[test]
+    fn test_additional_service_delegation_and_cancel_all() {
+        let tmp = TempDir::new().unwrap();
+        let registry = Arc::new(SourceRegistry::new(false));
+        let song_a = make_valid_song("SourceA", "Track A", "a1");
+        let song_b = make_valid_song("SourceB", "Track B", "b1");
+
+        let cfg = AppConfig {
+            work_dir: tmp.path().to_string_lossy().into_owned(),
+            enabled_sources: vec!["SourceA".to_string(), "SourceB".to_string()],
+            source_overrides: {
+                let mut map = BTreeMap::new();
+                map.insert(
+                    "SourceB".to_string(),
+                    SourceOverrideConfig {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                );
+                map
+            },
+            auto_supplement_tags: false,
+            ..Default::default()
+        };
+
+        let svc = ZusicAppService::builder()
+            .config(cfg)
+            .registry(registry)
+            .transport(Arc::new(MockTransport::new(|req| {
+                Ok(TransportResponse::from_bytes(
+                    500,
+                    &req.url,
+                    BTreeMap::new(),
+                    Vec::new(),
+                ))
+            })))
+            .build();
+
+        svc.register_adapter_fn(SourceMetadata::new("SourceA", "A"), move || {
+            Arc::new(StubAdapter::new(
+                "SourceA",
+                vec![song_a.clone()],
+                false,
+                Duration::ZERO,
+                false,
+            ))
+        })
+        .unwrap();
+        svc.register_adapter_fn(SourceMetadata::new("SourceB", "B"), move || {
+            Arc::new(StubAdapter::new(
+                "SourceB",
+                vec![song_b.clone()],
+                false,
+                Duration::ZERO,
+                false,
+            ))
+        })
+        .unwrap();
+        svc.register_adapter_fn(SourceMetadata::new("SlowC", "C"), || {
+            Arc::new(StubAdapter::new(
+                "SlowC",
+                Vec::new(),
+                false,
+                Duration::from_secs(2),
+                false,
+            ))
+        })
+        .unwrap();
+
+        // SourceB disabled via source_overrides -> only SourceA searched
+        let sync_res = svc
+            .search_sync(SearchRequest {
+                keyword: "test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(sync_res.len(), 1);
+        assert_eq!(sync_res[0].identifier.as_deref(), Some("a1"));
+
+        // cancel_all_operations cancels pending ops
+        let op = svc
+            .start_search(SearchRequest {
+                keyword: "slow".to_string(),
+                sources: vec!["SlowC".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(svc.cancel_all_operations() >= 1);
+        assert!(!svc.cancel_operation("nonexistent"));
+
+        let bus = svc.event_bus();
+        let mut search_evs = Vec::new();
+        assert!(wait_until(
+            || {
+                search_evs.extend(bus.drain(100));
+                search_evs.iter().any(|e| matches!(
+                    e,
+                    AppEvent::SearchCompleted { search_id, cancelled: true, .. } if search_id == &op
+                ))
+            },
+            Duration::from_secs(5),
+        ));
+
+        // Cover fetch failure emits CoverFetched with error: Some(...)
+        bus.clear();
+        let _cov_op = svc.start_cover_fetch("badcov", "https://cover.test/500.png", None);
+        let mut cov_evs = Vec::new();
+        assert!(wait_until(
+            || {
+                cov_evs.extend(bus.drain(100));
+                cov_evs.iter().any(|e| matches!(
+                    e,
+                    AppEvent::CoverFetched { identifier, error: Some(_), .. } if identifier == "badcov"
+                ))
+            },
+            Duration::from_secs(5),
+        ));
+
+        // Failed download + retry_failed_downloads + get_download_task + cancel_all_downloads
+        let failing_song = make_valid_song("SourceA", "FailTrack", "f1");
+        let tasks = svc.enqueue_downloads(&[failing_song], "failctx").unwrap();
+        assert_eq!(tasks.len(), 1);
+        let tid = tasks[0].task_id.clone();
+        assert!(svc.get_download_task(&tid).is_some());
+        assert!(wait_until(
+            || svc.get_download_task(&tid).is_some_and(|t| t.status == TaskStatus::Failed),
+            Duration::from_secs(5),
+        ));
+        let retried = svc.retry_failed_downloads();
+        assert_eq!(retried.len(), 1);
+        let _ = svc.cancel_download(&tid);
+        let _ = svc.cancel_all_downloads();
+
+        svc.shutdown(true);
+    }
+}

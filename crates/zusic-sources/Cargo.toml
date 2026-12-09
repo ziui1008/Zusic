@@ -1,0 +1,43 @@
+[package]
+name = "zusic-sources"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zusic-core.workspace = true
+zusic-net.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+url.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+fastrand.workspace = true
+scraper.workspace = true
+aes.workspace = true
+ecb.workspace = true
+cbc.workspace = true
+ctr.workspace = true
+aes-gcm.workspace = true
+rsa.workspace = true
+num-bigint.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
+base64.workspace = true
+hex.workspace = true
+encoding_rs.workspace = true
+infer.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+html-escape.workspace = true
+
+[dev-dependencies]
+cargo_metadata.workspace = true
+tempfile.workspace = true

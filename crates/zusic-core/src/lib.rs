@@ -1,0 +1,29 @@
+//! Leaf domain models, configuration, error types, event bus, logging, and path legalization.
+
+pub mod config;
+pub mod events;
+pub mod logging;
+pub mod models;
+
+pub use config::{
+    default_config_path, default_enabled_sources, default_log_dir, default_work_dir,
+    merge_request_overrides, parse_cookies_str_to_map, AppConfig, CookieInput, ProxyConfig,
+    RequestOverrides, RequestPhase, ResolvedRequestOptions, SourceOverrideConfig,
+};
+pub use events::{now_epoch_seconds, AppEvent, EventBus, EventListener, WakeupCallback};
+pub use logging::{
+    build_logging_subscriber, has_valid_stderr_handle, setup_logging, LogEntry, LogSystemHandle,
+    LoggingConfig, RingBufferHandle, RingBufferLayer,
+};
+pub use models::{
+    is_valid_audio_ext, lexical_absolute, map_ext_alias, normalize_ext, sanitize_filename_windows,
+    sanitize_filepath_windows, valid_audio_exts, AppError, AudioProbeResult, DownloadTask,
+    ErrorCode, PlaylistResult, SearchRequest, SongInfo, TaskStatus, VALID_AUDIO_EXTS_LIST,
+};
+
+pub fn crate_name() -> &'static str {
+    "zusic-core"
+}
+
+#[cfg(test)]
+mod tests;
