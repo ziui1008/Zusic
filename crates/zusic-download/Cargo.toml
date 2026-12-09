@@ -26,6 +26,7 @@ once_cell.workspace = true
 uuid.workspace = true
 mime_guess.workspace = true
 fastrand.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 cargo_metadata.workspace = true

@@ -1,7 +1,7 @@
 //! Modal dialogs: EpisodePickerDialog, TrackDetailDialog, and CookieHelpDialog.
 
 use egui_extras::{Column, TableBuilder};
-use zusic_core::SongInfo;
+use zusic_core::{DependencyStatus, EnvironmentReport, SongInfo};
 
 use crate::theme::Palette;
 
@@ -449,6 +449,186 @@ Must be a JSON object mapping string header names to values:
             });
 
         closed || !open
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EnvInstallViewState {
+    pub installing: bool,
+    pub stage: String,
+    pub progress_pct: f32,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub error: Option<String>,
+    pub success_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvCheckDialogAction {
+    None,
+    Close,
+    Recheck,
+    InstallFfmpeg,
+    CancelInstall,
+}
+
+pub struct EnvCheckDialog;
+
+impl EnvCheckDialog {
+    pub fn show(
+        ctx: &egui::Context,
+        report: Option<&EnvironmentReport>,
+        install_state: &EnvInstallViewState,
+    ) -> EnvCheckDialogAction {
+        let mut open = true;
+        let mut action = EnvCheckDialogAction::None;
+
+        egui::Window::new("Environment & Dependencies")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([620.0, 400.0])
+            .min_size([520.0, 320.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    "Zusic checks local runtime dependencies at startup. If FFmpeg is missing, it can be automatically downloaded to your local user folder.",
+                );
+                ui.add_space(6.0);
+
+                let avail_h = (ui.available_height() - 108.0).max(160.0);
+                egui::Frame::group(ui.style())
+                    .fill(Palette::SURFACE)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_min_height(avail_h);
+                        if let Some(rep) = report {
+                            egui::ScrollArea::vertical()
+                                .id_salt("env_check_dialog_scroll")
+                                .max_height(avail_h)
+                                .show(ui, |ui| {
+                                    for item in &rep.items {
+                                        let effective_status = if install_state.installing
+                                            && item.id == "ffmpeg"
+                                        {
+                                            DependencyStatus::Installing
+                                        } else {
+                                            item.status
+                                        };
+                                        let status_color = match effective_status {
+                                            DependencyStatus::Ready => Palette::SUCCESS,
+                                            DependencyStatus::Installing => Palette::ACCENT,
+                                            DependencyStatus::Warning => Palette::WARNING,
+                                            DependencyStatus::Missing | DependencyStatus::Failed => {
+                                                Palette::DANGER
+                                            }
+                                        };
+
+                                        ui.horizontal(|ui| {
+                                            ui.strong(&item.name);
+                                            if let Some(ref ver) = item.version {
+                                                ui.colored_label(
+                                                    Palette::TEXT_SECONDARY,
+                                                    format!("({ver})"),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.colored_label(
+                                                        status_color,
+                                                        effective_status.label(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.colored_label(Palette::TEXT_SECONDARY, &item.detail);
+                                        if let Some(ref p) = item.path {
+                                            ui.label(
+                                                egui::RichText::new(p)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_SECONDARY),
+                                            );
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.separator();
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Checking runtime environment...");
+                                });
+                            });
+                        }
+                    });
+
+                ui.add_space(6.0);
+
+                if install_state.installing {
+                    let frac = (install_state.progress_pct / 100.0).clamp(0.0, 1.0);
+                    let bar_text = if install_state.total_bytes > 0 {
+                        format!(
+                            "{}: {:.1}% ({:.2} / {:.2} MB)",
+                            install_state.stage,
+                            install_state.progress_pct,
+                            install_state.bytes_downloaded as f64 / (1024.0 * 1024.0),
+                            install_state.total_bytes as f64 / (1024.0 * 1024.0),
+                        )
+                    } else if install_state.bytes_downloaded > 0 {
+                        format!(
+                            "{}: {:.2} MB downloaded",
+                            install_state.stage,
+                            install_state.bytes_downloaded as f64 / (1024.0 * 1024.0),
+                        )
+                    } else {
+                        format!("{} FFmpeg...", install_state.stage)
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(bar_text).animate(true));
+                } else if let Some(ref err) = install_state.error {
+                    ui.colored_label(Palette::DANGER, format!("Install failed: {err}"));
+                } else if let Some(ref ok_msg) = install_state.success_message {
+                    ui.colored_label(Palette::SUCCESS, ok_msg);
+                }
+
+                ui.add_space(6.0);
+                let has_missing_ffmpeg = report
+                    .map(|r| r.missing_installable_ids.iter().any(|id| id == "ffmpeg"))
+                    .unwrap_or(false);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        action = EnvCheckDialogAction::Close;
+                    }
+                    if ui
+                        .add_enabled(!install_state.installing, egui::Button::new("Re-check"))
+                        .clicked()
+                    {
+                        action = EnvCheckDialogAction::Recheck;
+                    }
+                    if install_state.installing {
+                        if ui.button("Cancel Download").clicked() {
+                            action = EnvCheckDialogAction::CancelInstall;
+                        }
+                    } else if has_missing_ffmpeg {
+                        let btn = egui::Button::new(
+                            egui::RichText::new("Install FFmpeg").color(Palette::ACCENT_TEXT),
+                        )
+                        .fill(Palette::ACCENT);
+                        if ui.add(btn).clicked() {
+                            action = EnvCheckDialogAction::InstallFfmpeg;
+                        }
+                    }
+                });
+            });
+
+        if !open && action == EnvCheckDialogAction::None {
+            action = EnvCheckDialogAction::Close;
+        }
+        action
     }
 }
 

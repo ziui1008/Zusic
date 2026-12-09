@@ -1,10 +1,14 @@
 # Zusic
 
-[![Latest Release](https://img.shields.io/github/v/release/ziui1008/Zusic)](https://github.com/ziui1008/Zusic/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/ziui1008/Zusic/ci.yml?branch=main&label=CI)](https://github.com/ziui1008/Zusic/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/github/license/ziui1008/Zusic)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/ziui1008/Zusic/releases/latest)
-[![Rust](https://img.shields.io/badge/rust-2021%2B-orange)](https://www.rust-lang.org/)
+[![Latest Release](https://img.shields.io/github/v/release/ziui1008/Zusic?style=flat-square&logo=github&label=release)](https://github.com/ziui1008/Zusic/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ziui1008/Zusic/total?style=flat-square&logo=github&label=downloads)](https://github.com/ziui1008/Zusic/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/ziui1008/Zusic/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI)](https://github.com/ziui1008/Zusic/actions/workflows/ci.yml)
+[![Release Build](https://img.shields.io/github/actions/workflow/status/ziui1008/Zusic/release.yml?style=flat-square&logo=githubactions&label=release%20build)](https://github.com/ziui1008/Zusic/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/github/license/ziui1008/Zusic?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/ziui1008/Zusic/releases/latest)
+[![Rust](https://img.shields.io/badge/rust-2021%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Stars](https://img.shields.io/github/stars/ziui1008/Zusic?style=flat-square&logo=github)](https://github.com/ziui1008/Zusic/stargazers)
+[![Last Commit](https://img.shields.io/github/last-commit/ziui1008/Zusic?style=flat-square)](https://github.com/ziui1008/Zusic/commits/main)
 
 [English](README.md) | 简体中文
 
@@ -17,7 +21,7 @@
 3. 可对照 `SHA256SUMS.txt` 校验文件 SHA-256 哈希。
 4. 双击 `Zusic.exe` 即可直接运行：单文件免安装、**无控制台黑框**、**不依赖 WebView2 / Electron / 本地网页服务**。
 
-> **可选依赖说明**：若系统 `PATH` 中存在 `ffmpeg.exe`，Zusic 会以 `CREATE_NO_WINDOW` 静默调用其进行 HLS（`.m3u8`）流混流；若未安装 `ffmpeg`，程序也会优雅降级为纯本地分片拼接，不影响基础使用。
+> **开机依赖自检与 FFmpeg 自动安装**：Zusic 启动时会自动检测本地目录与 `ffmpeg.exe` 环境；若检测到缺失 `ffmpeg.exe`（用于无损 HLS `.m3u8` 混流），会自动弹出原生 **Environment & Dependencies** 窗口，在后台流式下载并纯 Rust 解压安装至 `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe`（支持镜像回退、实时进度条、取消与设置项开关）。若处于离线或主动取消，程序也会优雅降级为纯本地分片拼接。
 
 ## 支持平台
 
@@ -35,6 +39,7 @@
 ## 核心特性
 
 - **100% 纯原生 Windows 桌面界面**：基于 `eframe` / `egui`（`glow`）构建，提供「搜索结果 / 歌单解析 / 下载管理 / 设置」四标签页、180×180 封面预览与 LRU 缓存、中文字体与符号加载、模态弹窗、日志抽屉，以及 `AppUserModelID`（`Zusic.Desktop`）和内嵌应用图标 / 版本信息。
+- **启动依赖自动检测与安装**：开机自动检测运行目录与 `ffmpeg.exe`，缺失时可在纯原生弹窗中自动从镜像下载并解压至 `%LOCALAPPDATA%\zusic\bin`，支持状态栏快捷入口与设置开关。
 - **高并发下载与标签写入流水线**：支持动态并发控制（`Semaphore`）、`.part` 原子写入与重命名、HLS `.m3u8` 分片下载、音频格式探测、LRC 歌词清洗与伴随文件导出，以及基于 `lofty` 的音频标签与封面写入（附带纯 Rust ASF 回退与 `.bak` 失败回滚）。
 - **Trait 隔离的网络传输层**：默认采用纯 Rust `reqwest`（`rustls-tls` + `ring`）实现 `HttpTransport` trait；`wreq` TLS 指纹模拟能力通过独立的 `tls-impersonate` Cargo feature 按需启用。
 - **清晰易扩展的分层结构**：通过 `SourceRegistry` 与 `SourceAdapterFactory` 可轻松扩展或替换音源适配器。

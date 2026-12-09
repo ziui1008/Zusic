@@ -4,9 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use zusic_app::{ZusicAppService, SourceMetadata, MAINSTREAM_FIVE_IDS};
-use zusic_core::{AppConfig, AppError, AppEvent, DownloadTask, SearchRequest, SongInfo};
+use zusic_core::{
+    AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, SearchRequest, SongInfo,
+};
 
-use crate::dialogs::{CookieHelpDialog, EpisodePickerDialog, TrackDetailDialog};
+use crate::dialogs::{
+    CookieHelpDialog, EnvCheckDialog, EnvCheckDialogAction, EnvInstallViewState,
+    EpisodePickerDialog, TrackDetailDialog,
+};
 use crate::downloads_tab::DownloadsTab;
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
@@ -66,6 +71,13 @@ pub struct GuiApp {
     pub track_detail: Option<TrackDetailDialog>,
     pub cookie_help_open: bool,
 
+    // Startup environment check & dependency installer
+    pub env_report: Option<EnvironmentReport>,
+    pub env_dialog_open: bool,
+    pub env_check_triggered_by_startup: bool,
+    pub active_env_install_op: Option<String>,
+    pub env_install_state: EnvInstallViewState,
+
     // Log drawer & status bar
     pub logs_visible: bool,
     pub log_lines: VecDeque<String>,
@@ -110,6 +122,11 @@ impl GuiApp {
             episode_picker: None,
             track_detail: None,
             cookie_help_open: false,
+            env_report: None,
+            env_dialog_open: false,
+            env_check_triggered_by_startup: false,
+            active_env_install_op: None,
+            env_install_state: EnvInstallViewState::default(),
             logs_visible: false,
             log_lines: VecDeque::new(),
             status_text: "Ready".to_string(),
@@ -346,6 +363,58 @@ impl GuiApp {
         self.episode_picker = None;
         self.track_detail = None;
         self.cookie_help_open = false;
+        self.env_dialog_open = false;
+    }
+
+    pub fn trigger_startup_env_check(&mut self) {
+        if !self.service.config().auto_check_env_on_startup {
+            return;
+        }
+        self.env_check_triggered_by_startup = true;
+        self.trigger_env_check(false);
+    }
+
+    pub fn trigger_env_check(&mut self, open_dialog: bool) {
+        if open_dialog {
+            self.env_dialog_open = true;
+        }
+        if let Err(err) = self.service.start_environment_check() {
+            self.status_text = format!("Environment check failed to start: {err}");
+        }
+    }
+
+    pub fn trigger_install_ffmpeg(&mut self) {
+        if self.active_env_install_op.is_some() {
+            return;
+        }
+        self.env_dialog_open = true;
+        self.env_install_state = EnvInstallViewState {
+            installing: true,
+            stage: "downloading".to_string(),
+            progress_pct: 0.0,
+            bytes_downloaded: 0,
+            total_bytes: 0,
+            error: None,
+            success_message: None,
+        };
+        match self.service.start_install_dependency("ffmpeg") {
+            Ok(op_id) => {
+                self.active_env_install_op = Some(op_id);
+                self.status_text = "Downloading FFmpeg dependency...".to_string();
+            }
+            Err(err) => {
+                self.env_install_state.installing = false;
+                self.env_install_state.error = Some(err.to_string());
+                self.status_text = format!("FFmpeg install failed to start: {err}");
+            }
+        }
+    }
+
+    pub fn cancel_env_install(&mut self) {
+        if let Some(ref op_id) = self.active_env_install_op {
+            self.service.cancel_operation(op_id);
+            self.status_text = "Cancelling FFmpeg download...".to_string();
+        }
     }
 
     pub fn apply_settings_override(&mut self) -> bool {
@@ -494,6 +563,83 @@ impl GuiApp {
             AppEvent::Log { message, .. } => {
                 self.append_log_line(&message);
             }
+            AppEvent::EnvCheckCompleted { report, .. } => {
+                let missing_ffmpeg = report
+                    .missing_installable_ids
+                    .iter()
+                    .any(|id| id == "ffmpeg");
+                let startup_auto = self.env_check_triggered_by_startup;
+                self.env_check_triggered_by_startup = false;
+                self.env_report = Some(report.clone());
+                if missing_ffmpeg {
+                    self.status_text =
+                        "Environment check: FFmpeg missing (optional for direct downloads, required for lossless HLS).".to_string();
+                    if startup_auto {
+                        self.env_dialog_open = true;
+                        if self.service.config().auto_install_missing_deps
+                            && self.active_env_install_op.is_none()
+                        {
+                            self.trigger_install_ffmpeg();
+                        }
+                    }
+                } else if self.status_text == "Ready" || startup_auto {
+                    self.status_text = "Environment check passed (FFmpeg ready).".to_string();
+                }
+            }
+            AppEvent::EnvInstallProgress {
+                dep_id,
+                stage,
+                bytes_downloaded,
+                total_bytes,
+                progress_pct,
+                ..
+            } => {
+                if dep_id == "ffmpeg" {
+                    self.env_install_state.installing = true;
+                    self.env_install_state.stage = stage.clone();
+                    self.env_install_state.bytes_downloaded = bytes_downloaded;
+                    self.env_install_state.total_bytes = total_bytes;
+                    self.env_install_state.progress_pct = progress_pct as f32;
+                    self.status_text = if total_bytes > 0 {
+                        format!("Installing FFmpeg ({stage}): {progress_pct:.1}%")
+                    } else {
+                        format!("Installing FFmpeg ({stage})...")
+                    };
+                }
+            }
+            AppEvent::EnvInstallCompleted {
+                dep_id,
+                success,
+                installed_path,
+                version,
+                error_message,
+                report,
+                ..
+            } => {
+                if dep_id == "ffmpeg" {
+                    self.active_env_install_op = None;
+                    self.env_install_state.installing = false;
+                    if let Some(rep) = report {
+                        self.env_report = Some(rep);
+                    }
+                    if success {
+                        self.env_install_state.progress_pct = 100.0;
+                        self.env_install_state.error = None;
+                        let ver_txt = version
+                            .as_deref()
+                            .map(|v| format!(" {v}"))
+                            .unwrap_or_default();
+                        let path_txt = installed_path.as_deref().unwrap_or("tools dir");
+                        let msg = format!("FFmpeg{ver_txt} installed to {path_txt}");
+                        self.env_install_state.success_message = Some(msg.clone());
+                        self.status_text = msg;
+                    } else {
+                        let err = error_message.unwrap_or_else(|| "Unknown error".to_string());
+                        self.env_install_state.error = Some(err.clone());
+                        self.status_text = format!("FFmpeg install failed: {err}");
+                    }
+                }
+            }
         }
     }
 
@@ -506,6 +652,10 @@ impl GuiApp {
             self.service.cancel_operation(op_id);
         }
         self.active_search_id = None;
+        if let Some(ref op_id) = self.active_env_install_op {
+            self.service.cancel_operation(op_id);
+        }
+        self.active_env_install_op = None;
         self.playlist_tab.cancel_active(&self.service);
         self.search_tab.release_resources();
         self.service.event_bus().set_wakeup_callback(None);
@@ -663,6 +813,23 @@ impl eframe::App for GuiApp {
                             self.toggle_logs();
                         }
 
+                        let env_label = if self.env_install_state.installing {
+                            "Env: Installing..."
+                        } else if self
+                            .env_report
+                            .as_ref()
+                            .is_some_and(|r| !r.missing_installable_ids.is_empty())
+                        {
+                            "Env: Missing FFmpeg"
+                        } else if self.env_report.is_some() {
+                            "Env: OK"
+                        } else {
+                            "Environment"
+                        };
+                        if ui.button(env_label).clicked() {
+                            self.trigger_env_check(true);
+                        }
+
                         if self.is_busy || self.playlist_tab.active_request_id.is_some() {
                             ui.spinner();
                         }
@@ -718,6 +885,9 @@ impl eframe::App for GuiApp {
                         SettingsTabAction::OpenCookieHelp => {
                             self.cookie_help_open = true;
                         }
+                        SettingsTabAction::OpenEnvDialog => {
+                            self.trigger_env_check(true);
+                        }
                         SettingsTabAction::ConfigSaved => {
                             let cfg = self.service.config();
                             self.on_config_saved(&cfg);
@@ -760,6 +930,24 @@ impl eframe::App for GuiApp {
             let dlg = CookieHelpDialog;
             if dlg.show(ctx) {
                 self.cookie_help_open = false;
+            }
+        }
+
+        if self.env_dialog_open {
+            match EnvCheckDialog::show(ctx, self.env_report.as_ref(), &self.env_install_state) {
+                EnvCheckDialogAction::None => {}
+                EnvCheckDialogAction::Close => {
+                    self.env_dialog_open = false;
+                }
+                EnvCheckDialogAction::Recheck => {
+                    self.trigger_env_check(true);
+                }
+                EnvCheckDialogAction::InstallFfmpeg => {
+                    self.trigger_install_ffmpeg();
+                }
+                EnvCheckDialogAction::CancelInstall => {
+                    self.cancel_env_install();
+                }
             }
         }
     }

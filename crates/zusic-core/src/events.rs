@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::env::EnvironmentReport;
 use crate::models::{SongInfo, TaskStatus};
 
 pub fn now_epoch_seconds() -> f64 {
@@ -107,6 +108,27 @@ pub enum AppEvent {
         logger_name: String,
         message: String,
     },
+    EnvCheckCompleted {
+        timestamp: f64,
+        report: EnvironmentReport,
+    },
+    EnvInstallProgress {
+        timestamp: f64,
+        dep_id: String,
+        stage: String,
+        bytes_downloaded: u64,
+        total_bytes: u64,
+        progress_pct: f64,
+    },
+    EnvInstallCompleted {
+        timestamp: f64,
+        dep_id: String,
+        success: bool,
+        installed_path: Option<String>,
+        version: Option<String>,
+        error_message: Option<String>,
+        report: Option<EnvironmentReport>,
+    },
 }
 
 impl AppEvent {
@@ -124,6 +146,9 @@ impl AppEvent {
             Self::DownloadStateChanged { .. } => "DownloadStateChangedEvent",
             Self::CoverFetched { .. } => "CoverFetchedEvent",
             Self::Log { .. } => "LogEvent",
+            Self::EnvCheckCompleted { .. } => "EnvCheckCompletedEvent",
+            Self::EnvInstallProgress { .. } => "EnvInstallProgressEvent",
+            Self::EnvInstallCompleted { .. } => "EnvInstallCompletedEvent",
         }
     }
 
@@ -140,7 +165,10 @@ impl AppEvent {
             | Self::DownloadProgress { timestamp, .. }
             | Self::DownloadStateChanged { timestamp, .. }
             | Self::CoverFetched { timestamp, .. }
-            | Self::Log { timestamp, .. } => *timestamp,
+            | Self::Log { timestamp, .. }
+            | Self::EnvCheckCompleted { timestamp, .. }
+            | Self::EnvInstallProgress { timestamp, .. }
+            | Self::EnvInstallCompleted { timestamp, .. } => *timestamp,
         }
     }
 }

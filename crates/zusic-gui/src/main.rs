@@ -77,10 +77,12 @@ fn main() -> std::process::ExitCode {
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            let app = GuiApp::new(Arc::clone(&service_for_ui), withdraw_mode);
+            let mut app = GuiApp::new(Arc::clone(&service_for_ui), withdraw_mode);
             app.attach_egui_wakeup(&cc.egui_ctx);
             if withdraw_mode {
                 cc.egui_ctx.request_repaint();
+            } else {
+                app.trigger_startup_env_check();
             }
             Ok(Box::new(app))
         }),

@@ -1,15 +1,17 @@
 //! Leaf domain models, configuration, error types, event bus, logging, and path legalization.
 
 pub mod config;
+pub mod env;
 pub mod events;
 pub mod logging;
 pub mod models;
 
 pub use config::{
-    default_config_path, default_enabled_sources, default_log_dir, default_work_dir,
-    merge_request_overrides, parse_cookies_str_to_map, AppConfig, CookieInput, ProxyConfig,
-    RequestOverrides, RequestPhase, ResolvedRequestOptions, SourceOverrideConfig,
+    default_config_path, default_enabled_sources, default_log_dir, default_tools_dir,
+    default_work_dir, merge_request_overrides, parse_cookies_str_to_map, AppConfig, CookieInput,
+    ProxyConfig, RequestOverrides, RequestPhase, ResolvedRequestOptions, SourceOverrideConfig,
 };
+pub use env::{DependencyItem, DependencyStatus, EnvironmentReport};
 pub use events::{now_epoch_seconds, AppEvent, EventBus, EventListener, WakeupCallback};
 pub use logging::{
     build_logging_subscriber, has_valid_stderr_handle, setup_logging, LogEntry, LogSystemHandle,

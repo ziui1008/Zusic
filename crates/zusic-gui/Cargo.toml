@@ -39,3 +39,4 @@ winres.workspace = true
 cargo_metadata.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+zip.workspace = true

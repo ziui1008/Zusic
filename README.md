@@ -1,10 +1,14 @@
 # Zusic
 
-[![Latest Release](https://img.shields.io/github/v/release/ziui1008/Zusic)](https://github.com/ziui1008/Zusic/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/ziui1008/Zusic/ci.yml?branch=main&label=CI)](https://github.com/ziui1008/Zusic/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/github/license/ziui1008/Zusic)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](https://github.com/ziui1008/Zusic/releases/latest)
-[![Rust](https://img.shields.io/badge/rust-2021%2B-orange)](https://www.rust-lang.org/)
+[![Latest Release](https://img.shields.io/github/v/release/ziui1008/Zusic?style=flat-square&logo=github&label=release)](https://github.com/ziui1008/Zusic/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/ziui1008/Zusic/total?style=flat-square&logo=github&label=downloads)](https://github.com/ziui1008/Zusic/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/ziui1008/Zusic/ci.yml?branch=main&style=flat-square&logo=githubactions&label=CI)](https://github.com/ziui1008/Zusic/actions/workflows/ci.yml)
+[![Release Build](https://img.shields.io/github/actions/workflow/status/ziui1008/Zusic/release.yml?style=flat-square&logo=githubactions&label=release%20build)](https://github.com/ziui1008/Zusic/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/github/license/ziui1008/Zusic?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/ziui1008/Zusic/releases/latest)
+[![Rust](https://img.shields.io/badge/rust-2021%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Stars](https://img.shields.io/github/stars/ziui1008/Zusic?style=flat-square&logo=github)](https://github.com/ziui1008/Zusic/stargazers)
+[![Last Commit](https://img.shields.io/github/last-commit/ziui1008/Zusic?style=flat-square)](https://github.com/ziui1008/Zusic/commits/main)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -17,7 +21,7 @@ A lightweight, pure native Windows desktop multi-source music search and downloa
 3. Optionally verify the file checksum against `SHA256SUMS.txt`.
 4. Double-click `Zusic.exe` to run directly — single-file portable execution with **no installer**, **no console window**, and **no WebView2 / Electron / browser runtime**.
 
-> **Optional dependency**: If you have `ffmpeg.exe` on your `PATH`, Zusic uses it (silently with `CREATE_NO_WINDOW`) to transmux HLS (`.m3u8`) streams. When `ffmpeg.exe` is absent, Zusic gracefully falls back to native segment assembly.
+> **Automatic Environment & FFmpeg Check**: On startup, Zusic automatically inspects local runtime directories and checks whether `ffmpeg.exe` is available (for lossless HLS `.m3u8` transmuxing). If `ffmpeg.exe` is missing, Zusic opens a native **Environment & Dependencies** modal and automatically downloads/extracts `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe` (with live progress, mirror fallback, and toggle options in Settings). If offline or cancelled, Zusic gracefully falls back to native segment assembly.
 
 ## Supported Platforms
 
@@ -35,6 +39,7 @@ A lightweight, pure native Windows desktop multi-source music search and downloa
 ## Features
 
 - **Pure Native Windows Desktop GUI**: Built with `eframe` / `egui` (`glow`), featuring Search, Playlist Parser, Downloads Manager, and Settings tabs, 180×180 album artwork preview with LRU cache, CJK/symbol font loading, modal dialogs, log drawer, and Windows `AppUserModelID` (`Zusic.Desktop`) + embedded `.ico` / `VERSIONINFO`.
+- **Startup Dependency Auto-Setup**: Checks runtime paths and `ffmpeg.exe` availability at startup; automatically downloads, extracts (pure Rust `zip`), and verifies `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin` when missing, with status bar indicator and Settings toggles.
 - **Concurrent Download & Tagging Pipeline**: Async `DownloadManager` with dynamic concurrency (`Semaphore`), atomic `.part` write/rename, HLS `.m3u8` segment downloader, audio format probing, `.lrc` lyrics cleaning & sidecar export, and metadata/cover tagging via `lofty` (plus pure-Rust ASF fallback for WMA and `.bak` rollback).
 - **Trait-Isolated Transport Layer**: Uses pure-Rust `reqwest` (`rustls-tls` + `ring`) behind the `HttpTransport` trait by default, with optional `wreq` TLS impersonation isolated behind the `tls-impersonate` Cargo feature.
 - **Extensible Registry**: Built-in adapters can be extended or replaced cleanly via `SourceRegistry` and `SourceAdapterFactory`.

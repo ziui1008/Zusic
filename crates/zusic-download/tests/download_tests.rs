@@ -21,8 +21,10 @@ use zusic_core::{
     AppConfig, AppError, AppEvent, AudioProbeResult, ErrorCode, EventBus, SongInfo, TaskStatus,
 };
 use zusic_download::{
-    asf_fallback, audio_readable, find_ffmpeg_in_path, parse_m3u8_text, run_cancellable_command,
-    safe_edit_audio, DownloadManager, HlsDownloader, TagWriter, CREATE_NO_WINDOW,
+    asf_fallback, audio_readable, check_environment_with_options, find_ffmpeg_in_path,
+    install_ffmpeg_with_options, parse_m3u8_text, resolve_ffmpeg_path_with_search,
+    run_cancellable_command, safe_edit_audio, DownloadManager, EnvProgressCallback, HlsDownloader,
+    TagWriter, CREATE_NO_WINDOW,
 };
 use zusic_net::{HttpClient, HttpTransport, MockTransport, TransportRequest, TransportResponse};
 
@@ -1827,4 +1829,105 @@ async fn test_download_manager_unicode_ntfs_case_collision_reserves_distinct_pat
     assert_eq!(std::fs::read(&p0).unwrap(), b"UPPER_ETE_PAYLOAD");
     assert_eq!(std::fs::read(&p1).unwrap(), b"LOWER_ETE_PAYLOAD");
     mgr.shutdown_and_wait(true).await;
+}
+
+fn build_mock_ffmpeg_zip_bytes(payload: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let opts = zip::write::SimpleFileOptions::default();
+    let entry_name = if cfg!(windows) {
+        "ffmpeg-7.1-essentials_build/bin/ffmpeg.exe"
+    } else {
+        "ffmpeg-7.1/bin/ffmpeg"
+    };
+    writer.start_file(entry_name, opts).unwrap();
+    writer.write_all(payload).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_env_check_and_ffmpeg_mirror_fallback_and_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tools_dir = tmp.path().join("tools");
+    let work_dir = tmp.path().join("outputs");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Initially missing in isolated tools_dir
+    let report_missing = check_environment_with_options(&work_dir, None, Some(&tools_dir), false, false);
+    assert!(!report_missing.all_ready);
+    assert_eq!(
+        report_missing.missing_installable_ids,
+        vec!["ffmpeg".to_string()]
+    );
+    assert!(resolve_ffmpeg_path_with_search(Some(&tools_dir), false, false).is_none());
+
+    // 2. Mirror 1 returns 500, mirror 2 serves valid ZIP
+    let fake_bin = b"MZ_MOCK_FFMPEG_BINARY_DATA";
+    let zip_bytes = build_mock_ffmpeg_zip_bytes(fake_bin);
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert(
+        "content-length".to_string(),
+        zip_bytes.len().to_string(),
+    );
+    let transport = Arc::new(MockTransport::from_responses(vec![
+        Ok(TransportResponse::from_bytes(500, "https://mirror1.test/ffmpeg.zip", BTreeMap::new(), vec![])),
+        Ok(TransportResponse::from_bytes(200, "https://mirror2.test/ffmpeg.zip", hdrs, zip_bytes)),
+    ]));
+    let client = Arc::new(HttpClient::with_transport(AppConfig::default(), transport));
+
+    let stages = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stages_clone = Arc::clone(&stages);
+    let cb: EnvProgressCallback = Arc::new(move |stage, _, _, _| {
+        stages_clone.lock().unwrap().push(stage.to_string());
+    });
+
+    let urls = vec![
+        "https://mirror1.test/ffmpeg.zip".to_string(),
+        "https://mirror2.test/ffmpeg.zip".to_string(),
+    ];
+    let (installed_path, _) = install_ffmpeg_with_options(
+        client,
+        tools_dir.clone(),
+        &urls,
+        CancellationToken::new(),
+        false,
+        Some(cb),
+    )
+    .await
+    .expect("mirror 2 should succeed");
+
+    assert!(installed_path.exists());
+    assert_eq!(std::fs::read(&installed_path).unwrap(), fake_bin);
+    let recorded_stages = stages.lock().unwrap().clone();
+    assert!(recorded_stages.iter().any(|s| s == "downloading"));
+    assert!(recorded_stages.iter().any(|s| s == "extracting"));
+    assert!(recorded_stages.iter().any(|s| s == "verifying"));
+
+    let resolved = resolve_ffmpeg_path_with_search(Some(&tools_dir), false, false);
+    assert_eq!(resolved.as_deref(), Some(installed_path.as_path()));
+
+    let report_ready = check_environment_with_options(&work_dir, None, Some(&tools_dir), false, false);
+    assert!(report_ready.all_ready);
+    assert!(report_ready.missing_installable_ids.is_empty());
+
+    // 3. Cancellation leaves no .part or installed binary
+    let tools_cancel = tmp.path().join("tools_cancel");
+    let cancel_tok = CancellationToken::new();
+    cancel_tok.cancel();
+    let cancel_client = Arc::new(HttpClient::with_transport(
+        AppConfig::default(),
+        Arc::new(MockTransport::from_responses(vec![])),
+    ));
+    let cancel_res = install_ffmpeg_with_options(
+        cancel_client,
+        tools_cancel.clone(),
+        &urls,
+        cancel_tok,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(cancel_res.unwrap_err().code, ErrorCode::Cancelled);
+    assert!(!tools_cancel.join("ffmpeg.exe").exists());
 }

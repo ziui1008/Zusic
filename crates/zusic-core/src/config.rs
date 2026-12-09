@@ -115,6 +115,12 @@ pub fn default_log_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("logs"))
 }
 
+pub fn default_tools_dir() -> PathBuf {
+    BaseDirs::new()
+        .map(|b| b.data_local_dir().join("zusic").join("bin"))
+        .unwrap_or_else(|| PathBuf::from("bin"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceOverrideConfig {
@@ -203,6 +209,8 @@ pub struct AppConfig {
     pub enable_download_curl_cffi: bool,
     pub auto_supplement_tags: bool,
     pub overwrite_tags: bool,
+    pub auto_check_env_on_startup: bool,
+    pub auto_install_missing_deps: bool,
     pub proxy: ProxyConfig,
     pub global_headers: BTreeMap<String, String>,
     pub global_cookies: CookieInput,
@@ -230,6 +238,8 @@ impl Default for AppConfig {
             enable_download_curl_cffi: false,
             auto_supplement_tags: true,
             overwrite_tags: false,
+            auto_check_env_on_startup: true,
+            auto_install_missing_deps: true,
             proxy: ProxyConfig::default(),
             global_headers: BTreeMap::new(),
             global_cookies: CookieInput::default(),

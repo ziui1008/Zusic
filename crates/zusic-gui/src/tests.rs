@@ -668,3 +668,77 @@ fn test_pump_events_caps_at_max_events_leaving_remainder_queued() {
 
     app.shutdown();
 }
+
+#[test]
+fn test_startup_env_check_auto_downloads_and_installs_missing_ffmpeg() {
+    use std::io::Write;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("cfg_env.json");
+    let tools_dir = tmp.path().join("tools");
+    let work_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let cfg = AppConfig {
+        work_dir: work_dir.to_string_lossy().into_owned(),
+        auto_check_env_on_startup: true,
+        auto_install_missing_deps: true,
+        ..Default::default()
+    }
+    .normalized();
+
+    let payload = b"MZ_GUI_MOCK_FFMPEG_EXE";
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let opts = zip::write::SimpleFileOptions::default();
+    let entry_name = if cfg!(windows) {
+        "ffmpeg-pkg/bin/ffmpeg.exe"
+    } else {
+        "ffmpeg-pkg/bin/ffmpeg"
+    };
+    writer.start_file(entry_name, opts).unwrap();
+    writer.write_all(payload).unwrap();
+    let zip_bytes = writer.finish().unwrap().into_inner();
+
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("content-length".to_string(), zip_bytes.len().to_string());
+    let transport = Arc::new(MockTransport::from_responses(vec![
+        Ok(TransportResponse::from_bytes(200, "https://mock.env/ffmpeg.zip", hdrs, zip_bytes)),
+    ]));
+
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(cfg)
+            .config_path(cfg_path)
+            .transport(transport)
+            .tools_dir(tools_dir.clone())
+            .ffmpeg_download_urls(vec!["https://mock.env/ffmpeg.zip".to_string()])
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    app.trigger_startup_env_check();
+
+    // First settles EnvCheckCompleted -> opens dialog & triggers install, then EnvInstallCompleted sets all_ready
+    assert!(pump_until(
+        &mut app,
+        |a| a.env_report.as_ref().is_some_and(|r| r.all_ready),
+        Duration::from_secs(5),
+    ));
+
+    assert!(app.env_dialog_open);
+    assert!(!app.env_install_state.installing);
+    assert!(app.env_install_state.error.is_none());
+    assert!(app.env_install_state.success_message.is_some());
+
+    let expected_bin = if cfg!(windows) {
+        tools_dir.join("ffmpeg.exe")
+    } else {
+        tools_dir.join("ffmpeg")
+    };
+    assert!(expected_bin.exists());
+    assert_eq!(std::fs::read(&expected_bin).unwrap(), payload);
+
+    app.shutdown();
+}

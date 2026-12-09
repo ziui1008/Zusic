@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -12,11 +12,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput, DownloadTask, ErrorCode,
-    EventBus, LogEntry, PlaylistResult, RequestOverrides, RequestPhase, RingBufferHandle,
-    SearchRequest, SongInfo,
+    default_tools_dir, now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput,
+    DownloadTask, EnvironmentReport, ErrorCode, EventBus, LogEntry, PlaylistResult,
+    RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo,
 };
-use zusic_download::DownloadManager;
+use zusic_download::{
+    check_environment_with_options, install_ffmpeg_with_options, DownloadManager,
+    EnvProgressCallback, DEFAULT_FFMPEG_MIRRORS,
+};
 use zusic_net::{AudioProbe, HttpClient, HttpRequestOptions, HttpTransport};
 use zusic_sources::{
     make_factory, AdapterContext, ProgressCallback, SearchOptions, SourceAdapter,
@@ -31,7 +34,6 @@ struct ServiceState {
     shutdown: bool,
 }
 
-#[derive(Default)]
 pub struct ZusicAppServiceBuilder {
     config: Option<AppConfig>,
     config_path: Option<PathBuf>,
@@ -43,6 +45,31 @@ pub struct ZusicAppServiceBuilder {
     download_manager: Option<Arc<DownloadManager>>,
     log_ring: Option<RingBufferHandle>,
     worker_threads: Option<usize>,
+    tools_dir: Option<PathBuf>,
+    ffmpeg_download_urls: Option<Vec<String>>,
+    env_search_system_path: bool,
+    env_verify_exec: bool,
+}
+
+impl Default for ZusicAppServiceBuilder {
+    fn default() -> Self {
+        Self {
+            config: None,
+            config_path: None,
+            event_bus: None,
+            transport: None,
+            http_client: None,
+            audio_probe: None,
+            registry: None,
+            download_manager: None,
+            log_ring: None,
+            worker_threads: None,
+            tools_dir: None,
+            ffmpeg_download_urls: None,
+            env_search_system_path: true,
+            env_verify_exec: true,
+        }
+    }
 }
 
 impl ZusicAppServiceBuilder {
@@ -97,6 +124,26 @@ impl ZusicAppServiceBuilder {
 
     pub fn worker_threads(mut self, threads: usize) -> Self {
         self.worker_threads = Some(threads.max(1));
+        self
+    }
+
+    pub fn tools_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.tools_dir = Some(dir.into());
+        self
+    }
+
+    pub fn ffmpeg_download_urls(mut self, urls: Vec<String>) -> Self {
+        self.ffmpeg_download_urls = Some(urls);
+        self
+    }
+
+    pub fn env_search_system_path(mut self, enabled: bool) -> Self {
+        self.env_search_system_path = enabled;
+        self
+    }
+
+    pub fn env_verify_exec(mut self, enabled: bool) -> Self {
+        self.env_verify_exec = enabled;
         self
     }
 
@@ -162,6 +209,15 @@ impl ZusicAppServiceBuilder {
             registry,
             download_manager,
             log_ring: self.log_ring,
+            tools_dir: self.tools_dir.unwrap_or_else(default_tools_dir),
+            ffmpeg_download_urls: self.ffmpeg_download_urls.unwrap_or_else(|| {
+                DEFAULT_FFMPEG_MIRRORS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            }),
+            env_search_system_path: self.env_search_system_path,
+            env_verify_exec: self.env_verify_exec,
             state: Arc::new(Mutex::new(ServiceState {
                 operations: HashMap::new(),
                 op_handles: HashMap::new(),
@@ -184,6 +240,10 @@ pub struct ZusicAppService {
     registry: Arc<SourceRegistry>,
     download_manager: Arc<DownloadManager>,
     log_ring: Option<RingBufferHandle>,
+    tools_dir: PathBuf,
+    ffmpeg_download_urls: Vec<String>,
+    env_search_system_path: bool,
+    env_verify_exec: bool,
     state: Arc<Mutex<ServiceState>>,
 }
 
@@ -849,6 +909,200 @@ impl ZusicAppService {
             Some(ref ring) => ring.get_records(),
             None => Vec::new(),
         }
+    }
+
+    pub fn tools_dir(&self) -> &PathBuf {
+        &self.tools_dir
+    }
+
+    pub fn check_environment_sync(&self) -> EnvironmentReport {
+        let cfg = self.config();
+        check_environment_with_options(
+            Path::new(&cfg.work_dir),
+            self.config_path.as_deref(),
+            Some(self.tools_dir.as_path()),
+            self.env_search_system_path,
+            self.env_search_system_path,
+        )
+    }
+
+    pub fn start_environment_check(&self) -> Result<String, AppError> {
+        let op_id = Uuid::new_v4().simple().to_string();
+        let cancel_token = CancellationToken::new();
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+            guard.op_handles.retain(|_, h| !h.is_finished());
+            guard
+                .operations
+                .insert(op_id.clone(), cancel_token.clone());
+        }
+
+        let cfg = self.config();
+        let work_dir = PathBuf::from(cfg.work_dir);
+        let config_path = self.config_path.clone();
+        let tools_dir = self.tools_dir.clone();
+        let search_sys = self.env_search_system_path;
+        let event_bus = Arc::clone(&self.event_bus);
+        let state = Arc::clone(&self.state);
+        let op_id_task = op_id.clone();
+
+        let jh = self.runtime_handle.spawn(async move {
+            let report_res = tokio::task::spawn_blocking(move || {
+                check_environment_with_options(
+                    &work_dir,
+                    config_path.as_deref(),
+                    Some(tools_dir.as_path()),
+                    search_sys,
+                    search_sys,
+                )
+            })
+            .await;
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.operations.remove(&op_id_task);
+            }
+
+            if cancel_token.is_cancelled() {
+                return;
+            }
+            if let Ok(report) = report_res {
+                event_bus.publish(AppEvent::EnvCheckCompleted {
+                    timestamp: now_epoch_seconds(),
+                    report,
+                });
+            }
+        });
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown {
+                guard.op_handles.insert(op_id.clone(), jh);
+            }
+        }
+
+        Ok(op_id)
+    }
+
+    pub fn start_install_dependency(&self, dep_id: &str) -> Result<String, AppError> {
+        let normalized = dep_id.trim().to_ascii_lowercase();
+        if normalized != "ffmpeg" {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                format!("Unsupported dependency `{dep_id}` for automatic installation."),
+            ));
+        }
+
+        let op_id = Uuid::new_v4().simple().to_string();
+        let cancel_token = CancellationToken::new();
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+            guard.op_handles.retain(|_, h| !h.is_finished());
+            guard
+                .operations
+                .insert(op_id.clone(), cancel_token.clone());
+        }
+
+        let http_client = Arc::clone(&self.http_client);
+        let tools_dir = self.tools_dir.clone();
+        let urls = self.ffmpeg_download_urls.clone();
+        let verify_exec = self.env_verify_exec;
+        let search_sys = self.env_search_system_path;
+        let cfg = self.config();
+        let work_dir = PathBuf::from(cfg.work_dir);
+        let config_path = self.config_path.clone();
+        let event_bus = Arc::clone(&self.event_bus);
+        let state = Arc::clone(&self.state);
+        let op_id_task = op_id.clone();
+
+        let eb_progress = Arc::clone(&event_bus);
+        let progress_cb: EnvProgressCallback = Arc::new(move |stage, downloaded, total, pct| {
+            eb_progress.publish(AppEvent::EnvInstallProgress {
+                timestamp: now_epoch_seconds(),
+                dep_id: "ffmpeg".to_string(),
+                stage: stage.to_string(),
+                bytes_downloaded: downloaded,
+                total_bytes: total,
+                progress_pct: pct,
+            });
+        });
+
+        let jh = self.runtime_handle.spawn(async move {
+            let res = install_ffmpeg_with_options(
+                http_client,
+                tools_dir.clone(),
+                &urls,
+                cancel_token,
+                verify_exec,
+                Some(progress_cb),
+            )
+            .await;
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.operations.remove(&op_id_task);
+            }
+
+            let refreshed_report = tokio::task::spawn_blocking(move || {
+                check_environment_with_options(
+                    &work_dir,
+                    config_path.as_deref(),
+                    Some(tools_dir.as_path()),
+                    search_sys,
+                    search_sys,
+                )
+            })
+            .await
+            .ok();
+
+            match res {
+                Ok((path, version)) => {
+                    event_bus.publish(AppEvent::EnvInstallCompleted {
+                        timestamp: now_epoch_seconds(),
+                        dep_id: "ffmpeg".to_string(),
+                        success: true,
+                        installed_path: Some(path.to_string_lossy().into_owned()),
+                        version,
+                        error_message: None,
+                        report: refreshed_report,
+                    });
+                }
+                Err(err) => {
+                    event_bus.publish(AppEvent::EnvInstallCompleted {
+                        timestamp: now_epoch_seconds(),
+                        dep_id: "ffmpeg".to_string(),
+                        success: false,
+                        installed_path: None,
+                        version: None,
+                        error_message: Some(err.to_string()),
+                        report: refreshed_report,
+                    });
+                }
+            }
+        });
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown {
+                guard.op_handles.insert(op_id.clone(), jh);
+            }
+        }
+
+        Ok(op_id)
     }
 
     pub fn shutdown(&self, cancel_active: bool) {

@@ -5,6 +5,13 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-09
+
+### Added
+- **Startup Environment Check & Auto-Installer**: Added `env` status models (`zusic-core`), `env_manager` (`zusic-download`), `ZusicAppService` async check/install APIs (`zusic-app`), and a native `EnvCheckDialog` + status bar button + Settings toggles (`zusic-gui`) to automatically detect missing `ffmpeg.exe` on startup and download/extract/verify it into `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe` (pure-Rust `zip`, mirror fallback, cancellation, zero console windows).
+- **Documentation Badges**: Expanded `README.md` and `README.zh-CN.md` with full `flat-square` badges (Release, Downloads, CI, Release Build, License, Platform, Rust, Stars, Last Commit) and documented the automatic environment setup workflow.
+- **Automated Tests**: Added offline environment detection, mirror fallback, cancellation, and headless GUI startup auto-install tests.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

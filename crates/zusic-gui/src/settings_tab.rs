@@ -22,6 +22,7 @@ pub enum ValidationKind {
 pub enum SettingsTabAction {
     None,
     OpenCookieHelp,
+    OpenEnvDialog,
     ConfigSaved,
 }
 
@@ -111,6 +112,8 @@ pub struct SettingsTab {
     pub strict_limit_search_size_per_page: bool,
     pub auto_supplement_tags: bool,
     pub overwrite_tags: bool,
+    pub auto_check_env_on_startup: bool,
+    pub auto_install_missing_deps: bool,
 
     // Network, Proxy & TLS
     pub http_proxy: String,
@@ -155,6 +158,8 @@ impl SettingsTab {
             strict_limit_search_size_per_page: true,
             auto_supplement_tags: true,
             overwrite_tags: false,
+            auto_check_env_on_startup: true,
+            auto_install_missing_deps: true,
             http_proxy: String::new(),
             https_proxy: String::new(),
             verify_tls: true,
@@ -201,6 +206,8 @@ impl SettingsTab {
         self.strict_limit_search_size_per_page = cfg.strict_limit_search_size_per_page;
         self.auto_supplement_tags = cfg.auto_supplement_tags;
         self.overwrite_tags = cfg.overwrite_tags;
+        self.auto_check_env_on_startup = cfg.auto_check_env_on_startup;
+        self.auto_install_missing_deps = cfg.auto_install_missing_deps;
 
         self.http_proxy = cfg.proxy.http.clone();
         self.https_proxy = cfg.proxy.https.clone();
@@ -474,6 +481,8 @@ impl SettingsTab {
         new_cfg.max_retries = self.max_retries.max(1);
         new_cfg.auto_supplement_tags = self.auto_supplement_tags;
         new_cfg.overwrite_tags = self.overwrite_tags;
+        new_cfg.auto_check_env_on_startup = self.auto_check_env_on_startup;
+        new_cfg.auto_install_missing_deps = self.auto_install_missing_deps;
         new_cfg.proxy = ProxyConfig {
             http: self.http_proxy.trim().to_string(),
             https: self.https_proxy.trim().to_string(),
@@ -646,6 +655,22 @@ impl SettingsTab {
                                 ui.checkbox(&mut self.enable_parse_curl_cffi, "Parse");
                                 ui.checkbox(&mut self.enable_download_curl_cffi, "Download");
                             });
+
+                            ui.add_space(4.0);
+                            ui.strong("Environment & Dependencies");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut self.auto_check_env_on_startup,
+                                    "Check Environment on Startup",
+                                );
+                                ui.checkbox(
+                                    &mut self.auto_install_missing_deps,
+                                    "Auto-Install Missing FFmpeg",
+                                );
+                            });
+                            if ui.button("Check Environment / Install FFmpeg...").clicked() {
+                                action = SettingsTabAction::OpenEnvDialog;
+                            }
                         });
                 });
 

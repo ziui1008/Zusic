@@ -49,11 +49,19 @@ fn main() {
 
     fs::copy(&icon_src, &staged_icon).expect("copy icon to ASCII staging dir");
 
-    let rc_content = r#"1 ICON "zusic.ico"
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_string());
+    let mut parts = pkg_version.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let ver_major = parts.next().unwrap_or(0);
+    let ver_minor = parts.next().unwrap_or(2);
+    let ver_patch = parts.next().unwrap_or(0);
+    let file_version_comma = format!("{ver_major},{ver_minor},{ver_patch},0");
+
+    let rc_content = format!(
+        r#"1 ICON "zusic.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {file_version_comma}
+PRODUCTVERSION {file_version_comma}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -65,11 +73,11 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "FileDescription", "Zusic Desktop\0"
-      VALUE "FileVersion", "0.1.0\0"
+      VALUE "FileVersion", "{pkg_version}\0"
       VALUE "InternalName", "Zusic\0"
       VALUE "OriginalFilename", "Zusic.exe\0"
       VALUE "ProductName", "Zusic\0"
-      VALUE "ProductVersion", "0.1.0\0"
+      VALUE "ProductVersion", "{pkg_version}\0"
     END
   END
   BLOCK "VarFileInfo"
@@ -77,7 +85,8 @@ BEGIN
     VALUE "Translation", 0x409, 1200
   END
 END
-"#;
+"#
+    );
     fs::write(&staged_rc, rc_content).expect("write staging .rc file");
 
     let windres = find_windres();

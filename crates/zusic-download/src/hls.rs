@@ -123,7 +123,7 @@ impl HlsDownloader {
             concurrency: 8,
             chunk_size: 256 * 1024,
             strict_key_length: false,
-            ffmpeg_path: find_ffmpeg_in_path(),
+            ffmpeg_path: crate::env_manager::resolve_ffmpeg_path(None),
             key_cache: Arc::new(Mutex::new(HashMap::new())),
             map_cache: Arc::new(Mutex::new(HashMap::new())),
         }

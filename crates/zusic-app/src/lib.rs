@@ -2,6 +2,7 @@
 
 pub mod service;
 
+pub use zusic_core::{DependencyItem, DependencyStatus, EnvironmentReport};
 pub use zusic_download::DownloadManager;
 pub use zusic_net::{
     clean_lrc, cookies2dict, cookies2string, legalize_string, AudioProbe, HttpClient,
