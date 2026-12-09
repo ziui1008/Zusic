@@ -10,7 +10,7 @@
 [![Stars](https://img.shields.io/github/stars/ziui1008/Zusic?style=flat-square&logo=github)](https://github.com/ziui1008/Zusic/stargazers)
 [![Last Commit](https://img.shields.io/github/last-commit/ziui1008/Zusic?style=flat-square)](https://github.com/ziui1008/Zusic/commits/main)
 
-[English](README.md) | 简体中文
+简体中文 | [English](README.md)
 
 使用 Rust（`egui` / `eframe`）编写的轻量级纯原生 Windows 桌面多源音乐搜索与下载工具。
 
