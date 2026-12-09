@@ -8,7 +8,10 @@ use zusic_app::ZusicAppService;
 use zusic_core::{AppEvent, DownloadTask, TaskStatus};
 
 use crate::search_tab::source_display_name;
-use crate::theme::{open_folder_in_explorer, reveal_file_in_explorer, task_status_zh, Palette};
+use crate::theme::{
+    glass_card_frame, glass_progress_bar, glass_progress_bar_colored, glass_toolbar_frame,
+    open_folder_in_explorer, reveal_file_in_explorer, task_status_zh, Palette,
+};
 
 pub fn format_bytes(num: u64) -> String {
     if num == 0 {
@@ -157,6 +160,16 @@ impl DownloadsTab {
         }
     }
 
+    /// Returns true if any download task is currently queued, downloading, or tagging.
+    pub fn has_active_tasks(&self) -> bool {
+        self.tasks.values().any(|t| {
+            matches!(
+                t.status,
+                TaskStatus::Queued | TaskStatus::Downloading | TaskStatus::Tagging
+            )
+        })
+    }
+
     /// Returns `(active_count, total_count, overall_pct)`.
     pub fn summary(&self) -> (usize, usize, f64) {
         let total = self.tasks.len();
@@ -241,25 +254,21 @@ impl DownloadsTab {
         let (active, total, overall_pct) = self.summary();
 
         // Summary bar
-        egui::Frame::NONE
-            .fill(Palette::SURFACE_ALT)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .corner_radius(4.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        Palette::TEXT_SECONDARY,
-                        format!("{active} 进行中 / 共 {total} 项"),
-                    );
-                    ui.add_space(8.0);
-                    let bar_w = (ui.available_width() - 60.0).max(120.0);
-                    ui.add_sized(
-                        [bar_w, 16.0],
-                        egui::ProgressBar::new((overall_pct / 100.0) as f32).show_percentage(),
-                    );
-                    ui.colored_label(Palette::TEXT_SECONDARY, format!("{overall_pct:.0}%"));
-                });
+        glass_toolbar_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let summary_label = format!("{active} 进行中 / 共 {total} 项 · {overall_pct:.0}%");
+                ui.colored_label(Palette::TEXT_SECONDARY, &summary_label);
+                ui.add_space(8.0);
+                let bar_w = ui.available_width().max(120.0);
+                glass_progress_bar(
+                    ui,
+                    (overall_pct / 100.0).clamp(0.0, 1.0) as f32,
+                    &format!("{overall_pct:.0}%"),
+                    bar_w,
+                    18.0,
+                );
             });
+        });
 
         ui.add_space(6.0);
 
@@ -297,21 +306,21 @@ impl DownloadsTab {
         let mut clicked_id: Option<String> = None;
         let mut reveal_path: Option<String> = None;
 
-        egui::Frame::group(ui.style())
-            .fill(Palette::SURFACE)
+        glass_card_frame()
+            .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                ui.set_min_height(avail_h - 6.0);
+                ui.set_min_height(avail_h - 16.0);
                 TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
                     .sense(egui::Sense::click())
-                    .max_scroll_height(avail_h - 14.0)
+                    .max_scroll_height(avail_h - 24.0)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(160.0).at_least(90.0).resizable(true)) // Title
                     .column(Column::initial(110.0).at_least(70.0).resizable(true)) // Artists
                     .column(Column::initial(100.0).at_least(70.0)) // Source
                     .column(Column::initial(54.0).at_least(42.0)) // Format
-                    .column(Column::initial(70.0).at_least(54.0)) // Progress
+                    .column(Column::initial(120.0).at_least(90.0)) // Progress
                     .column(Column::initial(120.0).at_least(80.0)) // Size
                     .column(Column::initial(80.0).at_least(60.0)) // Speed
                     .column(Column::initial(88.0).at_least(68.0)) // Status
@@ -347,7 +356,6 @@ impl DownloadsTab {
                             row.set_selected(is_sel);
 
                             let song = &task.song_info;
-                            let pct = format!("{:.1}%", task.progress_pct);
                             let size_str = if task.total_bytes > 0 {
                                 format!(
                                     "{} / {}",
@@ -382,7 +390,55 @@ impl DownloadsTab {
                                 ui.label(song.ext.as_deref().unwrap_or("").to_ascii_uppercase());
                             });
                             row.col(|ui| {
-                                ui.label(pct);
+                                let bar_w = ui.available_width().max(86.0);
+                                match task.status {
+                                    TaskStatus::Queued => {
+                                        glass_progress_bar(ui, 0.0, "排队中", bar_w, 16.0);
+                                    }
+                                    TaskStatus::Downloading => {
+                                        let pct = task.progress_pct.clamp(0.0, 100.0);
+                                        glass_progress_bar(
+                                            ui,
+                                            (pct / 100.0) as f32,
+                                            &format!("{pct:.1}%"),
+                                            bar_w,
+                                            16.0,
+                                        );
+                                    }
+                                    TaskStatus::Tagging => {
+                                        glass_progress_bar(ui, 0.98, "写入标签", bar_w, 16.0);
+                                    }
+                                    TaskStatus::Completed => {
+                                        glass_progress_bar_colored(
+                                            ui,
+                                            1.0,
+                                            "100%",
+                                            bar_w,
+                                            16.0,
+                                            Palette::SUCCESS,
+                                        );
+                                    }
+                                    TaskStatus::Failed => {
+                                        glass_progress_bar_colored(
+                                            ui,
+                                            (task.progress_pct.clamp(0.0, 100.0) / 100.0) as f32,
+                                            "失败",
+                                            bar_w,
+                                            16.0,
+                                            Palette::DANGER,
+                                        );
+                                    }
+                                    TaskStatus::Cancelled => {
+                                        glass_progress_bar_colored(
+                                            ui,
+                                            (task.progress_pct.clamp(0.0, 100.0) / 100.0) as f32,
+                                            "已取消",
+                                            bar_w,
+                                            16.0,
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                    }
+                                }
                             });
                             row.col(|ui| {
                                 ui.label(size_str);

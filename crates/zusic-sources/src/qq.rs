@@ -28,7 +28,8 @@ use crate::crypto_qq::{
     Credential, QQCryptoUtils, ENCRYPTED_SORTED_QUALITIES, SORTED_QUALITIES, VKEYS_QUALITIES,
 };
 use crate::third_party::{
-    fetch_chksz, fetch_lzmhhh, fetch_qqovo, parse_duration_text_to_seconds,
+    fetch_chksz_raw, fetch_lzmhhh_raw, fetch_qqovo_raw, parse_duration_text_to_seconds,
+    parse_json_payload, run_endpoint_attempt, third_party_request_options, EndpointAttempt,
 };
 
 const NON_PLAYLIST_SEGMENTS: &[&str] =
@@ -342,21 +343,20 @@ impl QQAdapter {
 
         for &q in VKEYS_QUALITIES {
             self.helper.check_cancelled(cancel)?;
+            let opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
             let resp = ctx
                 .http_client
                 .get(
                     &format!("https://api.vkeys.cn/music/tencent/song/link?mid={song_id}&quality={q}"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            download_result = resp2json(&resp.bytes().await?);
+            download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) =
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
@@ -390,17 +390,13 @@ impl QQAdapter {
             return Ok(song_info);
         }
 
+        let lrc_opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         if let Ok(lrc_resp) = ctx
             .http_client
             .get(
                 &format!("https://api.vkeys.cn/v2/music/tencent/lyric?mid={song_id}"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
+                lrc_opts,
                 cancel.clone(),
             )
             .await
@@ -454,21 +450,20 @@ impl QQAdapter {
                 .decode(&raw_key[14..])
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
+            let opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
             let resp = ctx
                 .http_client
                 .get(
                     &format!("https://api.xcvts.cn/api/music/qq?apiKey={api_key}&mid={song_id}&type={q}"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            download_result = resp2json(&resp.bytes().await?);
+            download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) =
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "music"]))
                     .filter(|u| u.starts_with("http"))
@@ -524,7 +519,8 @@ impl QQAdapter {
             return Ok(self.empty_song(&search_result, json!({})));
         };
         let Some((download_result, probe)) =
-            fetch_qqovo(&self.helper, ctx, &song_id, "tencent", request_overrides, cancel).await?
+            fetch_qqovo_raw(&self.helper, ctx, &song_id, "tencent", request_overrides, cancel)
+                .await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -559,7 +555,7 @@ impl QQAdapter {
             return Ok(self.empty_song(&search_result, json!({})));
         };
         let Some((download_result, probe)) =
-            fetch_lzmhhh(&self.helper, ctx, &song_id, "qq", request_overrides, cancel).await?
+            fetch_lzmhhh_raw(&self.helper, ctx, &song_id, "qq", request_overrides, cancel).await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -595,7 +591,7 @@ impl QQAdapter {
         };
         let url = format!("https://api.chksz.com/api/qq_music?mid={song_id}&size=master");
         let Some((download_result, probe)) =
-            fetch_chksz(&self.helper, ctx, &url, request_overrides, cancel).await?
+            fetch_chksz_raw(&self.helper, ctx, &url, request_overrides, cancel).await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -640,21 +636,20 @@ impl QQAdapter {
         let mut song_info = self.empty_song(&search_result, json!({}));
         for q in ["flac24bit", "hires", "flac", "320k"] {
             self.helper.check_cancelled(cancel)?;
+            let opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
             let resp = ctx
                 .http_client
                 .get(
                     &format!("https://lxmusicapi.onrender.com/url/tx/{song_id}/{q}"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            let download_result = resp2json(&resp.bytes().await?);
+            let download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) =
                 json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
             else {
@@ -706,21 +701,16 @@ impl QQAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
+        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
                 &format!("https://tang.api.s01s.cn/music_open_api.php?mid={song_id}"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
+                opts,
                 cancel.clone(),
             )
             .await?;
-        let download_result = resp2json(&resp.bytes().await?);
+        let download_result = parse_json_payload(&resp.bytes().await?)?;
         let dl_url = [
             "song_play_url_sq",
             "song_play_url_pq",
@@ -777,43 +767,89 @@ impl QQAdapter {
             });
         }
 
-        for idx in 0..7 {
+        const ENDPOINTS: &[(&str, usize)] = &[
+            ("qq:vkeys", 0),
+            ("qq:xcvts", 1),
+            ("third_party:chksz", 2),
+            ("third_party:qqovo", 3),
+            ("qq:tang", 4),
+            ("third_party:lzmhhh", 5),
+            ("qq:lxmusic", 6),
+        ];
+
+        let mut attempted_any = false;
+        for &(key, idx) in ENDPOINTS {
             self.helper.check_cancelled(cancel)?;
-            let res = match idx {
-                0 => {
-                    self.parse_with_vkeys_api(ctx, search_result, request_overrides, cancel)
-                        .await
+            let outcome = run_endpoint_attempt(
+                ctx,
+                key,
+                false,
+                BaseAdapterHelper::is_valid_song,
+                || async move {
+                    match idx {
+                        0 => {
+                            self.parse_with_vkeys_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        1 => {
+                            self.parse_with_xcvts_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        2 => {
+                            self.parse_with_chksz_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        3 => {
+                            self.parse_with_qqovo_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        4 => {
+                            self.parse_with_tang_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        5 => {
+                            self.parse_with_lzmhhh_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        _ => {
+                            self.parse_with_lxmusic_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                    }
+                },
+            )
+            .await?;
+
+            match outcome {
+                EndpointAttempt::Skipped => continue,
+                EndpointAttempt::Hit(cand) => return Ok(cand),
+                EndpointAttempt::NoHit(_) | EndpointAttempt::Failed => {
+                    attempted_any = true;
                 }
-                1 => {
-                    self.parse_with_xcvts_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                2 => {
-                    self.parse_with_chksz_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                3 => {
-                    self.parse_with_qqovo_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                4 => {
-                    self.parse_with_tang_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                5 => {
-                    self.parse_with_lzmhhh_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                _ => {
-                    self.parse_with_lxmusic_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-            };
-            match res {
-                Ok(cand) if BaseAdapterHelper::is_valid_song(&cand) => return Ok(cand),
-                Ok(_) => continue,
-                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => continue,
+            }
+        }
+
+        if !attempted_any {
+            if let EndpointAttempt::Hit(cand) = run_endpoint_attempt(
+                ctx,
+                ENDPOINTS[0].0,
+                true,
+                BaseAdapterHelper::is_valid_song,
+                || self.parse_with_vkeys_api(ctx, search_result, request_overrides, cancel),
+            )
+            .await?
+            {
+                return Ok(cand);
             }
         }
         Ok(self.empty_song(search_result, json!({})))
@@ -842,7 +878,10 @@ impl QQAdapter {
             source: Some(self.metadata.source_id.clone()),
             ..Default::default()
         };
-        let flac_ext_ok = matches!(song_info_flac.ext.as_deref(), Some("flac" | "ogg"));
+        let flac_ext_ok = matches!(
+            song_info_flac.ext.as_deref(),
+            Some("flac" | "ogg" | "m4a" | "wav" | "mp3")
+        );
         if lossless_quality_is_sufficient && song_info_flac.with_valid_download_url() && flac_ext_ok
         {
             song_info = song_info_flac.clone();
@@ -913,21 +952,23 @@ impl QQAdapter {
 
                 let resp = match self
                     .helper
-                    .post(
+                    .request_with_retry_cap(
                         ctx,
+                        true,
                         &req_url,
                         RequestPhase::Parse,
                         Some(&extra_headers),
                         None,
                         request_overrides,
                         Some(body),
+                        Some(1),
                         cancel,
                     )
                     .await
                 {
                     Ok(r) => r,
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                    Err(_) => continue,
+                    Err(_) => break,
                 };
 
                 let download_result = resp2json(&resp.bytes().await?);
@@ -1216,18 +1257,18 @@ impl SourceAdapter for QQAdapter {
         let use_enc = self.use_encrypted_endpoint;
 
         self.helper
-            .run_paginated_search(
+            .run_paginated_search_with_progress(
                 ctx,
                 keyword,
                 &opts,
                 &cancel,
                 on_progress.as_ref(),
                 pages,
-                move |ctx, _kw, (base_url, sign, body), page_size, req_ov, cancel| {
+                move |ctx, _kw, (base_url, sign, body), page_size, req_ov, cancel, sub_prog| {
                     let helper = helper.clone();
                     async move {
                         helper.check_cancelled(&cancel)?;
-                        let adapter = QQAdapter::new(use_enc);
+                        let adapter = Arc::new(QQAdapter::new(use_enc));
                         let req_url = match sign {
                             Some(s) => format!("{base_url}?sign={s}"),
                             None => base_url,
@@ -1263,29 +1304,59 @@ impl SourceAdapter for QQAdapter {
                         .cloned()
                         .unwrap_or_default();
 
-                        let mut results = Vec::new();
-                        let mut seen_ids = HashSet::new();
+                        let mut candidates = Vec::new();
+                        let mut cand_ids = HashSet::new();
                         for item in songs {
-                            helper.check_cancelled(&cancel)?;
                             if !item.is_object() {
                                 continue;
                             }
                             if let Some(id) = json_as_string(item.get("mid"))
                                 .or_else(|| json_as_string(item.get("songmid")))
                             {
-                                if seen_ids.contains(&id) {
+                                if !cand_ids.insert(id) {
                                     continue;
                                 }
                             }
-                            let song = adapter
-                                .parse_single_track(&ctx, &item, req_ov.as_ref(), &cancel)
-                                .await?;
-                            if BaseAdapterHelper::is_valid_song(&song) {
-                                if let Some(ref ident) = song.identifier {
-                                    seen_ids.insert(ident.clone());
-                                }
-                                results.push(song);
+                            candidates.push(item);
+                        }
+
+                        let concurrency = ctx
+                            .config
+                            .effective_threads(Some(&helper.source_id))
+                            .clamp(4, 6);
+                        let ctx_c = ctx.clone();
+                        let ro_c = req_ov.clone();
+                        let resolved = helper
+                            .resolve_items_concurrently_with_progress(
+                                candidates,
+                                concurrency,
+                                &cancel,
+                                sub_prog.as_ref(),
+                                move |item, cancel| {
+                                    let adapter = Arc::clone(&adapter);
+                                    let ctx = ctx_c.clone();
+                                    let ro = ro_c.clone();
+                                    async move {
+                                        adapter
+                                            .parse_single_track(&ctx, &item, ro.as_ref(), &cancel)
+                                            .await
+                                    }
+                                },
+                            )
+                            .await?;
+
+                        let mut results = Vec::new();
+                        let mut seen_ids = HashSet::new();
+                        for song in resolved {
+                            if !BaseAdapterHelper::is_valid_song(&song) {
+                                continue;
                             }
+                            if let Some(ref ident) = song.identifier {
+                                if !seen_ids.insert(ident.clone()) {
+                                    continue;
+                                }
+                            }
+                            results.push(song);
                             if ctx.config.strict_limit_search_size_per_page
                                 && results.len() >= page_size
                             {

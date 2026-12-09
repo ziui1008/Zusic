@@ -828,3 +828,170 @@ fn test_pe_binary_header_audit() {
     }
     assert!(found_rsrc, "Missing non-empty .rsrc PE section (embedded icon/manifest)");
 }
+
+// ============================================================================
+// 8. Liquid Glass UI, No-Spinner Audit & Headless Multi-Tab Render Smoke
+// ============================================================================
+
+#[test]
+fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
+    let root = workspace_root();
+    let gui_src = root.join("crates/zusic-gui/src");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&gui_src, &mut rs_files);
+
+    for path in &rs_files {
+        if path.file_name().is_some_and(|n| n == "tests.rs") {
+            continue;
+        }
+        let raw = fs::read_to_string(path).unwrap();
+        let prod_code: String = raw
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&raw)
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !prod_code.contains("ui.spinner("),
+            "Forbidden vsync-spinning ui.spinner() found in {}",
+            path.display()
+        );
+        assert!(
+            !prod_code.contains(".animate(true)"),
+            "Forbidden vsync-spinning .animate(true) found in {}",
+            path.display()
+        );
+    }
+
+    // Simplified Chinese labels check
+    assert_eq!(
+        ActiveTab::ALL.iter().map(|t| t.title()).collect::<Vec<_>>(),
+        vec!["搜索结果", "歌单解析", "下载管理", "设置"]
+    );
+    assert_eq!(
+        zusic_gui::theme::source_display_name_zh("NeteaseMusicClient", "NetEase"),
+        "网易云音乐"
+    );
+    assert_eq!(zusic_gui::theme::task_status_zh(TaskStatus::Tagging), "写入标签");
+    assert_eq!(zusic_gui::theme::env_stage_zh("extracting"), "正在解压安装");
+
+    // Headless egui render pass across all 4 tabs + EnvCheckDialog
+    let tmp = TempDir::new().unwrap();
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    app.search_tab.set_results(
+        vec![make_song(
+            "NeteaseMusicClient",
+            "Liquid Track",
+            "liq-1",
+            "https://cdn.test/liq.mp3",
+        )],
+        "liquid".to_string(),
+    );
+    app.playlist_tab.active_request_id = Some("pl-render".to_string());
+    app.playlist_tab.progress_completed = 3;
+    app.playlist_tab.progress_total = 10;
+    app.downloads_tab.add_tasks(vec![
+        zusic_core::DownloadTask::new(
+            "dl-q".to_string(),
+            make_song("QQMusicClient", "Queued Track", "q1", "https://cdn.test/q1.mp3"),
+        ),
+        {
+            let mut t = zusic_core::DownloadTask::new(
+                "dl-d".to_string(),
+                make_song("MiguMusicClient", "Active Track", "m1", "https://cdn.test/m1.mp3"),
+            );
+            t.status = TaskStatus::Downloading;
+            t.progress_pct = 62.5;
+            t
+        },
+    ]);
+
+    let ctx = egui::Context::default();
+    zusic_gui::theme::apply_theme(&ctx);
+
+    for (idx, tab) in ActiveTab::ALL.iter().enumerate() {
+        app.active_tab = *tab;
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(idx as f64 * 0.25);
+        let out = ctx.run(raw, |ctx| {
+            zusic_gui::theme::paint_liquid_backdrop(ctx);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
+                .show(ctx, |ui| match app.active_tab {
+                    ActiveTab::Search => {
+                        let _ = app.search_tab.ui(ui, &app.service);
+                    }
+                    ActiveTab::Playlist => {
+                        let _ = app.playlist_tab.ui(ui, &app.service);
+                    }
+                    ActiveTab::Downloads => {
+                        app.downloads_tab.ui(ui, &app.service);
+                    }
+                    ActiveTab::Settings => {
+                        let _ = app.settings_tab.ui(ui, &app.service);
+                    }
+                });
+            let _ = zusic_gui::EnvCheckDialog::show_with_prep(
+                ctx,
+                app.env_report.as_ref(),
+                &app.env_install_state,
+                &app.startup_prep,
+            );
+        });
+        assert!(
+            !out.shapes.is_empty(),
+            "Expected non-empty rendered shapes for tab {:?}",
+            tab
+        );
+    }
+
+    // Clear active work and confirm idle frame does not trigger 0ms vsync repaint
+    app.playlist_tab.active_request_id = None;
+    app.downloads_tab.tasks.clear();
+    for i in 0..3 {
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(2.0 + i as f64 * 0.2);
+        let _ = ctx.run(raw, |ctx| {
+            zusic_gui::theme::paint_liquid_backdrop(ctx);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
+                .show(ctx, |ui| {
+                    let _ = app.search_tab.ui(ui, &app.service);
+                });
+        });
+    }
+    let mut raw_idle = egui::RawInput::default();
+    raw_idle.time = Some(3.0);
+    let idle_out = ctx.run(raw_idle, |ctx| {
+        zusic_gui::theme::paint_liquid_backdrop(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
+            .show(ctx, |ui| {
+                let _ = app.search_tab.ui(ui, &app.service);
+            });
+    });
+    let idle_delay = idle_out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .unwrap_or(Duration::MAX);
+    assert!(
+        idle_delay >= Duration::from_secs(60),
+        "Idle Liquid Glass render must not request continuous repaints, got {:?}",
+        idle_delay
+    );
+
+    app.shutdown();
+}

@@ -81,7 +81,7 @@ jobs:
           Copy-Item $exe $exeOut -Force
           Copy-Item $exe (Join-Path $pkgDir "Zusic.exe") -Force
           Copy-Item "README.md" (Join-Path $pkgDir "README.md") -Force
-          Copy-Item "README.zh-CN.md" (Join-Path $pkgDir "README.zh-CN.md") -Force
+          Copy-Item "README.eng.md" (Join-Path $pkgDir "README.eng.md") -Force
           Copy-Item "LICENSE" (Join-Path $pkgDir "LICENSE") -Force
 
           Compress-Archive -Path (Join-Path $pkgDir "*") -DestinationPath $zipOut -Force
@@ -115,7 +115,10 @@ jobs:
             - **Optional FFmpeg / 可选 FFmpeg**: Having `ffmpeg.exe` on `PATH` enables silent (`CREATE_NO_WINDOW`) HLS `.m3u8` transmuxing; Zusic falls back gracefully if absent.
 
             ### Highlights / 核心亮点
-            - **Startup Environment Check & FFmpeg Auto-Setup / 启动自检与 FFmpeg 自动安装**: Automatically checks runtime paths and installs `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin` if missing (pure-Rust ZIP extraction, mirror fallback, live progress, zero console windows).
+            - **Liquid Glass Native UI (0 Hz Idle) / 轻量化液态玻璃界面（静止零高帧重绘）**: Frosted glass cards/toolbars and high-contrast Simplified Chinese typography with `has_active_async_work()` repaint gating (`0 Hz` idle, max `10 Hz` while loading — no heavy full-screen blur).
+            - **8-Source Speed Optimization & Incremental Streaming / 八源测速提速与慢源隔离**: Per-source timeout isolation, bounded concurrent track parsing, fast-fail probing, and `EndpointHealthTracker` circuit breakers stream fast sources immediately without waiting on slow ones.
+            - **Full-Flow Async Progress Bars / 全流程异步加载进度条**: Live progress bars and status badges across multi-source search, playlist/episode loading, downloads (including HLS segments), and startup FFmpeg check/install.
+            - **Startup Environment Check & FFmpeg Auto-Setup / 启动自检与 FFmpeg 自动安装**: Automatically checks runtime paths and installs `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin` via Mainland China friendly mirrors (`npmmirror` -> `gh-proxy`) if missing (pure-Rust ZIP/binary handling, live progress, zero console windows).
             - **6-Crate Modular Architecture**: `zusic-core`, `zusic-net`, `zusic-sources`, `zusic-download`, `zusic-app`, `zusic-gui`.
             - **8 Built-in Sources**: NetEase Cloud Music, QQ Music, Kugou Music, Kuwo Music, Migu Music, Qianqian Music, Bilibili, and Ximalaya (plus 6 playlist parsers and Ximalaya episodes).
             - **Async Download & Tagging Pipeline**: Dynamic concurrency, `.part` atomic writes, HLS segment assembly, `lofty` metadata/artwork tagging, ASF WMA fallback, and `.lrc` sidecar export.

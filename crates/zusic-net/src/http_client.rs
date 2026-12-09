@@ -11,6 +11,7 @@ use zusic_core::{
     RequestPhase, ResolvedRequestOptions,
 };
 
+use crate::health::EndpointHealthTracker;
 use crate::transport::{HttpTransport, ReqwestTransport, TransportRequest, TransportResponse};
 
 pub const DEFAULT_USER_AGENT: &str =
@@ -39,6 +40,8 @@ pub struct HttpRequestOptions {
     pub tls_fallback: bool,
     pub max_retries: Option<usize>,
     pub use_impersonate: Option<bool>,
+    pub timeout_connect_s: Option<f64>,
+    pub timeout_read_s: Option<f64>,
 }
 
 impl Default for HttpRequestOptions {
@@ -57,6 +60,8 @@ impl Default for HttpRequestOptions {
             tls_fallback: false,
             max_retries: None,
             use_impersonate: None,
+            timeout_connect_s: None,
+            timeout_read_s: None,
         }
     }
 }
@@ -68,6 +73,7 @@ pub struct HttpClient {
     impersonate_transport: Option<Arc<dyn HttpTransport>>,
     cookie_jars: Mutex<HashMap<(String, bool), BTreeMap<String, String>>>,
     warned_missing_impersonate: AtomicBool,
+    health_tracker: EndpointHealthTracker,
 }
 
 impl HttpClient {
@@ -79,6 +85,7 @@ impl HttpClient {
             impersonate_transport: Some(Arc::new(crate::transport::WreqImpersonateTransport)),
             cookie_jars: Mutex::new(HashMap::new()),
             warned_missing_impersonate: AtomicBool::new(false),
+            health_tracker: EndpointHealthTracker::new(),
         }
     }
 
@@ -90,7 +97,12 @@ impl HttpClient {
             impersonate_transport: None,
             cookie_jars: Mutex::new(HashMap::new()),
             warned_missing_impersonate: AtomicBool::new(false),
+            health_tracker: EndpointHealthTracker::new(),
         }
+    }
+
+    pub fn health_tracker(&self) -> &EndpointHealthTracker {
+        &self.health_tracker
     }
 
     pub fn config(&self) -> AppConfig {
@@ -243,6 +255,33 @@ impl HttpClient {
             let current_cfg = self.config();
             let merged = self.build_request_options(&opts);
 
+            let has_user_connect = opts
+                .request_overrides
+                .as_ref()
+                .and_then(|r| r.timeout_connect_s)
+                .is_some();
+            let has_user_read = opts
+                .request_overrides
+                .as_ref()
+                .and_then(|r| r.timeout_read_s)
+                .is_some();
+            let timeout_connect_s = if !has_user_connect {
+                opts.timeout_connect_s
+                    .filter(|cap| cap.is_finite())
+                    .map(|cap| merged.timeout_connect_s.min(cap.max(0.1)))
+                    .unwrap_or(merged.timeout_connect_s)
+            } else {
+                merged.timeout_connect_s
+            };
+            let timeout_read_s = if !has_user_read {
+                opts.timeout_read_s
+                    .filter(|cap| cap.is_finite())
+                    .map(|cap| merged.timeout_read_s.min(cap.max(0.1)))
+                    .unwrap_or(merged.timeout_read_s)
+            } else {
+                merged.timeout_read_s
+            };
+
             let mut effective_cookies = if current_cfg.maintain_session {
                 let jars = self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
                 jars.get(&jar_key).cloned().unwrap_or_default()
@@ -260,8 +299,8 @@ impl HttpClient {
                 cookies: effective_cookies,
                 proxies: merged.proxies,
                 body: opts.body.clone(),
-                timeout_connect_s: merged.timeout_connect_s,
-                timeout_read_s: merged.timeout_read_s,
+                timeout_connect_s,
+                timeout_read_s,
                 verify_tls: merged.verify,
                 allow_redirects: opts.allow_redirects,
                 stream: opts.stream,

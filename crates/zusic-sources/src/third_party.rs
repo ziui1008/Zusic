@@ -115,8 +115,121 @@ pub fn sign_qqovo_request(
     (payload, sig)
 }
 
+/// Builds fast-fail `HttpRequestOptions` (`3.0s` connect / `5.0s` read / `1` retry) for
+/// third-party fallback endpoints while honoring caller `request_overrides`.
+pub fn third_party_request_options(
+    source_id: &str,
+    base_headers: BTreeMap<String, String>,
+    request_overrides: Option<&RequestOverrides>,
+) -> HttpRequestOptions {
+    HttpRequestOptions {
+        source_id: Some(source_id.to_string()),
+        phase: RequestPhase::Parse,
+        base_headers,
+        request_overrides: request_overrides.cloned(),
+        max_retries: Some(1),
+        timeout_connect_s: Some(3.0),
+        timeout_read_s: Some(5.0),
+        ..Default::default()
+    }
+}
+
+/// Parses an HTTP payload with `resp2json`, rejecting empty/HTML/non-JSON payloads.
+pub fn parse_json_payload(bytes: &[u8]) -> Result<serde_json::Value, AppError> {
+    let val = resp2json(bytes);
+    if val.as_object().is_some_and(|m| m.is_empty()) {
+        let trimmed = String::from_utf8_lossy(bytes);
+        let t = trimmed.trim().trim_start_matches('\u{feff}').trim();
+        if t != "{}" {
+            return Err(AppError::new(
+                ErrorCode::ParseFailed,
+                "Endpoint returned empty or non-JSON payload",
+            ));
+        }
+    }
+    Ok(val)
+}
+
+/// Classifies whether an error from an endpoint warrants recording a circuit-breaker failure.
+///
+/// Only transport/network/timeout errors, HTTP `>= 500`, `403`, `429`, and corrupt/non-JSON
+/// payload errors count as endpoint failures.
+pub fn is_endpoint_failure_error(err: &AppError) -> bool {
+    if err.code == ErrorCode::Cancelled {
+        return false;
+    }
+    let msg = err.message.as_str();
+    let mut search_from = 0usize;
+    while let Some(rel) = msg[search_from..].find("HTTP ") {
+        let code_start = search_from + rel + 5;
+        let rest = &msg[code_start..];
+        if let Some(token) = rest.split_whitespace().next() {
+            if token.len() == 3 && token.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(code) = token.parse::<u16>() {
+                    if (400..500).contains(&code) {
+                        return code == 403 || code == 429;
+                    }
+                    return code >= 500;
+                }
+            }
+        }
+        search_from = code_start;
+    }
+    true
+}
+
+#[derive(Debug)]
+pub enum EndpointAttempt<T> {
+    Skipped,
+    Hit(T),
+    NoHit(T),
+    Failed,
+}
+
+/// Executes a third-party endpoint attempt guarded by `EndpointHealthTracker`.
+pub async fn run_endpoint_attempt<T, F, Fut>(
+    ctx: &AdapterContext,
+    key: &str,
+    bypass_circuit: bool,
+    is_hit: impl Fn(&T) -> bool,
+    op: F,
+) -> Result<EndpointAttempt<T>, AppError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, AppError>>,
+{
+    let tracker = ctx.http_client.health_tracker();
+    if !bypass_circuit && !tracker.try_acquire_attempt(key) {
+        return Ok(EndpointAttempt::Skipped);
+    }
+
+    match op().await {
+        Ok(val) => {
+            if is_hit(&val) {
+                tracker.record_success(key);
+                Ok(EndpointAttempt::Hit(val))
+            } else {
+                tracker.release_probe(key);
+                Ok(EndpointAttempt::NoHit(val))
+            }
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            tracker.release_probe(key);
+            Err(err)
+        }
+        Err(err) => {
+            if is_endpoint_failure_error(&err) {
+                tracker.record_failure(key);
+            } else {
+                tracker.release_probe(key);
+            }
+            Ok(EndpointAttempt::Failed)
+        }
+    }
+}
+
 /// Shared `music.lzmhhh.com` fallback (`provider_type` = `"wy"` | `"qq"` | `"kg"`).
-pub async fn fetch_lzmhhh(
+pub(crate) async fn fetch_lzmhhh_raw(
     helper: &BaseAdapterHelper,
     ctx: &AdapterContext,
     song_id: &str,
@@ -135,35 +248,50 @@ pub async fn fetch_lzmhhh(
     );
     let body = encode_form_pairs([("id", song_id), ("type", provider_type)]).into_bytes();
 
+    let mut opts = third_party_request_options(&helper.source_id, headers, request_overrides);
+    opts.body = Some(body);
+
     let resp = ctx
         .http_client
-        .post(
-            "https://music.lzmhhh.com/api/music/url",
-            HttpRequestOptions {
-                source_id: Some(helper.source_id.clone()),
-                phase: RequestPhase::Parse,
-                base_headers: headers,
-                request_overrides: request_overrides.cloned(),
-                body: Some(body),
-                ..Default::default()
-            },
-            cancel.clone(),
-        )
+        .post("https://music.lzmhhh.com/api/music/url", opts, cancel.clone())
         .await?;
 
-    let download_result = resp2json(&resp.bytes().await?);
+    let download_result = parse_json_payload(&resp.bytes().await?)?;
     let download_url = json_as_string(safe_extract_from_dict(&download_result, &["data"]));
     let Some(url) = download_url.filter(|u| u.starts_with("http")) else {
         return Ok(None);
     };
     let probe = helper
-        .probe_audio(&ctx, &url, RequestPhase::Parse, request_overrides, cancel)
+        .probe_audio(ctx, &url, RequestPhase::Parse, request_overrides, cancel)
         .await?;
     Ok(Some((download_result, probe)))
 }
 
+/// Shared `music.lzmhhh.com` fallback (`provider_type` = `"wy"` | `"qq"` | `"kg"`).
+pub async fn fetch_lzmhhh(
+    helper: &BaseAdapterHelper,
+    ctx: &AdapterContext,
+    song_id: &str,
+    provider_type: &str,
+    request_overrides: Option<&RequestOverrides>,
+    cancel: &CancellationToken,
+) -> Result<Option<(serde_json::Value, AudioProbeResult)>, AppError> {
+    match run_endpoint_attempt(
+        ctx,
+        "third_party:lzmhhh",
+        false,
+        Option::is_some,
+        || fetch_lzmhhh_raw(helper, ctx, song_id, provider_type, request_overrides, cancel),
+    )
+    .await?
+    {
+        EndpointAttempt::Hit(v) => Ok(v),
+        EndpointAttempt::NoHit(_) | EndpointAttempt::Skipped | EndpointAttempt::Failed => Ok(None),
+    }
+}
+
 /// Shared `qqovo.top` fallback (`server` = `"tencent"` | `"kugou"`).
-pub async fn fetch_qqovo(
+pub(crate) async fn fetch_qqovo_raw(
     helper: &BaseAdapterHelper,
     ctx: &AdapterContext,
     song_id: &str,
@@ -184,24 +312,21 @@ pub async fn fetch_qqovo(
     boot_headers.insert("Content-Type".to_string(), "application/json".to_string());
     let boot_body = format!("{{\"deviceId\":\"{}\"}}", Uuid::new_v4()).into_bytes();
 
+    let mut boot_opts =
+        third_party_request_options(&helper.source_id, boot_headers, request_overrides);
+    boot_opts.body = Some(boot_body);
+
     let boot_resp = ctx
         .http_client
         .post(
             "https://qqovo.top/api/session/bootstrap",
-            HttpRequestOptions {
-                source_id: Some(helper.source_id.clone()),
-                phase: RequestPhase::Parse,
-                base_headers: boot_headers,
-                request_overrides: request_overrides.cloned(),
-                body: Some(boot_body),
-                ..Default::default()
-            },
+            boot_opts,
             cancel.clone(),
         )
         .await?;
 
     let boot_cookies: BTreeMap<String, String> = boot_resp.set_cookies.iter().cloned().collect();
-    let boot_json = resp2json(&boot_resp.bytes().await?);
+    let boot_json = parse_json_payload(&boot_resp.bytes().await?)?;
     let api_sign_key = json_as_string(safe_extract_from_dict(&boot_json, &["apiSignKey"]))
         .unwrap_or_default();
 
@@ -218,23 +343,71 @@ pub async fn fetch_qqovo(
     signed_headers.insert("X-OM-Sign".to_string(), sig);
 
     helper.check_cancelled(cancel)?;
+    let mut track_opts =
+        third_party_request_options(&helper.source_id, signed_headers, request_overrides);
+    track_opts.base_cookies = Some(CookieInput::Map(boot_cookies));
+
     let track_resp = ctx
         .http_client
-        .get(
-            &track_url,
-            HttpRequestOptions {
-                source_id: Some(helper.source_id.clone()),
-                phase: RequestPhase::Parse,
-                base_headers: signed_headers,
-                base_cookies: Some(CookieInput::Map(boot_cookies)),
-                request_overrides: request_overrides.cloned(),
-                ..Default::default()
-            },
-            cancel.clone(),
-        )
+        .get(&track_url, track_opts, cancel.clone())
         .await?;
 
-    let download_result = resp2json(&track_resp.bytes().await?);
+    let download_result = parse_json_payload(&track_resp.bytes().await?)?;
+    let download_url = json_as_string(safe_extract_from_dict(&download_result, &["url"]));
+    let Some(url) = download_url.filter(|u| u.starts_with("http")) else {
+        return Ok(None);
+    };
+    let probe = helper
+        .probe_audio(ctx, &url, RequestPhase::Parse, request_overrides, cancel)
+        .await?;
+    Ok(Some((download_result, probe)))
+}
+
+/// Shared `qqovo.top` fallback (`server` = `"tencent"` | `"kugou"`).
+pub async fn fetch_qqovo(
+    helper: &BaseAdapterHelper,
+    ctx: &AdapterContext,
+    song_id: &str,
+    server: &str,
+    request_overrides: Option<&RequestOverrides>,
+    cancel: &CancellationToken,
+) -> Result<Option<(serde_json::Value, AudioProbeResult)>, AppError> {
+    match run_endpoint_attempt(
+        ctx,
+        "third_party:qqovo",
+        false,
+        Option::is_some,
+        || fetch_qqovo_raw(helper, ctx, song_id, server, request_overrides, cancel),
+    )
+    .await?
+    {
+        EndpointAttempt::Hit(v) => Ok(v),
+        EndpointAttempt::NoHit(_) | EndpointAttempt::Skipped | EndpointAttempt::Failed => Ok(None),
+    }
+}
+
+/// Shared `api.chksz.com` fallback.
+pub(crate) async fn fetch_chksz_raw(
+    helper: &BaseAdapterHelper,
+    ctx: &AdapterContext,
+    endpoint_url: &str,
+    request_overrides: Option<&RequestOverrides>,
+    cancel: &CancellationToken,
+) -> Result<Option<(serde_json::Value, AudioProbeResult)>, AppError> {
+    helper.check_cancelled(cancel)?;
+    let mut headers = BTreeMap::new();
+    headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+    headers.insert("Referer".to_string(), "https://cp.chksz.top/".to_string());
+    headers.insert("Origin".to_string(), "https://cp.chksz.top".to_string());
+    headers.insert("Accept".to_string(), "*/*".to_string());
+
+    let opts = third_party_request_options(&helper.source_id, headers, request_overrides);
+    let resp = ctx
+        .http_client
+        .get(endpoint_url, opts, cancel.clone())
+        .await?;
+
+    let download_result = parse_json_payload(&resp.bytes().await?)?;
     let download_url = json_as_string(safe_extract_from_dict(&download_result, &["url"]));
     let Some(url) = download_url.filter(|u| u.starts_with("http")) else {
         return Ok(None);
@@ -253,37 +426,18 @@ pub async fn fetch_chksz(
     request_overrides: Option<&RequestOverrides>,
     cancel: &CancellationToken,
 ) -> Result<Option<(serde_json::Value, AudioProbeResult)>, AppError> {
-    helper.check_cancelled(cancel)?;
-    let mut headers = BTreeMap::new();
-    headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-    headers.insert("Referer".to_string(), "https://cp.chksz.top/".to_string());
-    headers.insert("Origin".to_string(), "https://cp.chksz.top".to_string());
-    headers.insert("Accept".to_string(), "*/*".to_string());
-
-    let resp = ctx
-        .http_client
-        .get(
-            endpoint_url,
-            HttpRequestOptions {
-                source_id: Some(helper.source_id.clone()),
-                phase: RequestPhase::Parse,
-                base_headers: headers,
-                request_overrides: request_overrides.cloned(),
-                ..Default::default()
-            },
-            cancel.clone(),
-        )
-        .await?;
-
-    let download_result = resp2json(&resp.bytes().await?);
-    let download_url = json_as_string(safe_extract_from_dict(&download_result, &["url"]));
-    let Some(url) = download_url.filter(|u| u.starts_with("http")) else {
-        return Ok(None);
-    };
-    let probe = helper
-        .probe_audio(ctx, &url, RequestPhase::Parse, request_overrides, cancel)
-        .await?;
-    Ok(Some((download_result, probe)))
+    match run_endpoint_attempt(
+        ctx,
+        "third_party:chksz",
+        false,
+        Option::is_some,
+        || fetch_chksz_raw(helper, ctx, endpoint_url, request_overrides, cancel),
+    )
+    .await?
+    {
+        EndpointAttempt::Hit(v) => Ok(v),
+        EndpointAttempt::NoHit(_) | EndpointAttempt::Skipped | EndpointAttempt::Failed => Ok(None),
+    }
 }
 
 /// Shared `haitangw` single-URL query helper (`["data", "url"]`).
@@ -296,29 +450,36 @@ pub async fn fetch_haitangw_json(
 ) -> Result<Option<(serde_json::Value, AudioProbeResult)>, AppError> {
     let mut headers = BTreeMap::new();
     headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+    let mut last_err: Option<AppError> = None;
+    let mut had_valid_json = false;
 
     for url in urls {
         helper.check_cancelled(cancel)?;
-        let resp = match ctx
-            .http_client
-            .get(
-                url,
-                HttpRequestOptions {
-                    source_id: Some(helper.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers.clone(),
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
-            .await
-        {
+        let opts = third_party_request_options(&helper.source_id, headers.clone(), request_overrides);
+        let resp = match ctx.http_client.get(url, opts, cancel.clone()).await {
             Ok(r) => r,
             Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(_) => continue,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
         };
-        let download_result = resp2json(&resp.bytes().await?);
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let download_result = match parse_json_payload(&bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        had_valid_json = true;
         if let Some(dl_url) =
             json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                 .filter(|u| u.starts_with("http"))
@@ -327,6 +488,11 @@ pub async fn fetch_haitangw_json(
                 .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
                 .await?;
             return Ok(Some((download_result, probe)));
+        }
+    }
+    if !had_valid_json {
+        if let Some(err) = last_err {
+            return Err(err);
         }
     }
     Ok(None)

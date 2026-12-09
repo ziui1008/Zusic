@@ -521,11 +521,12 @@ async fn download_archive_to_part(
                 downloaded = downloaded.saturating_add(chunk.len() as u64);
                 if let Some(cb) = on_progress {
                     if last_emit.elapsed() >= Duration::from_millis(100) {
-                        let pct = if total_bytes > 0 {
+                        let raw_pct = if total_bytes > 0 {
                             (downloaded as f64 / total_bytes as f64 * 100.0).min(100.0)
                         } else {
                             0.0
                         };
+                        let pct = (raw_pct * 0.90).clamp(0.0, 90.0);
                         cb("downloading", downloaded, total_bytes, pct);
                         last_emit = Instant::now();
                     }
@@ -549,11 +550,12 @@ async fn download_archive_to_part(
     drop(file);
 
     if let Some(cb) = on_progress {
-        let pct = if total_bytes > 0 {
+        let raw_pct = if total_bytes > 0 {
             (downloaded as f64 / total_bytes as f64 * 100.0).min(100.0)
         } else {
             100.0
         };
+        let pct = (raw_pct * 0.90).clamp(0.0, 90.0);
         cb("downloading", downloaded, total_bytes.max(downloaded), pct);
     }
 
@@ -622,7 +624,7 @@ pub async fn install_ffmpeg_with_options(
         }
 
         if let Some(cb) = &on_progress {
-            cb("extracting", 0, 0, 100.0);
+            cb("extracting", 0, 0, 95.0);
         }
 
         let payload_clone = zip_part.clone();
@@ -654,7 +656,7 @@ pub async fn install_ffmpeg_with_options(
         }
 
         if let Some(cb) = &on_progress {
-            cb("verifying", 0, 0, 100.0);
+            cb("verifying", 0, 0, 98.0);
         }
 
         let check_path = extracted.clone();

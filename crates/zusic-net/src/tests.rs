@@ -886,3 +886,134 @@ fn test_random_update_ua_replaces_lowercase_user_agent() {
     assert_eq!(ua_keys, vec!["User-Agent"]);
     assert_ne!(resolved.headers["User-Agent"], "OldLowerUA");
 }
+
+#[test]
+fn test_endpoint_health_tracker_circuit_breaker_and_half_open_gate() {
+    use std::time::Duration;
+
+    // 1. Default 90s cooldown trips after 2 consecutive failures and skips in ~0ms
+    let default_tracker = EndpointHealthTracker::new();
+    assert!(default_tracker.try_acquire_attempt("netease:tmetu"));
+    assert!(!default_tracker.is_circuit_open("netease:tmetu"));
+
+    // 1st failure does not trip yet
+    default_tracker.record_failure("netease:tmetu");
+    assert!(!default_tracker.is_circuit_open("netease:tmetu"));
+    assert!(default_tracker.try_acquire_attempt("netease:tmetu"));
+
+    // 2nd consecutive failure opens circuit
+    default_tracker.record_failure("netease:tmetu");
+    assert!(default_tracker.is_circuit_open("netease:tmetu"));
+    let t0 = std::time::Instant::now();
+    assert!(!default_tracker.try_acquire_attempt("netease:tmetu"));
+    assert!(t0.elapsed() < Duration::from_millis(50));
+
+    // record_success resets failure state; reset() clears all
+    default_tracker.reset();
+    assert!(!default_tracker.is_circuit_open("netease:tmetu"));
+    assert!(default_tracker.try_acquire_attempt("netease:tmetu"));
+
+    // 2. Short-cooldown tracker tests half-open single-probe gate & recovery
+    let tracker = EndpointHealthTracker::with_cooldown(Duration::from_millis(70));
+    tracker.record_failure("qq:lxmusic");
+    tracker.record_failure("qq:lxmusic");
+    assert!(tracker.is_circuit_open("qq:lxmusic"));
+    assert!(!tracker.try_acquire_attempt("qq:lxmusic"));
+
+    // Wait for cooldown expiry -> exactly one caller gets half-open probe
+    std::thread::sleep(Duration::from_millis(90));
+    assert!(tracker.try_acquire_attempt("qq:lxmusic"));
+    assert!(!tracker.try_acquire_attempt("qq:lxmusic"));
+
+    // Failed half-open probe immediately re-opens circuit
+    tracker.record_failure("qq:lxmusic");
+    assert!(tracker.is_circuit_open("qq:lxmusic"));
+    assert!(!tracker.try_acquire_attempt("qq:lxmusic"));
+
+    // Wait again -> probe succeeds -> closes circuit for everyone
+    std::thread::sleep(Duration::from_millis(90));
+    assert!(tracker.try_acquire_attempt("qq:lxmusic"));
+    tracker.record_success("qq:lxmusic");
+    assert!(!tracker.is_circuit_open("qq:lxmusic"));
+    assert!(tracker.try_acquire_attempt("qq:lxmusic"));
+    assert!(tracker.try_acquire_attempt("qq:lxmusic"));
+
+    // Valid HTTP 200 Ok(None) (release_probe without record_failure) never trips circuit
+    tracker.release_probe("kugou:jbsou");
+    tracker.release_probe("kugou:jbsou");
+    tracker.release_probe("kugou:jbsou");
+    assert!(!tracker.is_circuit_open("kugou:jbsou"));
+    assert!(tracker.try_acquire_attempt("kugou:jbsou"));
+}
+
+#[tokio::test]
+async fn test_http_request_options_min_timeout_clamping_respects_overrides() {
+    let transport = Arc::new(MockTransport::new(|req| {
+        Ok(TransportResponse::from_bytes(
+            200,
+            &req.url,
+            BTreeMap::new(),
+            b"ok".to_vec(),
+        ))
+    }));
+
+    // 1. Default AppConfig (10s/20s) is clamped down to fast-fail option caps (3s/5s)
+    let client_default = HttpClient::with_transport(AppConfig::default(), transport.clone());
+    let fast_opts = HttpRequestOptions {
+        timeout_connect_s: Some(3.0),
+        timeout_read_s: Some(5.0),
+        ..Default::default()
+    };
+    client_default
+        .get("https://example.com/fast", fast_opts, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // 2. Smaller AppConfig (1.2s/2.0s) is NEVER inflated by 3s/5s option caps (.min clamping)
+    let client_small = HttpClient::with_transport(
+        AppConfig {
+            timeout_connect_s: 1.2,
+            timeout_read_s: 2.0,
+            ..Default::default()
+        },
+        transport.clone(),
+    );
+    let fast_opts2 = HttpRequestOptions {
+        timeout_connect_s: Some(3.0),
+        timeout_read_s: Some(5.0),
+        ..Default::default()
+    };
+    client_small
+        .get("https://example.com/small", fast_opts2, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // 3. Explicit user request_overrides take precedence over per-request caps
+    let override_opts = HttpRequestOptions {
+        timeout_connect_s: Some(3.0),
+        timeout_read_s: Some(5.0),
+        request_overrides: Some(RequestOverrides {
+            timeout_connect_s: Some(7.5),
+            timeout_read_s: Some(12.5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    client_default
+        .get(
+            "https://example.com/override",
+            override_opts,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let recorded = transport.recorded_requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].timeout_connect_s, 3.0);
+    assert_eq!(recorded[0].timeout_read_s, 5.0);
+    assert_eq!(recorded[1].timeout_connect_s, 1.2);
+    assert_eq!(recorded[1].timeout_read_s, 2.0);
+    assert_eq!(recorded[2].timeout_connect_s, 7.5);
+    assert_eq!(recorded[2].timeout_read_s, 12.5);
+}

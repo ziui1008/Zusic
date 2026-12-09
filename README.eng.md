@@ -10,7 +10,7 @@
 [![Stars](https://img.shields.io/github/stars/ziui1008/Zusic?style=flat-square&logo=github)](https://github.com/ziui1008/Zusic/stargazers)
 [![Last Commit](https://img.shields.io/github/last-commit/ziui1008/Zusic?style=flat-square)](https://github.com/ziui1008/Zusic/commits/main)
 
-[简体中文](README.zh-CN.md) | English
+[简体中文](README.md) | English
 
 A lightweight, pure native Windows desktop multi-source music search and download application written in Rust (`egui` / `eframe`).
 
@@ -38,7 +38,9 @@ A lightweight, pure native Windows desktop multi-source music search and downloa
 
 ## Features
 
-- **Pure Native Windows Desktop GUI**: Built with `eframe` / `egui` (`glow`), featuring Search, Playlist Parser, Downloads Manager, and Settings tabs, 180×180 album artwork preview with LRU cache, CJK/symbol font loading, modal dialogs, log drawer, and Windows `AppUserModelID` (`Zusic.Desktop`) + embedded `.ico` / `VERSIONINFO`.
+- **Pure Native Windows Desktop GUI (Liquid Glass)**: Built with `eframe` / `egui` (`glow`), featuring frosted Liquid Glass cards and toolbars (`0 Hz` idle repaint, active-only `10 Hz` progress gating — zero heavy full-screen blur), Search, Playlist Parser, Downloads Manager, and Settings tabs, 180×180 album artwork preview with LRU cache, CJK/symbol font loading, modal dialogs, log drawer, and Windows `AppUserModelID` (`Zusic.Desktop`) + embedded `.ico` / `VERSIONINFO`.
+- **Fast Incremental Multi-Source Search & Circuit Breaker**: Streams results per source via `SearchSourceCompleted` with per-source timeout isolation (`source_search_timeout_s`), bounded concurrent track resolution across all 8 sources, fast-fail audio probing, and `EndpointHealthTracker` circuit breakers so slow or offline endpoints never block fast sources.
+- **Full-Flow Async Progress Bars**: Live progress bars and status badges across multi-source search, playlist/episode loading, downloads (including HLS segment tracking), and startup FFmpeg environment check/install.
 - **Startup Dependency Auto-Setup**: Checks runtime paths and `ffmpeg.exe` availability at startup; automatically downloads, extracts (pure Rust `zip`), and verifies `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin` when missing, with status bar indicator and Settings toggles.
 - **Concurrent Download & Tagging Pipeline**: Async `DownloadManager` with dynamic concurrency (`Semaphore`), atomic `.part` write/rename, HLS `.m3u8` segment downloader, audio format probing, `.lrc` lyrics cleaning & sidecar export, and metadata/cover tagging via `lofty` (plus pure-Rust ASF fallback for WMA and `.bak` rollback).
 - **Trait-Isolated Transport Layer**: Uses pure-Rust `reqwest` (`rustls-tls` + `ring`) behind the `HttpTransport` trait by default, with optional `wreq` TLS impersonation isolated behind the `tls-impersonate` Cargo feature.

@@ -951,18 +951,26 @@ async fn run_download_task(
     let part_path = format!("{reserved_path}.part");
     let last_progress_emit = Arc::new(Mutex::new(None::<Instant>));
 
-    let emit_progress = {
+    let emit_progress_core = {
         let state = Arc::clone(&state);
         let event_bus = Arc::clone(&event_bus);
         let task_id = task_id.clone();
         let last_emit = Arc::clone(&last_progress_emit);
-        move |downloaded: u64, total: u64, speed_bps: f64, force: bool| {
+        move |downloaded: u64,
+              total: u64,
+              speed_bps: f64,
+              explicit_pct: Option<f64>,
+              force: bool| {
             let now = Instant::now();
-            let pct = if total > 0 {
-                ((downloaded as f64) / (total as f64) * 100.0).min(100.0)
-            } else {
-                0.0
-            };
+            let pct = explicit_pct
+                .unwrap_or_else(|| {
+                    if total > 0 {
+                        ((downloaded as f64) / (total as f64) * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .clamp(0.0, 100.0);
             let effective_total = {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(t) = guard.tasks.get_mut(&task_id) {
@@ -999,6 +1007,12 @@ async fn run_download_task(
                     progress_pct: pct,
                 });
             }
+        }
+    };
+    let emit_progress = {
+        let core = emit_progress_core.clone();
+        move |downloaded: u64, total: u64, speed_bps: f64, force: bool| {
+            core(downloaded, total, speed_bps, None, force);
         }
     };
 
@@ -1038,7 +1052,7 @@ async fn run_download_task(
             };
 
             let start_ts = Instant::now();
-            let emit_clone = emit_progress.clone();
+            let emit_clone = emit_progress_core.clone();
             let hls_prog: HlsProgressCallback = Arc::new(move |done_segs, total_segs, bytes_so_far| {
                 let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
                 let speed = bytes_so_far as f64 / elapsed;
@@ -1047,10 +1061,16 @@ async fn run_download_task(
                 } else {
                     0
                 };
+                let seg_pct = if total_segs > 0 {
+                    Some((done_segs as f64 / total_segs as f64 * 100.0).clamp(0.0, 100.0))
+                } else {
+                    None
+                };
                 emit_clone(
                     bytes_so_far,
                     synthetic_total,
                     speed,
+                    seg_pct,
                     done_segs == total_segs,
                 );
             });

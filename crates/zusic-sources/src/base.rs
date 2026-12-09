@@ -365,6 +365,51 @@ impl BaseAdapterHelper {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_with_retry_cap(
+        &self,
+        ctx: &AdapterContext,
+        is_post: bool,
+        url: &str,
+        phase: RequestPhase,
+        extra_headers: Option<&BTreeMap<String, String>>,
+        extra_cookies: Option<&BTreeMap<String, String>>,
+        request_overrides: Option<&RequestOverrides>,
+        body: Option<Vec<u8>>,
+        max_retries: Option<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<TransportResponse, AppError> {
+        self.check_cancelled(cancel)?;
+        let (base_h, base_c) = self.phase_defaults(phase);
+        let mut headers = base_h.clone();
+        if let Some(eh) = extra_headers {
+            for (k, v) in eh {
+                headers.insert(k.clone(), v.clone());
+            }
+        }
+        let mut cookies = base_c.clone();
+        if let Some(ec) = extra_cookies {
+            for (k, v) in ec {
+                cookies.insert(k.clone(), v.clone());
+            }
+        }
+        let opts = HttpRequestOptions {
+            source_id: Some(self.source_id.clone()),
+            phase,
+            base_headers: headers,
+            base_cookies: Some(CookieInput::Map(cookies)),
+            request_overrides: request_overrides.cloned(),
+            body,
+            max_retries,
+            ..Default::default()
+        };
+        if is_post {
+            ctx.http_client.post(url, opts, cancel.clone()).await
+        } else {
+            ctx.http_client.get(url, opts, cancel.clone()).await
+        }
+    }
+
     pub async fn probe_audio(
         &self,
         ctx: &AdapterContext,
@@ -524,6 +569,136 @@ impl BaseAdapterHelper {
         is_valid_audio_ext(song.ext.as_deref())
     }
 
+    pub async fn resolve_items_concurrently<T, R, F, Fut>(
+        &self,
+        items: Vec<T>,
+        max_concurrency: usize,
+        cancel: &CancellationToken,
+        item_fn: F,
+    ) -> Result<Vec<R>, AppError>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T, CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, AppError>> + Send + 'static,
+    {
+        self.resolve_items_concurrently_with_progress(items, max_concurrency, cancel, None, item_fn)
+            .await
+    }
+
+    pub async fn resolve_items_concurrently_with_progress<T, R, F, Fut>(
+        &self,
+        items: Vec<T>,
+        max_concurrency: usize,
+        cancel: &CancellationToken,
+        on_progress: Option<&ProgressCallback>,
+        item_fn: F,
+    ) -> Result<Vec<R>, AppError>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T, CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, AppError>> + Send + 'static,
+    {
+        self.check_cancelled(cancel)?;
+        let total = items.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+
+        let max_workers = max_concurrency.clamp(1, 8).min(total).max(1);
+        let sem = Arc::new(Semaphore::new(max_workers));
+        let item_fn = Arc::new(item_fn);
+
+        let mut join_set: JoinSet<(usize, Result<R, AppError>)> = JoinSet::new();
+        for (idx, item) in items.into_iter().enumerate() {
+            self.check_cancelled(cancel)?;
+            let sem_clone = Arc::clone(&sem);
+            let cancel_clone = cancel.clone();
+            let fn_clone = Arc::clone(&item_fn);
+
+            join_set.spawn(async move {
+                let _permit = match sem_clone.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return (
+                            idx,
+                            Err(AppError::cancelled("Item resolution semaphore closed", None)),
+                        );
+                    }
+                };
+                if cancel_clone.is_cancelled() {
+                    return (
+                        idx,
+                        Err(AppError::cancelled("Item resolution cancelled", None)),
+                    );
+                }
+                let res = fn_clone(item, cancel_clone).await;
+                (idx, res)
+            });
+        }
+
+        let mut slots: Vec<Option<R>> = (0..total).map(|_| None).collect();
+        let mut completed = 0usize;
+
+        loop {
+            if cancel.is_cancelled() {
+                join_set.abort_all();
+                return Err(AppError::cancelled(
+                    "Item resolution cancelled.",
+                    Some(&self.source_id),
+                ));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    join_set.abort_all();
+                    return Err(AppError::cancelled("Item resolution cancelled.", Some(&self.source_id)));
+                }
+                joined = join_set.join_next() => {
+                    match joined {
+                        None => break,
+                        Some(Ok((idx, Ok(val)))) => {
+                            slots[idx] = Some(val);
+                            completed += 1;
+                            if let Some(cb) = on_progress {
+                                cb(&self.source_id, completed, total);
+                            }
+                        }
+                        Some(Ok((idx, Err(err)))) => {
+                            if err.code == ErrorCode::Cancelled {
+                                join_set.abort_all();
+                                return Err(AppError::with_source(
+                                    ErrorCode::Cancelled,
+                                    err.message,
+                                    Some(&self.source_id),
+                                ));
+                            }
+                            tracing::warn!(
+                                "{} item #{} resolution failed: {}",
+                                self.source_id,
+                                idx + 1,
+                                err
+                            );
+                            completed += 1;
+                            if let Some(cb) = on_progress {
+                                cb(&self.source_id, completed, total);
+                            }
+                        }
+                        Some(Err(join_err)) => {
+                            tracing::warn!("{} item task panicked: {}", self.source_id, join_err);
+                            completed += 1;
+                            if let Some(cb) = on_progress {
+                                cb(&self.source_id, completed, total);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(slots.into_iter().flatten().collect())
+    }
+
     pub async fn run_paginated_search<P, F, Fut>(
         &self,
         ctx: &AdapterContext,
@@ -537,6 +712,49 @@ impl BaseAdapterHelper {
     where
         P: Send + 'static,
         F: Fn(AdapterContext, String, P, usize, Option<RequestOverrides>, CancellationToken) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = Result<Vec<SongInfo>, AppError>> + Send + 'static,
+    {
+        let page_fn = Arc::new(page_fn);
+        self.run_paginated_search_with_progress(
+            ctx,
+            keyword,
+            opts,
+            cancel,
+            on_progress,
+            pages,
+            move |ctx, kw, page, page_size, ro, cancel, _sub_prog| {
+                let f = Arc::clone(&page_fn);
+                async move { f(ctx, kw, page, page_size, ro, cancel).await }
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_paginated_search_with_progress<P, F, Fut>(
+        &self,
+        ctx: &AdapterContext,
+        keyword: &str,
+        opts: &SearchOptions,
+        cancel: &CancellationToken,
+        on_progress: Option<&ProgressCallback>,
+        pages: Vec<P>,
+        page_fn: F,
+    ) -> Result<Vec<SongInfo>, AppError>
+    where
+        P: Send + 'static,
+        F: Fn(
+                AdapterContext,
+                String,
+                P,
+                usize,
+                Option<RequestOverrides>,
+                CancellationToken,
+                Option<ProgressCallback>,
+            ) -> Fut
             + Send
             + Sync
             + 'static,
@@ -560,6 +778,11 @@ impl BaseAdapterHelper {
         let max_workers = self.effective_threads(ctx).min(total_pages).max(1);
         let sem = Arc::new(Semaphore::new(max_workers));
         let page_fn = Arc::new(page_fn);
+        let item_sub_progress = if total_pages == 1 {
+            on_progress.cloned()
+        } else {
+            None
+        };
 
         if let Some(cb) = on_progress {
             cb(&self.source_id, 0, total_pages);
@@ -574,6 +797,7 @@ impl BaseAdapterHelper {
             let ro_clone = opts.request_overrides.clone();
             let cancel_clone = cancel.clone();
             let fn_clone = Arc::clone(&page_fn);
+            let sub_prog_clone = item_sub_progress.clone();
 
             join_set.spawn(async move {
                 let _permit = match sem_clone.acquire_owned().await {
@@ -598,6 +822,7 @@ impl BaseAdapterHelper {
                     page_size,
                     ro_clone,
                     cancel_clone,
+                    sub_prog_clone,
                 )
                 .await;
                 (idx, res)

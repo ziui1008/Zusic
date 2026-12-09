@@ -45,6 +45,18 @@ pub enum AppEvent {
         error_message: String,
         error_code: String,
     },
+    /// Emitted immediately as each source finishes during multi-source search.
+    SearchSourceCompleted {
+        timestamp: f64,
+        search_id: String,
+        source: String,
+        results: Vec<SongInfo>,
+        error: Option<String>,
+        timed_out: bool,
+        completed_sources: usize,
+        total_sources: usize,
+        elapsed_ms: u64,
+    },
     PlaylistStarted {
         timestamp: f64,
         request_id: String,
@@ -112,6 +124,14 @@ pub enum AppEvent {
         timestamp: f64,
         report: EnvironmentReport,
     },
+    /// Emitted during startup environment & dependency preparation before EnvCheckCompleted.
+    EnvCheckProgress {
+        timestamp: f64,
+        stage: String,
+        completed: usize,
+        total: usize,
+        message: String,
+    },
     EnvInstallProgress {
         timestamp: f64,
         dep_id: String,
@@ -138,6 +158,7 @@ impl AppEvent {
             Self::SearchProgress { .. } => "SearchProgressEvent",
             Self::SearchCompleted { .. } => "SearchCompletedEvent",
             Self::SearchFailed { .. } => "SearchFailedEvent",
+            Self::SearchSourceCompleted { .. } => "SearchSourceCompletedEvent",
             Self::PlaylistStarted { .. } => "PlaylistStartedEvent",
             Self::PlaylistProgress { .. } => "PlaylistProgressEvent",
             Self::PlaylistCompleted { .. } => "PlaylistCompletedEvent",
@@ -147,6 +168,7 @@ impl AppEvent {
             Self::CoverFetched { .. } => "CoverFetchedEvent",
             Self::Log { .. } => "LogEvent",
             Self::EnvCheckCompleted { .. } => "EnvCheckCompletedEvent",
+            Self::EnvCheckProgress { .. } => "EnvCheckProgressEvent",
             Self::EnvInstallProgress { .. } => "EnvInstallProgressEvent",
             Self::EnvInstallCompleted { .. } => "EnvInstallCompletedEvent",
         }
@@ -158,6 +180,7 @@ impl AppEvent {
             | Self::SearchProgress { timestamp, .. }
             | Self::SearchCompleted { timestamp, .. }
             | Self::SearchFailed { timestamp, .. }
+            | Self::SearchSourceCompleted { timestamp, .. }
             | Self::PlaylistStarted { timestamp, .. }
             | Self::PlaylistProgress { timestamp, .. }
             | Self::PlaylistCompleted { timestamp, .. }
@@ -167,6 +190,7 @@ impl AppEvent {
             | Self::CoverFetched { timestamp, .. }
             | Self::Log { timestamp, .. }
             | Self::EnvCheckCompleted { timestamp, .. }
+            | Self::EnvCheckProgress { timestamp, .. }
             | Self::EnvInstallProgress { timestamp, .. }
             | Self::EnvInstallCompleted { timestamp, .. } => *timestamp,
         }

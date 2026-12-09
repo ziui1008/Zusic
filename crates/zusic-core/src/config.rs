@@ -188,6 +188,10 @@ pub fn default_enabled_sources() -> Vec<String> {
     ]
 }
 
+pub fn default_source_search_timeout_s() -> f64 {
+    15.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -201,6 +205,8 @@ pub struct AppConfig {
     pub max_retries: usize,
     pub timeout_connect_s: f64,
     pub timeout_read_s: f64,
+    #[serde(default = "default_source_search_timeout_s")]
+    pub source_search_timeout_s: f64,
     pub verify_tls: bool,
     pub random_update_ua: bool,
     pub maintain_session: bool,
@@ -230,6 +236,7 @@ impl Default for AppConfig {
             max_retries: 3,
             timeout_connect_s: 10.0,
             timeout_read_s: 20.0,
+            source_search_timeout_s: default_source_search_timeout_s(),
             verify_tls: true,
             random_update_ua: false,
             maintain_session: false,
@@ -255,6 +262,10 @@ impl AppConfig {
         }
         self.default_threads = self.default_threads.max(1);
         self.max_retries = self.max_retries.max(1);
+        if !self.source_search_timeout_s.is_finite() {
+            self.source_search_timeout_s = default_source_search_timeout_s();
+        }
+        self.source_search_timeout_s = self.source_search_timeout_s.clamp(2.0, 120.0);
         self
     }
 

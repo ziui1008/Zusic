@@ -10,7 +10,7 @@
 [![Stars](https://img.shields.io/github/stars/ziui1008/Zusic?style=flat-square&logo=github)](https://github.com/ziui1008/Zusic/stargazers)
 [![Last Commit](https://img.shields.io/github/last-commit/ziui1008/Zusic?style=flat-square)](https://github.com/ziui1008/Zusic/commits/main)
 
-简体中文 | [English](README.md)
+简体中文 | [English](README.eng.md)
 
 使用 Rust（`egui` / `eframe`）编写的轻量级纯原生 Windows 桌面多源音乐搜索与下载工具。
 
@@ -38,7 +38,9 @@
 
 ## 核心特性
 
-- **100% 纯原生 Windows 桌面界面**：基于 `eframe` / `egui`（`glow`）构建，提供「搜索结果 / 歌单解析 / 下载管理 / 设置」四标签页、180×180 封面预览与 LRU 缓存、中文字体与符号加载、模态弹窗、日志抽屉，以及 `AppUserModelID`（`Zusic.Desktop`）和内嵌应用图标 / 版本信息。
+- **100% 纯原生 Windows 桌面界面（轻量化液态玻璃风格）**：基于 `eframe` / `egui`（`glow`）构建，采用雾面液态玻璃卡片与高对比排版，按需重绘门控（静止空闲 `0 Hz` 重绘、活跃进度最高 `10 Hz`，无重型全屏逐帧模糊）；提供「搜索结果 / 歌单解析 / 下载管理 / 设置」四标签页、180×180 封面预览与 LRU 缓存、中文字体加载、模态弹窗、日志抽屉及 `AppUserModelID`（`Zusic.Desktop`）。
+- **多源流式增量搜索与慢源隔离**：8 大内置音源采用单源超时隔离、单曲并发解析、`EndpointHealthTracker` 接口熔断器及 `SearchSourceCompleted` 流式增量回传，快源结果先出，不被慢源拖累阻塞。
+- **全流程异步加载进度条**：在多源搜索、歌单/剧集加载、文件下载（含 HLS 分片进度）与启动环境自检/FFmpeg 安装四大异步流程中均提供直观进度条与状态徽章。
 - **启动依赖自动检测与安装**：开机自动检测运行目录与 `ffmpeg.exe`，缺失时可在纯原生弹窗中自动从镜像下载并解压至 `%LOCALAPPDATA%\zusic\bin`，支持状态栏快捷入口与设置开关。
 - **高并发下载与标签写入流水线**：支持动态并发控制（`Semaphore`）、`.part` 原子写入与重命名、HLS `.m3u8` 分片下载、音频格式探测、LRC 歌词清洗与伴随文件导出，以及基于 `lofty` 的音频标签与封面写入（附带纯 Rust ASF 回退与 `.bak` 失败回滚）。
 - **Trait 隔离的网络传输层**：默认采用纯 Rust `reqwest`（`rustls-tls` + `ring`）实现 `HttpTransport` trait；`wreq` TLS 指纹模拟能力通过独立的 `tls-impersonate` Cargo feature 按需启用。

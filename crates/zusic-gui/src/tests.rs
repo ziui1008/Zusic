@@ -742,3 +742,496 @@ fn test_startup_env_check_auto_downloads_and_installs_missing_ffmpeg() {
 
     app.shutdown();
 }
+
+#[test]
+fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
+    use crate::search_tab::SourceSearchStatus;
+    use zusic_core::{DependencyItem, DependencyStatus, EnvironmentReport};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(cfg)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    // --- Workflow 1: Multi-source SearchProgressState + streaming reconciliation ---
+    let sources = vec![
+        "NeteaseMusicClient".to_string(),
+        "QQMusicClient".to_string(),
+        "XimalayaMusicClient".to_string(),
+    ];
+    app.handle_event(AppEvent::SearchStarted {
+        timestamp: now_epoch_seconds(),
+        search_id: "s-r2".to_string(),
+        keyword: "jay".to_string(),
+        sources: sources.clone(),
+    });
+    assert!(app.search_tab.progress.active);
+    assert_eq!(app.search_tab.progress.fraction(), 0.0);
+
+    app.handle_event(AppEvent::SearchProgress {
+        timestamp: now_epoch_seconds(),
+        search_id: "s-r2".to_string(),
+        source: "NeteaseMusicClient".to_string(),
+        completed: 1,
+        total: 2,
+        message: "1/2".to_string(),
+    });
+    assert!(app.search_tab.progress.fraction() > 0.0);
+
+    let streamed_qq = make_song("QQMusicClient", "QQ Hit", "qq-1", "https://cdn.test/qq1.mp3");
+    app.handle_event(AppEvent::SearchSourceCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: "s-r2".to_string(),
+        source: "QQMusicClient".to_string(),
+        results: vec![streamed_qq.clone()],
+        error: None,
+        timed_out: false,
+        completed_sources: 1,
+        total_sources: 3,
+        elapsed_ms: 120,
+    });
+    assert_eq!(app.search_tab.songs.len(), 1);
+    assert!(app.search_tab.progress.had_streaming_results);
+
+    // User checks and focuses streamed QQ row 0 before other sources finish
+    app.search_tab.checked[0] = true;
+    app.search_tab.focused_index = Some(0);
+
+    let netease_song = make_song(
+        "NeteaseMusicClient",
+        "Netease Hit",
+        "ne-1",
+        "https://cdn.test/ne1.mp3",
+    );
+    app.handle_event(AppEvent::SearchSourceCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: "s-r2".to_string(),
+        source: "NeteaseMusicClient".to_string(),
+        results: vec![netease_song.clone()],
+        error: None,
+        timed_out: false,
+        completed_sources: 2,
+        total_sources: 3,
+        elapsed_ms: 220,
+    });
+    app.handle_event(AppEvent::SearchSourceCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: "s-r2".to_string(),
+        source: "XimalayaMusicClient".to_string(),
+        results: Vec::new(),
+        error: Some("请求超时 (>15s)".to_string()),
+        timed_out: true,
+        completed_sources: 3,
+        total_sources: 3,
+        elapsed_ms: 15000,
+    });
+    assert_eq!(
+        app.search_tab.progress.source_states.get("XimalayaMusicClient"),
+        Some(&SourceSearchStatus::TimedOut)
+    );
+    assert!((app.search_tab.progress.fraction() - 1.0).abs() < 1e-4);
+
+    // Final SearchCompleted reorders to canonical order (Netease at 0, QQ at 1)
+    app.handle_event(AppEvent::SearchCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: "s-r2".to_string(),
+        keyword: "jay".to_string(),
+        results: vec![netease_song, streamed_qq],
+        errors: BTreeMap::from([("XimalayaMusicClient".to_string(), "timeout".to_string())]),
+        cancelled: false,
+    });
+    assert!(!app.search_tab.progress.active);
+    assert_eq!(app.search_tab.songs.len(), 2);
+    assert_eq!(app.search_tab.songs[0].identifier.as_deref(), Some("ne-1"));
+    assert_eq!(app.search_tab.songs[1].identifier.as_deref(), Some("qq-1"));
+    // Reconciliation preserved user's checked flag & remapped focused_index to QQ at index 1
+    assert_eq!(app.search_tab.checked, vec![false, true]);
+    assert_eq!(app.search_tab.focused_index, Some(1));
+
+    // --- Workflow 2: PlaylistTab progress ---
+    app.handle_event(AppEvent::PlaylistStarted {
+        timestamp: now_epoch_seconds(),
+        request_id: "pl-r2".to_string(),
+        playlist_url: "https://music.163.com/playlist?id=1".to_string(),
+    });
+    assert_eq!(
+        app.playlist_tab.active_request_id.as_deref(),
+        Some("pl-r2")
+    );
+    assert_eq!(app.playlist_tab.progress_total, 0);
+
+    app.handle_event(AppEvent::PlaylistProgress {
+        timestamp: now_epoch_seconds(),
+        request_id: "pl-r2".to_string(),
+        source: "NeteaseMusicClient".to_string(),
+        completed: 2,
+        total: 5,
+        message: "2/5".to_string(),
+    });
+    assert_eq!(app.playlist_tab.progress_completed, 2);
+    assert_eq!(app.playlist_tab.progress_total, 5);
+    assert!(app.has_active_async_work());
+
+    app.handle_event(AppEvent::PlaylistCompleted {
+        timestamp: now_epoch_seconds(),
+        request_id: "pl-r2".to_string(),
+        source: "NeteaseMusicClient".to_string(),
+        playlist_id: "1".to_string(),
+        playlist_name: "List".to_string(),
+        playlist_url: "https://music.163.com/playlist?id=1".to_string(),
+        tracks: vec![
+            make_song("NeteaseMusicClient", "T1", "t1", "https://cdn.test/1.mp3"),
+            make_song("NeteaseMusicClient", "T2", "t2", "https://cdn.test/2.mp3"),
+            make_song("NeteaseMusicClient", "T3", "t3", "https://cdn.test/3.mp3"),
+            make_song("NeteaseMusicClient", "T4", "t4", "https://cdn.test/4.mp3"),
+            make_song("NeteaseMusicClient", "T5", "t5", "https://cdn.test/5.mp3"),
+        ],
+        failed_count: 0,
+        warnings: Vec::new(),
+        cancelled: false,
+    });
+    assert!(app.playlist_tab.active_request_id.is_none());
+    assert_eq!(app.playlist_tab.progress_completed, 5);
+    assert_eq!(app.playlist_tab.progress_total, 5);
+
+    // --- Workflow 3: DownloadsTab progress & active task summary ---
+    let dl_song = make_song("NeteaseMusicClient", "DL", "dl-1", "https://cdn.test/dl.mp3");
+    app.handle_event(AppEvent::DownloadStateChanged {
+        timestamp: now_epoch_seconds(),
+        task_id: "t-1".to_string(),
+        status: TaskStatus::Downloading,
+        output_path: None,
+        error_message: None,
+        warning_message: None,
+        song_info: Some(dl_song.clone()),
+    });
+    assert!(app.downloads_tab.has_active_tasks());
+    app.handle_event(AppEvent::DownloadProgress {
+        timestamp: now_epoch_seconds(),
+        task_id: "t-1".to_string(),
+        bytes_downloaded: 45,
+        total_bytes: 100,
+        speed_bps: 1024.0,
+        progress_pct: 45.0,
+    });
+    assert_eq!(app.downloads_tab.summary(), (1, 1, 45.0));
+
+    app.handle_event(AppEvent::DownloadStateChanged {
+        timestamp: now_epoch_seconds(),
+        task_id: "t-1".to_string(),
+        status: TaskStatus::Completed,
+        output_path: Some("C:\\tmp\\dl.mp3".to_string()),
+        error_message: None,
+        warning_message: None,
+        song_info: Some(dl_song),
+    });
+    assert!(!app.downloads_tab.has_active_tasks());
+    assert_eq!(app.downloads_tab.summary(), (0, 1, 100.0));
+
+    // --- Workflow 4: StartupPrepState progress & strict checking resets ---
+    app.handle_event(AppEvent::EnvCheckProgress {
+        timestamp: now_epoch_seconds(),
+        stage: "ffmpeg".to_string(),
+        completed: 2,
+        total: 3,
+        message: "正在检测 FFmpeg 组件...".to_string(),
+    });
+    assert!(app.startup_prep.checking);
+    assert_eq!(app.startup_prep.completed, 2);
+    assert_eq!(app.startup_prep.total, 3);
+    assert!(app.has_active_async_work());
+
+    let ready_report = EnvironmentReport {
+        all_ready: true,
+        items: vec![DependencyItem {
+            id: "ffmpeg".to_string(),
+            name: "FFmpeg".to_string(),
+            status: DependencyStatus::Ready,
+            required: false,
+            installable: true,
+            path: None,
+            version: Some("7.1".to_string()),
+            detail: "OK".to_string(),
+        }],
+        missing_installable_ids: Vec::new(),
+        ffmpeg_path: None,
+        ffmpeg_version: Some("7.1".to_string()),
+    };
+    app.handle_event(AppEvent::EnvCheckCompleted {
+        timestamp: now_epoch_seconds(),
+        report: ready_report,
+    });
+    assert!(!app.startup_prep.checking);
+
+    // Reset on EnvInstallCompleted
+    app.startup_prep.checking = true;
+    app.handle_event(AppEvent::EnvInstallCompleted {
+        timestamp: now_epoch_seconds(),
+        dep_id: "ffmpeg".to_string(),
+        success: false,
+        installed_path: None,
+        version: None,
+        error_message: Some("cancelled".to_string()),
+        report: None,
+    });
+    assert!(!app.startup_prep.checking);
+
+    // Reset on shutdown() and on start_environment_check() Err(_)
+    app.startup_prep.checking = true;
+    app.shutdown();
+    assert!(!app.startup_prep.checking);
+    app.startup_prep.checking = true;
+    app.trigger_env_check(false);
+    assert!(!app.startup_prep.checking);
+}
+
+#[test]
+fn test_r3_repaint_control_idle_vs_active_and_headless_egui_context() {
+    use crate::theme::{apply_theme, glass_progress_bar, paint_liquid_backdrop};
+    use std::time::Duration;
+
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    // 1. State-machine invariants for has_active_async_work() & next_repaint_hint()
+    assert!(!app.has_active_async_work());
+    assert_eq!(app.next_repaint_hint(), None);
+
+    service.event_bus().publish(AppEvent::Log {
+        timestamp: now_epoch_seconds(),
+        level: "INFO".to_string(),
+        logger_name: "repaint_test".to_string(),
+        message: "queued".to_string(),
+    });
+    assert_eq!(app.next_repaint_hint(), Some(Duration::ZERO));
+    app.pump_events();
+    assert_eq!(app.next_repaint_hint(), None);
+
+    app.startup_prep.checking = true;
+    assert!(app.has_active_async_work());
+    assert_eq!(app.next_repaint_hint(), Some(Duration::from_millis(100)));
+    app.startup_prep.checking = false;
+    assert_eq!(app.next_repaint_hint(), None);
+
+    // 2. Headless egui::Context::run verifies 0 Hz idle repaint_delay vs ~100ms active
+    let ctx = egui::Context::default();
+    apply_theme(&ctx);
+
+    let run_frame = |app: &mut GuiApp, time_s: f64| -> Duration {
+        let mut raw = egui::RawInput::default();
+        raw.time = Some(time_s);
+        let out = ctx.run(raw, |ctx| {
+            paint_liquid_backdrop(ctx);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
+                .show(ctx, |ui| {
+                    glass_progress_bar(ui, 0.42, "测试进度", 220.0, 18.0);
+                    let _ = app.search_tab.ui(ui, &app.service);
+                });
+            if app.env_dialog_open {
+                let _ = crate::dialogs::EnvCheckDialog::show_with_prep(
+                    ctx,
+                    app.env_report.as_ref(),
+                    &app.env_install_state,
+                    &app.startup_prep,
+                );
+            }
+            match app.next_repaint_hint() {
+                Some(d) if d.is_zero() => ctx.request_repaint(),
+                Some(d) => ctx.request_repaint_after(d),
+                None => {}
+            }
+        });
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX)
+    };
+
+    // Warm up initial egui layout frames while idle
+    for i in 0..3 {
+        let _ = run_frame(&mut app, i as f64 * 0.2);
+    }
+    let idle_delay = run_frame(&mut app, 1.0);
+    assert!(
+        idle_delay >= Duration::from_secs(60),
+        "Idle UI must not schedule high-FPS repaints, got {:?}",
+        idle_delay
+    );
+
+    // Active progress/startup prep requests <= 100ms (10 Hz) once Window layout settles (not 0ms vsync spin)
+    app.startup_prep.checking = true;
+    app.env_dialog_open = true;
+    let _ = run_frame(&mut app, 1.2);
+    let _ = run_frame(&mut app, 1.4);
+    let active_delay = run_frame(&mut app, 1.6);
+    assert!(
+        active_delay > Duration::ZERO && active_delay <= Duration::from_millis(100),
+        "Active async UI should request ~100ms repaint, got {:?}",
+        active_delay
+    );
+
+    app.shutdown();
+}
+
+#[test]
+fn test_rapid_trigger_search_rejects_late_stale_search_completed_after_new_search_finishes() {
+    let transport = Arc::new(MockTransport::new(|req| {
+        Ok(TransportResponse::from_bytes(
+            200,
+            &req.url,
+            BTreeMap::new(),
+            b"{}".to_vec(),
+        ))
+    }));
+    let cfg = AppConfig {
+        enabled_sources: vec![
+            "NeteaseMusicClient".to_string(),
+            "QQMusicClient".to_string(),
+        ],
+        ..Default::default()
+    };
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(cfg)
+            .transport(Arc::clone(&transport) as Arc<dyn HttpTransport>)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    // 1. Trigger search 1 ("old") and receive partial streaming result
+    app.keyword = "old".to_string();
+    let op1 = app.trigger_search().expect("op1 should start");
+    app.handle_event(AppEvent::SearchSourceCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: op1.clone(),
+        source: "NeteaseMusicClient".to_string(),
+        results: vec![make_song(
+            "NeteaseMusicClient",
+            "Old Track",
+            "old-1",
+            "https://cdn.test/old-1.mp3",
+        )],
+        error: None,
+        timed_out: false,
+        completed_sources: 1,
+        total_sources: 2,
+        elapsed_ms: 15,
+    });
+    assert_eq!(app.search_tab.songs.len(), 1);
+
+    // 2. Rapidly trigger search 2 ("new"); old rows clear immediately
+    app.keyword = "new".to_string();
+    let op2 = app.trigger_search().expect("op2 should start");
+    assert_ne!(op1, op2);
+    assert!(app.search_tab.songs.is_empty());
+
+    // Stale SearchSourceCompleted from op1 while op2 is active is ignored
+    app.handle_event(AppEvent::SearchSourceCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: op1.clone(),
+        source: "QQMusicClient".to_string(),
+        results: vec![make_song(
+            "QQMusicClient",
+            "Stale QQ",
+            "stale-qq",
+            "https://cdn.test/stale-qq.mp3",
+        )],
+        error: None,
+        timed_out: false,
+        completed_sources: 2,
+        total_sources: 2,
+        elapsed_ms: 25,
+    });
+    assert!(app.search_tab.songs.is_empty());
+
+    // 3. Search 2 completes -> active_search_id returns to None
+    let new_song = make_song(
+        "NeteaseMusicClient",
+        "New Track",
+        "new-1",
+        "https://cdn.test/new-1.mp3",
+    );
+    app.handle_event(AppEvent::SearchSourceCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: op2.clone(),
+        source: "NeteaseMusicClient".to_string(),
+        results: vec![new_song.clone()],
+        error: None,
+        timed_out: false,
+        completed_sources: 1,
+        total_sources: 2,
+        elapsed_ms: 20,
+    });
+    app.handle_event(AppEvent::SearchCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: op2.clone(),
+        keyword: "new".to_string(),
+        results: vec![new_song],
+        errors: BTreeMap::new(),
+        cancelled: false,
+    });
+    assert!(app.active_search_id.is_none());
+    assert_eq!(app.search_tab.current_keyword, "new");
+    assert_eq!(app.search_tab.songs.len(), 1);
+    assert_eq!(
+        app.search_tab.songs[0].song_name.as_deref(),
+        Some("New Track")
+    );
+    let expected_status = app.status_text.clone();
+
+    // 4. Late SearchCompleted from superseded op1 arrives AFTER op2 finished (both non-cancelled & cancelled)
+    app.handle_event(AppEvent::SearchCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: op1.clone(),
+        keyword: "old".to_string(),
+        results: vec![make_song(
+            "NeteaseMusicClient",
+            "Old Track",
+            "old-1",
+            "https://cdn.test/old-1.mp3",
+        )],
+        errors: BTreeMap::new(),
+        cancelled: false,
+    });
+    assert_eq!(
+        app.search_tab.current_keyword, "new",
+        "Late SearchCompleted from superseded op1 must not overwrite op2 keyword"
+    );
+    assert_eq!(
+        app.search_tab.songs[0].song_name.as_deref(),
+        Some("New Track"),
+        "Late SearchCompleted from superseded op1 must not overwrite op2 results"
+    );
+
+    app.handle_event(AppEvent::SearchCompleted {
+        timestamp: now_epoch_seconds(),
+        search_id: op1,
+        keyword: "old".to_string(),
+        results: Vec::new(),
+        errors: BTreeMap::new(),
+        cancelled: true,
+    });
+    assert_eq!(
+        app.status_text, expected_status,
+        "Late cancelled SearchCompleted from superseded op1 must not clobber op2 completion status"
+    );
+
+    app.shutdown();
+}

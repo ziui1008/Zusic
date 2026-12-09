@@ -22,8 +22,7 @@ use zusic_core::{
 };
 use zusic_net::{
     byte2mb, clean_lrc, extract_duration_seconds_from_lrc, host_matches_suffix, legalize_string,
-    obtain_hostname, resp2json, safe_extract_from_dict, HttpRequestOptions, DEFAULT_USER_AGENT,
-    NETEASE_MUSIC_HOSTS,
+    obtain_hostname, resp2json, safe_extract_from_dict, DEFAULT_USER_AGENT, NETEASE_MUSIC_HOSTS,
 };
 
 use crate::base::{
@@ -31,7 +30,10 @@ use crate::base::{
     BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
 };
 use crate::crypto_netease::{EapiCryptoUtils, DEFAULT_COOKIES, MUSIC_QUALITIES};
-use crate::third_party::{fetch_lzmhhh, parse_duration_text_to_seconds};
+use crate::third_party::{
+    fetch_lzmhhh_raw, parse_duration_text_to_seconds, parse_json_payload, run_endpoint_attempt,
+    third_party_request_options, EndpointAttempt,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -372,23 +374,18 @@ impl NeteaseAdapter {
 
         self.helper.check_cancelled(cancel)?;
         let ts_ms = chrono::Utc::now().timestamp_millis();
+        let mut ip_opts = third_party_request_options(
+            &self.metadata.source_id,
+            headers.clone(),
+            request_overrides,
+        );
+        ip_opts.body = Some(serde_json::to_vec(&json!({"timestamp": ts_ms})).unwrap());
+        ip_opts.tls_fallback = true;
         let ip_resp = ctx
             .http_client
-            .post(
-                "https://nextmusic.toubiec.cn/api/ip",
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers.clone(),
-                    request_overrides: request_overrides.cloned(),
-                    body: Some(serde_json::to_vec(&json!({"timestamp": ts_ms})).unwrap()),
-                    tls_fallback: true,
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
+            .post("https://nextmusic.toubiec.cn/api/ip", ip_opts, cancel.clone())
             .await?;
-        let ip_json = resp2json(&ip_resp.bytes().await?);
+        let ip_json = parse_json_payload(&ip_resp.bytes().await?)?;
         let ip_address =
             json_as_string(safe_extract_from_dict(&ip_json, &["data", "ip"])).unwrap_or_default();
 
@@ -402,56 +399,48 @@ impl NeteaseAdapter {
                 "ip": ip_address,
             });
             let body = serde_json::to_vec(&payload).unwrap();
-            let mut url_resp = match ctx
+            let mut url_opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            url_opts.body = Some(body.clone());
+            url_opts.tls_fallback = true;
+            let url_r = ctx
                 .http_client
                 .post(
                     "https://nextmusic.toubiec.cn/api/getSongUrl",
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        body: Some(body.clone()),
-                        tls_fallback: true,
-                        ..Default::default()
-                    },
+                    url_opts,
                     cancel.clone(),
                 )
-                .await
-            {
-                Ok(r) => Some(resp2json(&r.bytes().await?)),
-                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => None,
-            };
+                .await?;
+            let mut download_result = parse_json_payload(&url_r.bytes().await?)?;
 
-            let matched_level = url_resp
-                .as_ref()
-                .and_then(|v| json_as_string(safe_extract_from_dict(v, &["data", "url"])))
-                .as_deref()
+            let matched_level = json_as_string(safe_extract_from_dict(
+                &download_result,
+                &["data", "url"],
+            ))
+            .as_deref()
                 == Some(music_quality);
             if !matched_level {
-                if let Ok(r) = ctx
+                let mut m_opts = third_party_request_options(
+                    &self.metadata.source_id,
+                    headers.clone(),
+                    request_overrides,
+                );
+                m_opts.body = Some(body);
+                m_opts.tls_fallback = true;
+                let r = ctx
                     .http_client
                     .post(
                         "https://nextmusic.toubiec.cn/api/getMusicUrl",
-                        HttpRequestOptions {
-                            source_id: Some(self.metadata.source_id.clone()),
-                            phase: RequestPhase::Parse,
-                            base_headers: headers.clone(),
-                            request_overrides: request_overrides.cloned(),
-                            body: Some(body),
-                            tls_fallback: true,
-                            ..Default::default()
-                        },
+                        m_opts,
                         cancel.clone(),
                     )
-                    .await
-                {
-                    url_resp = Some(resp2json(&r.bytes().await?));
-                }
+                    .await?;
+                download_result = parse_json_payload(&r.bytes().await?)?;
             }
 
-            let mut download_result = url_resp.unwrap_or_else(|| json!({}));
             let Some(dl_url) =
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
@@ -465,23 +454,22 @@ impl NeteaseAdapter {
                 "ip": ip_address,
             }))
             .unwrap();
+            let mut info_opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            info_opts.body = Some(info_body);
+            info_opts.tls_fallback = true;
             let info_resp = ctx
                 .http_client
                 .post(
                     "https://nextmusic.toubiec.cn/api/getSongInfo",
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        body: Some(info_body),
-                        tls_fallback: true,
-                        ..Default::default()
-                    },
+                    info_opts,
                     cancel.clone(),
                 )
                 .await?;
-            let info_json = resp2json(&info_resp.bytes().await?);
+            let info_json = parse_json_payload(&info_resp.bytes().await?)?;
             if let Some(obj) = download_result.as_object_mut() {
                 obj.insert("song_info".to_string(), info_json);
             }
@@ -531,26 +519,22 @@ impl NeteaseAdapter {
             return Ok(song_info);
         }
 
+        let mut lrc_opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        lrc_opts.body = Some(
+            serde_json::to_vec(&json!({
+                "id": song_id,
+                "timestamp": chrono::Utc::now().timestamp_millis(),
+                "ip": ip_address,
+            }))
+            .unwrap(),
+        );
+        lrc_opts.tls_fallback = true;
         if let Ok(lrc_resp) = ctx
             .http_client
             .post(
                 "https://nextmusic.toubiec.cn/api/getSongLyric",
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    body: Some(
-                        serde_json::to_vec(&json!({
-                            "id": song_id,
-                            "timestamp": chrono::Utc::now().timestamp_millis(),
-                            "ip": ip_address,
-                        }))
-                        .unwrap(),
-                    ),
-                    tls_fallback: true,
-                    ..Default::default()
-                },
+                lrc_opts,
                 cancel.clone(),
             )
             .await
@@ -588,22 +572,14 @@ impl NeteaseAdapter {
             let url = format!(
                 "https://music.qinglvai.top/api/index.php?route=%2Fmusic%2Furl&id={song_id}&level={music_quality}&use=play&source=netease"
             );
-            let resp = ctx
-                .http_client
-                .get(
-                    &url,
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        tls_fallback: true,
-                        ..Default::default()
-                    },
-                    cancel.clone(),
-                )
-                .await?;
-            let mut download_result = resp2json(&resp.bytes().await?);
+            let mut opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            opts.tls_fallback = true;
+            let resp = ctx.http_client.get(&url, opts, cancel.clone()).await?;
+            let mut download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) = json_as_string(safe_extract_from_dict(
                 &download_result,
                 &["data", "song", "url"],
@@ -615,20 +591,15 @@ impl NeteaseAdapter {
             let detail_url = format!(
                 "https://music.qinglvai.top/api/index.php?route=%2Fmusic%2Fdetail&id={song_id}&source=netease"
             );
+            let mut detail_opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            detail_opts.tls_fallback = true;
             if let Ok(detail_resp) = ctx
                 .http_client
-                .get(
-                    &detail_url,
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        tls_fallback: true,
-                        ..Default::default()
-                    },
-                    cancel.clone(),
-                )
+                .get(&detail_url, detail_opts, cancel.clone())
                 .await
             {
                 let detail_json = resp2json(&detail_resp.bytes().await?);
@@ -691,20 +662,12 @@ impl NeteaseAdapter {
         let lrc_url = format!(
             "https://music.qinglvai.top/api/index.php?route=%2Fmusic%2Flyric&id={song_id}&source=netease"
         );
+        let mut lrc_opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        lrc_opts.tls_fallback = true;
         if let Ok(lrc_resp) = ctx
             .http_client
-            .get(
-                &lrc_url,
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    tls_fallback: true,
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
+            .get(&lrc_url, lrc_opts, cancel.clone())
             .await
         {
             let lrc_json = resp2json(&lrc_resp.bytes().await?);
@@ -745,21 +708,16 @@ impl NeteaseAdapter {
         self.helper.check_cancelled(cancel)?;
         let mut key_headers = BTreeMap::new();
         key_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        let key_opts = third_party_request_options(
+            &self.metadata.source_id,
+            key_headers,
+            request_overrides,
+        );
         let key_resp = ctx
             .http_client
-            .get(
-                &format!("{BASE_URL}/api/key"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: key_headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
+            .get(&format!("{BASE_URL}/api/key"), key_opts, cancel.clone())
             .await?;
-        let key_data = resp2json(&key_resp.bytes().await?);
+        let key_data = parse_json_payload(&key_resp.bytes().await?)?;
         let Some(key_token) =
             json_as_string(safe_extract_from_dict(&key_data, &["data", "keyToken"]))
         else {
@@ -810,22 +768,17 @@ impl NeteaseAdapter {
             form_pairs.push(("signature", &sig));
             let body = encode_form_pairs(form_pairs).into_bytes();
 
+            let mut song_opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            song_opts.body = Some(body);
             let resp = ctx
                 .http_client
-                .post(
-                    &format!("{BASE_URL}/api/song"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        body: Some(body),
-                        ..Default::default()
-                    },
-                    cancel.clone(),
-                )
+                .post(&format!("{BASE_URL}/api/song"), song_opts, cancel.clone())
                 .await?;
-            let resp_json = resp2json(&resp.bytes().await?);
+            let resp_json = parse_json_payload(&resp.bytes().await?)?;
             let Some(enc_data) = safe_extract_from_dict(&resp_json, &["data"]) else {
                 break;
             };
@@ -894,22 +847,21 @@ impl NeteaseAdapter {
 
         for &music_quality in MUSIC_QUALITIES {
             self.helper.check_cancelled(cancel)?;
+            let mut opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            opts.tls_fallback = true;
             let resp = ctx
                 .http_client
                 .get(
                     &format!("https://api.bugpk.com/api/163_music?ids={song_id}&level={music_quality}&type=json"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        tls_fallback: true,
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            let download_result = resp2json(&resp.bytes().await?);
+            let download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) = json_as_string(download_result.get("url"))
                 .filter(|u| u.starts_with("http") && !RE_OUTER_URL.is_match(u))
             else {
@@ -960,21 +912,20 @@ impl NeteaseAdapter {
 
         for &music_quality in MUSIC_QUALITIES {
             self.helper.check_cancelled(cancel)?;
+            let opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
             let resp = ctx
                 .http_client
                 .get(
                     &format!("https://music.tmetu.cn/api/?miss=songAll&id={song_id}&level={music_quality}&withLyric=true"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            let download_result = resp2json(&resp.bytes().await?);
+            let download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) = json_as_string(safe_extract_from_dict(
                 &download_result,
                 &["data", "audioUrl"],
@@ -1043,21 +994,16 @@ impl NeteaseAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
+        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
                 &format!("https://music-api.gdstudio.xyz/api.php?types=url&id={song_id}&source=netease&br=999"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
+                opts,
                 cancel.clone(),
             )
             .await?;
-        let download_result = resp2json(&resp.bytes().await?);
+        let download_result = parse_json_payload(&resp.bytes().await?)?;
         let Some(dl_url) =
             json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
         else {
@@ -1099,21 +1045,23 @@ impl NeteaseAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
+        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
                 &format!("https://api.byfuns.top/1/?id={song_id}&level=hires"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
+                opts,
                 cancel.clone(),
             )
             .await?;
-        let dl_url = resp.text().await?.trim().to_string();
+        let raw_text = resp.text().await?;
+        let dl_url = raw_text.trim().to_string();
+        if dl_url.starts_with('<') {
+            return Err(AppError::new(
+                ErrorCode::ParseFailed,
+                "byfuns endpoint returned HTML payload",
+            ));
+        }
         if !dl_url.starts_with("http") {
             return Ok(self.empty_song());
         }
@@ -1151,7 +1099,7 @@ impl NeteaseAdapter {
             return Ok(self.empty_song());
         };
         let Some((download_result, probe)) =
-            fetch_lzmhhh(&self.helper, ctx, &song_id, "wy", request_overrides, cancel).await?
+            fetch_lzmhhh_raw(&self.helper, ctx, &song_id, "wy", request_overrides, cancel).await?
         else {
             return Ok(self.empty_song());
         };
@@ -1200,23 +1148,21 @@ impl NeteaseAdapter {
             .into_bytes();
 
         self.helper.check_cancelled(cancel)?;
+        let mut opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        opts.body = Some(body);
         let resp = ctx
             .http_client
-            .post(
-                "https://api.manshuo.ink/wyy/Download",
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    body: Some(body),
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
+            .post("https://api.manshuo.ink/wyy/Download", opts, cancel.clone())
             .await?;
         let content_type = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
         if !content_type.contains("audio") && !content_type.contains("octet-stream") {
+            if content_type.contains("html") {
+                return Err(AppError::new(
+                    ErrorCode::ParseFailed,
+                    "manshuo endpoint returned HTML payload",
+                ));
+            }
             return Ok(self.empty_song());
         }
         let raw_bytes = resp.bytes().await?;
@@ -1262,51 +1208,119 @@ impl NeteaseAdapter {
             return Ok(self.empty_song());
         }
 
-        for idx in 0..9 {
+        const ENDPOINTS: &[(&str, usize)] = &[
+            ("netease:tmetu", 0),
+            ("netease:xuanluoge", 1),
+            ("netease:znnu", 2),
+            ("netease:xiaoqin", 3),
+            ("netease:bugpk", 4),
+            ("netease:gdstudio", 5),
+            ("netease:byfuns", 6),
+            ("third_party:lzmhhh", 7),
+            ("netease:manshuo", 8),
+        ];
+
+        let mut attempted_any = false;
+        for &(key, idx) in ENDPOINTS {
             self.helper.check_cancelled(cancel)?;
-            let res = match idx {
-                0 => {
-                    self.parse_with_tmetu_api(ctx, search_result, request_overrides, cancel)
-                        .await
+            let outcome = run_endpoint_attempt(
+                ctx,
+                key,
+                false,
+                BaseAdapterHelper::is_valid_song,
+                || async move {
+                    match idx {
+                        0 => {
+                            self.parse_with_tmetu_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        1 => {
+                            self.parse_with_xuanluoge_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        2 => {
+                            self.parse_with_znnu_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        3 => {
+                            self.parse_with_xiaoqin_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        4 => {
+                            self.parse_with_bugpk_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        5 => {
+                            self.parse_with_gdstudio_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        6 => {
+                            self.parse_with_byfuns_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        7 => {
+                            self.parse_with_lzmhhh_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        _ => {
+                            self.parse_with_manshuo_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                    }
+                },
+            )
+            .await?;
+
+            match outcome {
+                EndpointAttempt::Skipped => continue,
+                EndpointAttempt::Hit(cand) => return Ok(cand),
+                EndpointAttempt::NoHit(_) | EndpointAttempt::Failed => {
+                    attempted_any = true;
                 }
-                1 => {
-                    self.parse_with_xuanluoge_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                2 => {
-                    self.parse_with_znnu_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                3 => {
-                    self.parse_with_xiaoqin_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                4 => {
-                    self.parse_with_bugpk_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                5 => {
-                    self.parse_with_gdstudio_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                6 => {
-                    self.parse_with_byfuns_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                7 => {
-                    self.parse_with_lzmhhh_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                _ => {
-                    self.parse_with_manshuo_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-            };
-            match res {
-                Ok(cand) if BaseAdapterHelper::is_valid_song(&cand) => return Ok(cand),
-                Ok(_) => continue,
-                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => continue,
+            }
+        }
+
+        if !attempted_any {
+            if let EndpointAttempt::Hit(cand) = run_endpoint_attempt(
+                ctx,
+                ENDPOINTS[0].0,
+                true,
+                BaseAdapterHelper::is_valid_song,
+                || self.parse_with_tmetu_api(ctx, search_result, request_overrides, cancel),
+            )
+            .await?
+            {
+                return Ok(cand);
             }
         }
         Ok(self.empty_song())
@@ -1327,7 +1341,10 @@ impl NeteaseAdapter {
         };
         let mut song_info = self.empty_song();
 
-        let flac_ext_ok = matches!(song_info_flac.ext.as_deref(), Some("flac" | "m4a"));
+        let flac_ext_ok = matches!(
+            song_info_flac.ext.as_deref(),
+            Some("flac" | "m4a" | "ogg" | "wav" | "mp3")
+        );
         if lossless_quality_is_sufficient && song_info_flac.with_valid_download_url() && flac_ext_ok
         {
             song_info = song_info_flac.clone();
@@ -1398,21 +1415,23 @@ impl NeteaseAdapter {
 
                 let resp = match self
                     .helper
-                    .post(
+                    .request_with_retry_cap(
                         ctx,
+                        true,
                         "https://interface3.music.163.com/eapi/song/enhance/player/url/v1",
                         RequestPhase::Parse,
                         Some(&extra_headers),
                         Some(&extra_cookies),
                         request_overrides,
                         Some(body),
+                        Some(1),
                         cancel,
                     )
                     .await
                 {
                     Ok(r) => r,
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                    Err(_) => continue,
+                    Err(_) => break,
                 };
 
                 let download_result = resp2json(&resp.bytes().await?);
@@ -1676,18 +1695,18 @@ impl SourceAdapter for NeteaseAdapter {
         let helper = self.helper.clone();
 
         self.helper
-            .run_paginated_search(
+            .run_paginated_search_with_progress(
                 ctx,
                 keyword,
                 &opts,
                 &cancel,
                 on_progress.as_ref(),
                 pages,
-                move |ctx, _kw, page_data, page_size, req_ov, cancel| {
+                move |ctx, _kw, page_data, page_size, req_ov, cancel, sub_prog| {
                     let helper = helper.clone();
                     async move {
                         helper.check_cancelled(&cancel)?;
-                        let adapter = NeteaseAdapter::new();
+                        let adapter = Arc::new(NeteaseAdapter::new());
                         let mut form_pairs: Vec<(String, String)> = Vec::new();
                         if let Some(obj) = page_data.as_object() {
                             for (k, v) in obj {
@@ -1730,27 +1749,57 @@ impl SourceAdapter for NeteaseAdapter {
                             .cloned()
                             .unwrap_or_default();
 
-                        let mut results = Vec::new();
-                        let mut seen_ids = HashSet::new();
+                        let mut candidates = Vec::new();
+                        let mut cand_ids = HashSet::new();
                         for item in songs {
-                            helper.check_cancelled(&cancel)?;
                             if !item.is_object() {
                                 continue;
                             }
                             if let Some(id) = json_as_string(item.get("id")) {
-                                if seen_ids.contains(&id) {
+                                if !cand_ids.insert(id) {
                                     continue;
                                 }
                             }
-                            let song = adapter
-                                .parse_single_track(&ctx, &item, req_ov.as_ref(), &cancel)
-                                .await?;
-                            if BaseAdapterHelper::is_valid_song(&song) {
-                                if let Some(ref ident) = song.identifier {
-                                    seen_ids.insert(ident.clone());
-                                }
-                                results.push(song);
+                            candidates.push(item);
+                        }
+
+                        let concurrency = ctx
+                            .config
+                            .effective_threads(Some(&helper.source_id))
+                            .clamp(4, 6);
+                        let ctx_c = ctx.clone();
+                        let ro_c = req_ov.clone();
+                        let resolved = helper
+                            .resolve_items_concurrently_with_progress(
+                                candidates,
+                                concurrency,
+                                &cancel,
+                                sub_prog.as_ref(),
+                                move |item, cancel| {
+                                    let adapter = Arc::clone(&adapter);
+                                    let ctx = ctx_c.clone();
+                                    let ro = ro_c.clone();
+                                    async move {
+                                        adapter
+                                            .parse_single_track(&ctx, &item, ro.as_ref(), &cancel)
+                                            .await
+                                    }
+                                },
+                            )
+                            .await?;
+
+                        let mut results = Vec::new();
+                        let mut seen_ids = HashSet::new();
+                        for song in resolved {
+                            if !BaseAdapterHelper::is_valid_song(&song) {
+                                continue;
                             }
+                            if let Some(ref ident) = song.identifier {
+                                if !seen_ids.insert(ident.clone()) {
+                                    continue;
+                                }
+                            }
+                            results.push(song);
                             if ctx.config.strict_limit_search_size_per_page
                                 && results.len() >= page_size
                             {

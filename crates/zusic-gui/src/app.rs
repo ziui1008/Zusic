@@ -8,6 +8,7 @@ use zusic_core::{
     AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, SearchRequest, SongInfo,
 };
 
+pub use crate::dialogs::StartupPrepState;
 use crate::dialogs::{
     CookieHelpDialog, EnvCheckDialog, EnvCheckDialogAction, EnvInstallViewState,
     EpisodePickerDialog, TrackDetailDialog,
@@ -16,7 +17,9 @@ use crate::downloads_tab::DownloadsTab;
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
 use crate::settings_tab::{SettingsTab, SettingsTabAction};
-use crate::theme::{env_stage_zh, source_display_name_zh, Palette};
+use crate::theme::{
+    env_stage_zh, glass_progress_bar, paint_liquid_backdrop, source_display_name_zh, Palette,
+};
 
 pub const MAX_LOG_LINES: usize = 1000;
 pub const MAX_EVENTS_PER_PUMP: usize = 100;
@@ -58,6 +61,7 @@ pub struct GuiApp {
     pub source_metadata: Vec<SourceMetadata>,
     pub source_checks: BTreeMap<String, bool>,
     pub active_search_id: Option<String>,
+    superseded_search_ids: VecDeque<String>,
 
     // Tabs
     pub active_tab: ActiveTab,
@@ -77,6 +81,7 @@ pub struct GuiApp {
     pub env_check_triggered_by_startup: bool,
     pub active_env_install_op: Option<String>,
     pub env_install_state: EnvInstallViewState,
+    pub startup_prep: StartupPrepState,
 
     // Log drawer & status bar
     pub logs_visible: bool,
@@ -115,6 +120,7 @@ impl GuiApp {
             source_metadata,
             source_checks,
             active_search_id: None,
+            superseded_search_ids: VecDeque::new(),
             active_tab: ActiveTab::Search,
             search_tab: SearchTab::new(),
             playlist_tab: PlaylistTab::new(),
@@ -127,6 +133,7 @@ impl GuiApp {
             env_check_triggered_by_startup: false,
             active_env_install_op: None,
             env_install_state: EnvInstallViewState::default(),
+            startup_prep: StartupPrepState::default(),
             logs_visible: false,
             log_lines: VecDeque::new(),
             status_text: "就绪".to_string(),
@@ -229,6 +236,20 @@ impl GuiApp {
         }
     }
 
+    fn mark_search_superseded(&mut self, op_id: &str) {
+        if self.superseded_search_ids.iter().any(|id| id == op_id) {
+            return;
+        }
+        while self.superseded_search_ids.len() >= 32 {
+            self.superseded_search_ids.pop_front();
+        }
+        self.superseded_search_ids.push_back(op_id.to_string());
+    }
+
+    fn is_search_superseded(&self, search_id: &str) -> bool {
+        self.superseded_search_ids.iter().any(|id| id == search_id)
+    }
+
     pub fn trigger_search(&mut self) -> Option<String> {
         let kw = self.keyword.trim().to_string();
         if kw.is_empty() {
@@ -252,8 +273,11 @@ impl GuiApp {
             return None;
         }
 
-        if let Some(ref active) = self.active_search_id {
-            self.service.cancel_operation(active);
+        if let Some(active) = self.active_search_id.take() {
+            self.service.cancel_operation(&active);
+            self.mark_search_superseded(&active);
+            self.is_busy = false;
+            self.search_tab.progress.finish(true);
         }
 
         let req = SearchRequest {
@@ -266,6 +290,7 @@ impl GuiApp {
             Ok(op_id) => {
                 self.active_search_id = Some(op_id.clone());
                 self.is_busy = true;
+                self.search_tab.begin_new_search(&op_id, &kw, &sources);
                 self.status_text = format!(
                     "正在 {} 个音源中搜索“{kw}”...",
                     sources.len()
@@ -378,8 +403,18 @@ impl GuiApp {
         if open_dialog {
             self.env_dialog_open = true;
         }
-        if let Err(err) = self.service.start_environment_check() {
-            self.status_text = format!("启动环境检测失败: {err}");
+        match self.service.start_environment_check() {
+            Ok(_op_id) => {
+                self.startup_prep.checking = true;
+                self.startup_prep.stage = "init".to_string();
+                self.startup_prep.completed = 0;
+                self.startup_prep.total = 3;
+                self.startup_prep.message = "正在检测原生运行环境与目录...".to_string();
+            }
+            Err(err) => {
+                self.startup_prep.checking = false;
+                self.status_text = format!("启动环境检测失败: {err}");
+            }
         }
     }
 
@@ -466,11 +501,17 @@ impl GuiApp {
                 sources,
                 ..
             } => {
+                if self.is_search_superseded(&search_id) {
+                    return;
+                }
                 if self.active_search_id.is_none() {
                     self.active_search_id = Some(search_id.clone());
                 }
                 if self.active_search_id.as_deref() == Some(search_id.as_str()) {
                     self.is_busy = true;
+                    if self.search_tab.progress.search_id.as_deref() != Some(search_id.as_str()) {
+                        self.search_tab.begin_new_search(&search_id, &keyword, &sources);
+                    }
                     self.status_text = format!(
                         "正在 {} 个音源中搜索“{keyword}”...",
                         sources.len()
@@ -480,10 +521,18 @@ impl GuiApp {
             AppEvent::SearchProgress {
                 search_id,
                 source,
+                completed,
+                total,
                 message,
                 ..
             } => {
+                if self.is_search_superseded(&search_id) {
+                    return;
+                }
                 if self.active_search_id.as_deref() == Some(search_id.as_str()) {
+                    self.search_tab
+                        .progress
+                        .update_source_progress(&source, completed, total);
                     let src_zh = source_display_name_zh(&source, &source);
                     self.status_text = if message.is_empty() {
                         format!("正在搜索 {src_zh}...")
@@ -492,12 +541,49 @@ impl GuiApp {
                     };
                 }
             }
+            AppEvent::SearchSourceCompleted {
+                search_id,
+                source,
+                results,
+                error,
+                timed_out,
+                completed_sources,
+                total_sources,
+                elapsed_ms,
+                ..
+            } => {
+                if self.is_search_superseded(&search_id) {
+                    return;
+                }
+                if self.active_search_id.as_deref() == Some(search_id.as_str()) {
+                    self.search_tab.progress.had_streaming_results = true;
+                    self.search_tab.progress.mark_source_completed(
+                        &source,
+                        results.len(),
+                        error.as_deref(),
+                        timed_out,
+                        completed_sources,
+                        total_sources,
+                        elapsed_ms,
+                    );
+                    if !results.is_empty() {
+                        self.search_tab.append_source_results(results);
+                    }
+                    let src_zh = source_display_name_zh(&source, &source);
+                    self.status_text = format!(
+                        "正在搜索 ({completed_sources}/{total_sources} 音源完成 · {src_zh})"
+                    );
+                }
+            }
             AppEvent::SearchFailed {
                 search_id,
                 source,
                 error_message,
                 ..
             } => {
+                if self.is_search_superseded(&search_id) {
+                    return;
+                }
                 if self.active_search_id.as_deref() == Some(search_id.as_str()) {
                     tracing::warn!("Search error ({}): {}", source, error_message);
                     let src_zh = source_display_name_zh(&source, &source);
@@ -512,6 +598,9 @@ impl GuiApp {
                 cancelled,
                 ..
             } => {
+                if self.is_search_superseded(&search_id) {
+                    return;
+                }
                 if self
                     .active_search_id
                     .as_deref()
@@ -521,11 +610,18 @@ impl GuiApp {
                 }
                 self.active_search_id = None;
                 self.is_busy = false;
+                self.search_tab.progress.finish(cancelled);
                 if cancelled {
                     self.status_text = "搜索已取消。".to_string();
                 } else {
                     let total = results.len();
-                    self.search_tab.set_results(results, keyword);
+                    if self.search_tab.progress.search_id.as_deref() == Some(search_id.as_str())
+                        && self.search_tab.progress.had_streaming_results
+                    {
+                        self.search_tab.reconcile_results(results, keyword);
+                    } else {
+                        self.search_tab.set_results(results, keyword);
+                    }
                     let err_suffix = if errors.is_empty() {
                         String::new()
                     } else {
@@ -565,7 +661,27 @@ impl GuiApp {
             AppEvent::Log { message, .. } => {
                 self.append_log_line(&message);
             }
+            AppEvent::EnvCheckProgress {
+                stage,
+                completed,
+                total,
+                message,
+                ..
+            } => {
+                self.startup_prep.checking = true;
+                self.startup_prep.stage = stage;
+                self.startup_prep.completed = completed;
+                self.startup_prep.total = total;
+                self.startup_prep.message = message.clone();
+                if !message.trim().is_empty() {
+                    self.status_text = message;
+                }
+            }
             AppEvent::EnvCheckCompleted { report, .. } => {
+                self.startup_prep.checking = false;
+                self.startup_prep.stage = "done".to_string();
+                self.startup_prep.completed = self.startup_prep.total.max(3);
+                self.startup_prep.message = "环境检测完成".to_string();
                 let missing_ffmpeg = report
                     .missing_installable_ids
                     .iter()
@@ -631,6 +747,7 @@ impl GuiApp {
                 ..
             } => {
                 if dep_id == "ffmpeg" {
+                    self.startup_prep.checking = false;
                     self.active_env_install_op = None;
                     self.env_install_state.installing = false;
                     if let Some(rep) = report {
@@ -659,15 +776,35 @@ impl GuiApp {
         }
     }
 
+    pub fn has_active_async_work(&self) -> bool {
+        self.active_search_id.is_some()
+            || self.playlist_tab.active_request_id.is_some()
+            || self.downloads_tab.has_active_tasks()
+            || self.env_install_state.installing
+            || self.startup_prep.checking
+    }
+
+    pub fn next_repaint_hint(&self) -> Option<std::time::Duration> {
+        if self.service.event_bus().qsize() > 0 {
+            Some(std::time::Duration::ZERO)
+        } else if self.has_active_async_work() {
+            Some(std::time::Duration::from_millis(100))
+        } else {
+            None
+        }
+    }
+
     pub fn shutdown(&mut self) {
         if self.shutdown_called {
             return;
         }
         self.shutdown_called = true;
-        if let Some(ref op_id) = self.active_search_id {
-            self.service.cancel_operation(op_id);
+        self.startup_prep.checking = false;
+        self.env_install_state.installing = false;
+        if let Some(op_id) = self.active_search_id.take() {
+            self.service.cancel_operation(&op_id);
+            self.mark_search_superseded(&op_id);
         }
-        self.active_search_id = None;
         if let Some(ref op_id) = self.active_env_install_op {
             self.service.cancel_operation(op_id);
         }
@@ -682,9 +819,6 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
-        if self.service.event_bus().qsize() > 0 {
-            ctx.request_repaint();
-        }
 
         if self.withdraw_mode {
             self.withdraw_frames_rendered = self.withdraw_frames_rendered.saturating_add(1);
@@ -694,12 +828,16 @@ impl eframe::App for GuiApp {
             return;
         }
 
+        // Paint static frosted Liquid Glass backdrop FIRST behind all translucent panels
+        paint_liquid_backdrop(ctx);
+
         // Top Search & Source Bar
         egui::TopBottomPanel::top("top_search_panel")
             .frame(
                 egui::Frame::NONE
-                    .fill(Palette::BG)
-                    .inner_margin(egui::Margin::symmetric(10, 8)),
+                    .fill(Palette::GLASS_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
                 // Row 1: Keyword + Search + Cancel
@@ -763,39 +901,67 @@ impl eframe::App for GuiApp {
                     });
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(6.0);
 
-                // Tab bar
-                ui.horizontal(|ui| {
-                    for tab in ActiveTab::ALL {
-                        let selected = self.active_tab == tab;
-                        let label = if tab == ActiveTab::Downloads && !self.downloads_tab.tasks.is_empty()
-                        {
-                            let (active, total, _) = self.downloads_tab.summary();
-                            format!("{} ({}/{})", tab.title(), active, total)
-                        } else {
-                            tab.title().to_string()
-                        };
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.active_tab = tab;
-                        }
-                    }
-                });
+                // Row 3: Segmented Liquid Glass tab pills
+                egui::Frame::NONE
+                    .fill(Palette::GLASS_SUBTLE)
+                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for tab in ActiveTab::ALL {
+                                let selected = self.active_tab == tab;
+                                let label = if tab == ActiveTab::Downloads
+                                    && !self.downloads_tab.tasks.is_empty()
+                                {
+                                    let (active, total, _) = self.downloads_tab.summary();
+                                    format!("{} ({}/{})", tab.title(), active, total)
+                                } else {
+                                    tab.title().to_string()
+                                };
+                                let btn = if selected {
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .strong()
+                                            .color(Palette::ACCENT_TEXT),
+                                    )
+                                    .fill(Palette::ACCENT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                } else {
+                                    egui::Button::new(
+                                        egui::RichText::new(label).color(Palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                };
+                                if ui.add(btn).clicked() {
+                                    self.active_tab = tab;
+                                }
+                            }
+                        });
+                    });
             });
 
         // Bottom Status Bar + Collapsible Log Drawer
         egui::TopBottomPanel::bottom("bottom_status_and_logs")
             .frame(
                 egui::Frame::NONE
-                    .fill(Palette::SURFACE_ALT)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .fill(Palette::GLASS_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
                 if self.logs_visible {
                     egui::Frame::NONE
-                        .fill(Palette::LOG_BG)
-                        .inner_margin(6.0)
-                        .corner_radius(4.0)
+                        .fill(Palette::GLASS_LOG_BG)
+                        .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                        .inner_margin(8.0)
+                        .corner_radius(8.0)
                         .show(ui, |ui| {
                             ui.colored_label(Palette::LOG_FG, "应用运行日志");
                             ui.add_space(2.0);
@@ -820,6 +986,40 @@ impl eframe::App for GuiApp {
 
                 ui.horizontal(|ui| {
                     ui.colored_label(Palette::TEXT_SECONDARY, &self.status_text);
+
+                    if self.startup_prep.checking || self.env_install_state.installing {
+                        ui.add_space(8.0);
+                        let (frac, bar_label) = if self.env_install_state.installing {
+                            let f = (self.env_install_state.progress_pct / 100.0).clamp(0.0, 1.0);
+                            let stage_zh = env_stage_zh(&self.env_install_state.stage);
+                            let txt = if self.env_install_state.total_bytes > 0 {
+                                format!(
+                                    "FFmpeg {stage_zh}: {:.1}%",
+                                    self.env_install_state.progress_pct
+                                )
+                            } else {
+                                format!("FFmpeg {stage_zh}...")
+                            };
+                            (f, txt)
+                        } else {
+                            let f = if self.startup_prep.total > 0 {
+                                (self.startup_prep.completed as f32
+                                    / self.startup_prep.total as f32)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                let t = ui.input(|i| i.time) as f32;
+                                0.25 + 0.15 * (t * 4.0).sin()
+                            };
+                            let msg = if self.startup_prep.message.trim().is_empty() {
+                                "正在检测环境..."
+                            } else {
+                                self.startup_prep.message.as_str()
+                            };
+                            (f, format!("启动准备: {msg}"))
+                        };
+                        glass_progress_bar(ui, frac, &bar_label, 190.0, 16.0);
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let toggle_text = if self.logs_visible {
                             "收起日志"
@@ -846,20 +1046,16 @@ impl eframe::App for GuiApp {
                         if ui.button(env_label).clicked() {
                             self.trigger_env_check(true);
                         }
-
-                        if self.is_busy || self.playlist_tab.active_request_id.is_some() {
-                            ui.spinner();
-                        }
                     });
                 });
             });
 
-        // Central Tab Area
+        // Central Tab Area (TRANSPARENT so Liquid Glass atmospheric backdrop shows through)
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(Palette::BG)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Search => {
@@ -951,7 +1147,12 @@ impl eframe::App for GuiApp {
         }
 
         if self.env_dialog_open {
-            match EnvCheckDialog::show(ctx, self.env_report.as_ref(), &self.env_install_state) {
+            match EnvCheckDialog::show_with_prep(
+                ctx,
+                self.env_report.as_ref(),
+                &self.env_install_state,
+                &self.startup_prep,
+            ) {
                 EnvCheckDialogAction::None => {}
                 EnvCheckDialogAction::Close => {
                     self.env_dialog_open = false;
@@ -966,6 +1167,13 @@ impl eframe::App for GuiApp {
                     self.cancel_env_install();
                 }
             }
+        }
+
+        // Strict idle/active repaint control: 0 Hz when idle, 10 Hz max while active
+        match self.next_repaint_hint() {
+            Some(d) if d.is_zero() => ctx.request_repaint(),
+            Some(d) => ctx.request_repaint_after(d),
+            None => {}
         }
     }
 

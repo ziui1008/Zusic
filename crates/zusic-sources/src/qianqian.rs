@@ -212,20 +212,23 @@ impl QianqianAdapter {
 
             let resp = match self
                 .helper
-                .get(
+                .request_with_retry_cap(
                     ctx,
+                    false,
                     &track_url,
                     RequestPhase::Parse,
                     Some(&extra_headers),
                     None,
                     request_overrides,
+                    None,
+                    Some(1),
                     cancel,
                 )
                 .await
             {
                 Ok(r) => r,
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => continue,
+                Err(_) => break,
             };
 
             let download_result = resp2json(&resp.bytes().await?);
@@ -435,18 +438,18 @@ impl SourceAdapter for QianqianAdapter {
         let helper = self.helper.clone();
 
         self.helper
-            .run_paginated_search(
+            .run_paginated_search_with_progress(
                 ctx,
                 keyword,
                 &opts,
                 &cancel,
                 on_progress.as_ref(),
                 urls,
-                move |ctx, _kw, search_url, page_size, req_ov, cancel| {
+                move |ctx, _kw, search_url, page_size, req_ov, cancel, sub_prog| {
                     let helper = helper.clone();
                     async move {
                         helper.check_cancelled(&cancel)?;
-                        let adapter = QianqianAdapter::new();
+                        let adapter = Arc::new(QianqianAdapter::new());
                         let auth_h =
                             adapter.auth_headers(&ctx, RequestPhase::Search, req_ov.as_ref());
                         let resp = helper
@@ -466,32 +469,57 @@ impl SourceAdapter for QianqianAdapter {
                             .cloned()
                             .unwrap_or_default();
 
-                        let mut results = Vec::new();
-                        let mut seen_ids = HashSet::new();
+                        let mut candidates = Vec::new();
+                        let mut cand_ids = HashSet::new();
                         for item in songs {
-                            helper.check_cancelled(&cancel)?;
                             if !item.is_object() {
                                 continue;
                             }
                             if let Some(id) = json_as_string(item.get("TSID")) {
-                                if seen_ids.contains(&id) {
+                                if !cand_ids.insert(id) {
                                     continue;
                                 }
                             }
-                            let song = match adapter
-                                .parse_with_official_api(&ctx, &item, req_ov.as_ref(), &cancel)
-                                .await
-                            {
-                                Ok(s) => s,
-                                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                                Err(_) => continue,
-                            };
-                            if BaseAdapterHelper::is_valid_song(&song) {
-                                if let Some(ref ident) = song.identifier {
-                                    seen_ids.insert(ident.clone());
-                                }
-                                results.push(song);
+                            candidates.push(item);
+                        }
+
+                        let concurrency = ctx
+                            .config
+                            .effective_threads(Some(&helper.source_id))
+                            .clamp(4, 6);
+                        let ctx_c = ctx.clone();
+                        let ro_c = req_ov.clone();
+                        let resolved = helper
+                            .resolve_items_concurrently_with_progress(
+                                candidates,
+                                concurrency,
+                                &cancel,
+                                sub_prog.as_ref(),
+                                move |item, cancel| {
+                                    let adapter = Arc::clone(&adapter);
+                                    let ctx = ctx_c.clone();
+                                    let ro = ro_c.clone();
+                                    async move {
+                                        adapter
+                                            .parse_with_official_api(&ctx, &item, ro.as_ref(), &cancel)
+                                            .await
+                                    }
+                                },
+                            )
+                            .await?;
+
+                        let mut results = Vec::new();
+                        let mut seen_ids = HashSet::new();
+                        for song in resolved {
+                            if !BaseAdapterHelper::is_valid_song(&song) {
+                                continue;
                             }
+                            if let Some(ref ident) = song.identifier {
+                                if !seen_ids.insert(ident.clone()) {
+                                    continue;
+                                }
+                            }
+                            results.push(song);
                             if ctx.config.strict_limit_search_size_per_page
                                 && results.len() >= page_size
                             {

@@ -7,9 +7,10 @@ pub mod logging;
 pub mod models;
 
 pub use config::{
-    default_config_path, default_enabled_sources, default_log_dir, default_tools_dir,
-    default_work_dir, merge_request_overrides, parse_cookies_str_to_map, AppConfig, CookieInput,
-    ProxyConfig, RequestOverrides, RequestPhase, ResolvedRequestOptions, SourceOverrideConfig,
+    default_config_path, default_enabled_sources, default_log_dir,
+    default_source_search_timeout_s, default_tools_dir, default_work_dir, merge_request_overrides,
+    parse_cookies_str_to_map, AppConfig, CookieInput, ProxyConfig, RequestOverrides, RequestPhase,
+    ResolvedRequestOptions, SourceOverrideConfig,
 };
 pub use env::{DependencyItem, DependencyStatus, EnvironmentReport};
 pub use events::{now_epoch_seconds, AppEvent, EventBus, EventListener, WakeupCallback};

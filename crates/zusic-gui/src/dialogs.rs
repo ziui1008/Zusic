@@ -3,7 +3,9 @@
 use egui_extras::{Column, TableBuilder};
 use zusic_core::{DependencyStatus, EnvironmentReport, SongInfo};
 
-use crate::theme::{env_stage_zh, Palette};
+use crate::theme::{
+    env_stage_zh, glass_card_frame, glass_elevated_frame, glass_progress_bar, Palette,
+};
 
 #[derive(Debug, Clone)]
 pub struct EpisodePickerDialog {
@@ -108,6 +110,7 @@ impl EpisodePickerDialog {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .frame(glass_elevated_frame())
             .default_size([740.0, 480.0])
             .min_size([600.0, 380.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -143,14 +146,14 @@ impl EpisodePickerDialog {
                 ui.add_space(6.0);
 
                 let avail_h = (ui.available_height() - 42.0).max(160.0);
-                egui::Frame::group(ui.style())
-                    .fill(Palette::SURFACE)
+                glass_card_frame()
+                    .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_min_height(avail_h);
+                        ui.set_min_height(avail_h - 8.0);
                         TableBuilder::new(ui)
                             .striped(true)
                             .resizable(true)
-                            .max_scroll_height(avail_h)
+                            .max_scroll_height(avail_h - 16.0)
                             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                             .column(Column::initial(46.0).at_least(36.0))
                             .column(Column::initial(44.0).at_least(36.0))
@@ -320,12 +323,13 @@ impl TrackDetailDialog {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .frame(glass_elevated_frame())
             .default_size([620.0, 520.0])
             .min_size([520.0, 420.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                egui::Frame::group(ui.style())
-                    .fill(Palette::SURFACE)
+                glass_card_frame()
+                    .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.strong("音频元数据");
                         ui.add_space(4.0);
@@ -349,8 +353,8 @@ impl TrackDetailDialog {
                 ui.add_space(6.0);
                 ui.strong("歌词内容");
                 let lyric_h = (ui.available_height() - 38.0).max(100.0);
-                egui::Frame::group(ui.style())
-                    .fill(Palette::SURFACE)
+                glass_card_frame()
+                    .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .max_height(lyric_h)
@@ -421,13 +425,14 @@ impl CookieHelpDialog {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
+            .frame(glass_elevated_frame())
             .default_size([540.0, 400.0])
             .min_size([440.0, 320.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 let h = (ui.available_height() - 38.0).max(200.0);
-                egui::Frame::group(ui.style())
-                    .fill(Palette::SURFACE)
+                glass_card_frame()
+                    .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
                             let mut text = Self::HELP_TEXT.to_string();
@@ -450,6 +455,15 @@ impl CookieHelpDialog {
 
         closed || !open
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StartupPrepState {
+    pub checking: bool,
+    pub stage: String,
+    pub completed: usize,
+    pub total: usize,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -480,6 +494,15 @@ impl EnvCheckDialog {
         report: Option<&EnvironmentReport>,
         install_state: &EnvInstallViewState,
     ) -> EnvCheckDialogAction {
+        Self::show_with_prep(ctx, report, install_state, &StartupPrepState::default())
+    }
+
+    pub fn show_with_prep(
+        ctx: &egui::Context,
+        report: Option<&EnvironmentReport>,
+        install_state: &EnvInstallViewState,
+        startup_prep: &StartupPrepState,
+    ) -> EnvCheckDialogAction {
         let mut open = true;
         let mut action = EnvCheckDialogAction::None;
 
@@ -487,7 +510,8 @@ impl EnvCheckDialog {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([620.0, 400.0])
+            .frame(glass_elevated_frame())
+            .default_size([620.0, 420.0])
             .min_size([520.0, 320.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
@@ -497,15 +521,14 @@ impl EnvCheckDialog {
                 ui.add_space(6.0);
 
                 let avail_h = (ui.available_height() - 108.0).max(160.0);
-                egui::Frame::group(ui.style())
-                    .fill(Palette::SURFACE)
-                    .inner_margin(8.0)
+                glass_card_frame()
+                    .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_min_height(avail_h);
+                        ui.set_min_height(avail_h - 8.0);
                         if let Some(rep) = report {
                             egui::ScrollArea::vertical()
                                 .id_salt("env_check_dialog_scroll")
-                                .max_height(avail_h)
+                                .max_height(avail_h - 16.0)
                                 .show(ui, |ui| {
                                     for item in &rep.items {
                                         let effective_status = if install_state.installing
@@ -558,10 +581,28 @@ impl EnvCheckDialog {
                                 });
                         } else {
                             ui.centered_and_justified(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("正在检测本地运行环境...");
-                                });
+                                let (frac, msg) = if startup_prep.total > 0 {
+                                    (
+                                        (startup_prep.completed as f32 / startup_prep.total as f32)
+                                            .clamp(0.0, 1.0),
+                                        if startup_prep.message.trim().is_empty() {
+                                            "正在检测本地运行环境...".to_string()
+                                        } else {
+                                            startup_prep.message.clone()
+                                        },
+                                    )
+                                } else {
+                                    let t = ui.input(|i| i.time) as f32;
+                                    (
+                                        0.25 + 0.15 * (t * 4.0).sin(),
+                                        if startup_prep.message.trim().is_empty() {
+                                            "正在检测本地运行环境...".to_string()
+                                        } else {
+                                            startup_prep.message.clone()
+                                        },
+                                    )
+                                };
+                                glass_progress_bar(ui, frac, &msg, 340.0, 20.0);
                             });
                         }
                     });
@@ -588,7 +629,25 @@ impl EnvCheckDialog {
                     } else {
                         format!("{} FFmpeg...", stage_zh)
                     };
-                    ui.add(egui::ProgressBar::new(frac).text(bar_text).animate(true));
+                    let bar_w = ui.available_width().max(200.0);
+                    glass_progress_bar(ui, frac, &bar_text, bar_w, 20.0);
+                } else if startup_prep.checking && report.is_some() {
+                    let (frac, msg) = if startup_prep.total > 0 {
+                        (
+                            (startup_prep.completed as f32 / startup_prep.total as f32)
+                                .clamp(0.0, 1.0),
+                            if startup_prep.message.trim().is_empty() {
+                                "正在重新检测运行环境...".to_string()
+                            } else {
+                                startup_prep.message.clone()
+                            },
+                        )
+                    } else {
+                        let t = ui.input(|i| i.time) as f32;
+                        (0.25 + 0.15 * (t * 4.0).sin(), "正在重新检测运行环境...".to_string())
+                    };
+                    let bar_w = ui.available_width().max(200.0);
+                    glass_progress_bar(ui, frac, &msg, bar_w, 20.0);
                 } else if let Some(ref err) = install_state.error {
                     ui.colored_label(Palette::DANGER, format!("安装失败: {err}"));
                 } else if let Some(ref ok_msg) = install_state.success_message {

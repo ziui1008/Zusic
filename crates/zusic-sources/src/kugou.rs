@@ -19,7 +19,7 @@ use zusic_core::{
 };
 use zusic_net::{
     clean_lrc, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
-    safe_extract_from_dict, HttpRequestOptions, DEFAULT_USER_AGENT, KUGOU_MUSIC_HOSTS,
+    safe_extract_from_dict, DEFAULT_USER_AGENT, KUGOU_MUSIC_HOSTS,
 };
 
 use crate::base::{
@@ -28,7 +28,10 @@ use crate::base::{
     SourceMetadata,
 };
 use crate::crypto_kugou::{KugouCryptoUtils, MUSIC_QUALITIES};
-use crate::third_party::{fetch_chksz, fetch_haitangw_json, fetch_lzmhhh, fetch_qqovo};
+use crate::third_party::{
+    fetch_chksz_raw, fetch_haitangw_json, fetch_lzmhhh_raw, fetch_qqovo_raw, parse_json_payload,
+    run_endpoint_attempt, third_party_request_options, EndpointAttempt,
+};
 
 static RE_SPECIAL_INFO: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?s)var\s+specialInfo\s*=\s*(\{.*?\});").unwrap());
@@ -385,19 +388,15 @@ impl KugouAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
+        let mut opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        opts.tls_fallback = true;
+        opts.allow_redirects = true;
         let resp = ctx
             .http_client
             .get_stream(
                 &format!("https://api.baka.plus/meting/?server=kugou&type=url&id={file_hash}&br=2000"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    tls_fallback: true,
-                    allow_redirects: true,
-                    ..Default::default()
-                },
+                opts,
                 cancel.clone(),
             )
             .await?;
@@ -439,7 +438,8 @@ impl KugouAdapter {
             return Ok(self.empty_song(&search_result, json!({})));
         };
         let Some((download_result, probe)) =
-            fetch_qqovo(&self.helper, ctx, &file_hash, "kugou", request_overrides, cancel).await?
+            fetch_qqovo_raw(&self.helper, ctx, &file_hash, "kugou", request_overrides, cancel)
+                .await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -473,7 +473,7 @@ impl KugouAdapter {
             return Ok(self.empty_song(&search_result, json!({})));
         };
         let Some((download_result, probe)) =
-            fetch_lzmhhh(&self.helper, ctx, &file_hash, "kg", request_overrides, cancel).await?
+            fetch_lzmhhh_raw(&self.helper, ctx, &file_hash, "kg", request_overrides, cancel).await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -508,7 +508,7 @@ impl KugouAdapter {
         };
         let url = format!("https://api.chksz.com/api/kugou_music?id={file_hash}&size=master");
         let Some((download_result, probe)) =
-            fetch_chksz(&self.helper, ctx, &url, request_overrides, cancel).await?
+            fetch_chksz_raw(&self.helper, ctx, &url, request_overrides, cancel).await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -544,21 +544,16 @@ impl KugouAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
+        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
                 &format!("https://cocodownloader.markqq.com/api/url?id={file_hash}&provider=kugou"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
+                opts,
                 cancel.clone(),
             )
             .await?;
-        let download_result = resp2json(&resp.bytes().await?);
+        let download_result = parse_json_payload(&resp.bytes().await?)?;
         let Some(dl_url) =
             json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
         else {
@@ -650,19 +645,14 @@ impl KugouAdapter {
         self.helper.check_cancelled(cancel)?;
         let mut init_headers = BTreeMap::new();
         init_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        let init_opts = third_party_request_options(
+            &self.metadata.source_id,
+            init_headers,
+            request_overrides,
+        );
         let init_resp = ctx
             .http_client
-            .get(
-                BASE_URL,
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: init_headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
+            .get(BASE_URL, init_opts, cancel.clone())
             .await?;
         let init_cookies: BTreeMap<String, String> = init_resp.set_cookies.iter().cloned().collect();
 
@@ -691,24 +681,16 @@ impl KugouAdapter {
         .into_bytes();
 
         self.helper.check_cancelled(cancel)?;
+        let mut post_opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        post_opts.base_cookies = Some(CookieInput::Map(init_cookies.clone()));
+        post_opts.body = Some(body);
+        post_opts.tls_fallback = true;
         let resp = ctx
             .http_client
-            .post(
-                BASE_URL,
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    base_cookies: Some(CookieInput::Map(init_cookies.clone())),
-                    request_overrides: request_overrides.cloned(),
-                    body: Some(body),
-                    tls_fallback: true,
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
+            .post(BASE_URL, post_opts, cancel.clone())
             .await?;
-        let download_result = resp2json(&resp.bytes().await?);
+        let download_result = parse_json_payload(&resp.bytes().await?)?;
         let Some(raw_url) =
             json_as_string(safe_extract_from_dict(&download_result, &["data", "0", "url"]))
         else {
@@ -768,20 +750,16 @@ impl KugouAdapter {
             return Ok(song_info);
         }
         if let Some(l_url) = lyric_url {
+            let mut lrc_opts = third_party_request_options(
+                &self.metadata.source_id,
+                BTreeMap::new(),
+                request_overrides,
+            );
+            lrc_opts.base_cookies = Some(CookieInput::Map(init_cookies));
+            lrc_opts.allow_redirects = true;
             if let Ok(lrc_resp) = ctx
                 .http_client
-                .get(
-                    &l_url,
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_cookies: Some(CookieInput::Map(init_cookies)),
-                        request_overrides: request_overrides.cloned(),
-                        allow_redirects: true,
-                        ..Default::default()
-                    },
-                    cancel.clone(),
-                )
+                .get(&l_url, lrc_opts, cancel.clone())
                 .await
             {
                 let txt = lrc_resp.text().await?;
@@ -827,22 +805,21 @@ impl KugouAdapter {
                 .decode(&raw_key[14..])
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
+            let mut opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            opts.tls_fallback = true;
             let resp = ctx
                 .http_client
                 .get(
                     &format!("https://api.317ak.com/api/yinyue/kugougl?ckey={ckey}&i={file_hash}&br={q}&type=json&lrc=1"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        tls_fallback: true,
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            download_result = resp2json(&resp.bytes().await?);
+            download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) =
                 json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
             else {
@@ -890,47 +867,99 @@ impl KugouAdapter {
             });
         }
 
-        for idx in 0..8 {
+        const ENDPOINTS: &[(&str, usize)] = &[
+            ("kugou:baka", 0),
+            ("third_party:qqovo", 1),
+            ("third_party:lzmhhh", 2),
+            ("kugou:jbsou", 3),
+            ("kugou:317ak", 4),
+            ("third_party:chksz", 5),
+            ("kugou:cocodownloader", 6),
+            ("kugou:haitangw", 7),
+        ];
+
+        let mut attempted_any = false;
+        for &(key, idx) in ENDPOINTS {
             self.helper.check_cancelled(cancel)?;
-            let res = match idx {
-                0 => {
-                    self.parse_with_baka_api(ctx, search_result, request_overrides, cancel)
-                        .await
+            let outcome = run_endpoint_attempt(
+                ctx,
+                key,
+                false,
+                BaseAdapterHelper::is_valid_song,
+                || async move {
+                    match idx {
+                        0 => {
+                            self.parse_with_baka_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        1 => {
+                            self.parse_with_qqovo_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        2 => {
+                            self.parse_with_lzmhhh_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        3 => {
+                            self.parse_with_jbsou_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        4 => {
+                            self.parse_with_317ak_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        5 => {
+                            self.parse_with_chksz_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        6 => {
+                            self.parse_with_cocodownloader_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        _ => {
+                            self.parse_with_haitangw_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                    }
+                },
+            )
+            .await?;
+
+            match outcome {
+                EndpointAttempt::Skipped => continue,
+                EndpointAttempt::Hit(cand) => return Ok(cand),
+                EndpointAttempt::NoHit(_) | EndpointAttempt::Failed => {
+                    attempted_any = true;
                 }
-                1 => {
-                    self.parse_with_qqovo_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                2 => {
-                    self.parse_with_lzmhhh_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                3 => {
-                    self.parse_with_jbsou_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                4 => {
-                    self.parse_with_317ak_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                5 => {
-                    self.parse_with_chksz_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                6 => {
-                    self.parse_with_cocodownloader_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                _ => {
-                    self.parse_with_haitangw_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-            };
-            match res {
-                Ok(cand) if BaseAdapterHelper::is_valid_song(&cand) => return Ok(cand),
-                Ok(_) => continue,
-                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => continue,
+            }
+        }
+
+        if !attempted_any {
+            if let EndpointAttempt::Hit(cand) = run_endpoint_attempt(
+                ctx,
+                ENDPOINTS[0].0,
+                true,
+                BaseAdapterHelper::is_valid_song,
+                || self.parse_with_baka_api(ctx, search_result, request_overrides, cancel),
+            )
+            .await?
+            {
+                return Ok(cand);
             }
         }
         Ok(self.empty_song(search_result, json!({})))
@@ -959,7 +988,10 @@ impl KugouAdapter {
             source: Some(self.metadata.source_id.clone()),
             ..Default::default()
         };
-        let flac_ext_ok = song_info_flac.ext.as_deref() == Some("flac");
+        let flac_ext_ok = matches!(
+            song_info_flac.ext.as_deref(),
+            Some("flac" | "ogg" | "m4a" | "wav" | "mp3")
+        );
         if lossless_quality_is_sufficient && song_info_flac.with_valid_download_url() && flac_ext_ok
         {
             song_info = song_info_flac.clone();
@@ -1021,13 +1053,16 @@ impl KugouAdapter {
                     );
                     match self
                         .helper
-                        .get(
+                        .request_with_retry_cap(
                             ctx,
+                            false,
                             &tracker_url,
                             RequestPhase::Parse,
                             None,
                             None,
                             request_overrides,
+                            None,
+                            Some(1),
                             cancel,
                         )
                         .await
@@ -1283,18 +1318,18 @@ impl SourceAdapter for KugouAdapter {
         let helper = self.helper.clone();
 
         self.helper
-            .run_paginated_search(
+            .run_paginated_search_with_progress(
                 ctx,
                 keyword,
                 &opts,
                 &cancel,
                 on_progress.as_ref(),
                 urls,
-                move |ctx, _kw, search_url, page_size, req_ov, cancel| {
+                move |ctx, _kw, search_url, page_size, req_ov, cancel, sub_prog| {
                     let helper = helper.clone();
                     async move {
                         helper.check_cancelled(&cancel)?;
-                        let adapter = KugouAdapter::new();
+                        let adapter = Arc::new(KugouAdapter::new());
                         let resp = helper
                             .get(
                                 &ctx,
@@ -1312,29 +1347,59 @@ impl SourceAdapter for KugouAdapter {
                             .cloned()
                             .unwrap_or_default();
 
-                        let mut results = Vec::new();
-                        let mut seen_ids = HashSet::new();
+                        let mut candidates = Vec::new();
+                        let mut cand_ids = HashSet::new();
                         for item in songs {
-                            helper.check_cancelled(&cancel)?;
                             if !item.is_object() {
                                 continue;
                             }
                             if let Some(id) = json_as_string(item.get("hash"))
                                 .or_else(|| json_as_string(item.get("FileHash")))
                             {
-                                if seen_ids.contains(&id) {
+                                if !cand_ids.insert(id) {
                                     continue;
                                 }
                             }
-                            let song = adapter
-                                .parse_single_track(&ctx, &item, req_ov.as_ref(), &cancel)
-                                .await?;
-                            if BaseAdapterHelper::is_valid_song(&song) {
-                                if let Some(ref ident) = song.identifier {
-                                    seen_ids.insert(ident.clone());
-                                }
-                                results.push(song);
+                            candidates.push(item);
+                        }
+
+                        let concurrency = ctx
+                            .config
+                            .effective_threads(Some(&helper.source_id))
+                            .clamp(4, 6);
+                        let ctx_c = ctx.clone();
+                        let ro_c = req_ov.clone();
+                        let resolved = helper
+                            .resolve_items_concurrently_with_progress(
+                                candidates,
+                                concurrency,
+                                &cancel,
+                                sub_prog.as_ref(),
+                                move |item, cancel| {
+                                    let adapter = Arc::clone(&adapter);
+                                    let ctx = ctx_c.clone();
+                                    let ro = ro_c.clone();
+                                    async move {
+                                        adapter
+                                            .parse_single_track(&ctx, &item, ro.as_ref(), &cancel)
+                                            .await
+                                    }
+                                },
+                            )
+                            .await?;
+
+                        let mut results = Vec::new();
+                        let mut seen_ids = HashSet::new();
+                        for song in resolved {
+                            if !BaseAdapterHelper::is_valid_song(&song) {
+                                continue;
                             }
+                            if let Some(ref ident) = song.identifier {
+                                if !seen_ids.insert(ident.clone()) {
+                                    continue;
+                                }
+                            }
+                            results.push(song);
                             if ctx.config.strict_limit_search_size_per_page
                                 && results.len() >= page_size
                             {

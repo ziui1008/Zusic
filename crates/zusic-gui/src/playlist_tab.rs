@@ -1,12 +1,14 @@
 //! Playlist Parser tab for URL resolution, track inspection, and batch downloading.
 
+use std::collections::VecDeque;
+
 use egui_extras::{Column, TableBuilder};
 use zusic_app::ZusicAppService;
 use zusic_core::{AppError, AppEvent, DownloadTask, SongInfo};
 
 use crate::dialogs::format_song_size;
 use crate::search_tab::source_display_name;
-use crate::theme::Palette;
+use crate::theme::{glass_card_frame, glass_progress_bar, glass_toolbar_frame, Palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerKind {
@@ -32,6 +34,11 @@ pub struct PlaylistTab {
     pub playlist_name: String,
     pub status_text: String,
     pub status_kind: BannerKind,
+    pub progress_completed: usize,
+    pub progress_total: usize,
+    pub progress_source: String,
+    pub progress_message: String,
+    superseded_request_ids: VecDeque<String>,
 }
 
 impl Default for PlaylistTab {
@@ -51,7 +58,26 @@ impl PlaylistTab {
             playlist_name: String::new(),
             status_text: "请输入歌单链接后点击「解析歌单」。".to_string(),
             status_kind: BannerKind::Muted,
+            progress_completed: 0,
+            progress_total: 0,
+            progress_source: String::new(),
+            progress_message: String::new(),
+            superseded_request_ids: VecDeque::new(),
         }
+    }
+
+    fn mark_request_superseded(&mut self, req_id: &str) {
+        if self.superseded_request_ids.iter().any(|id| id == req_id) {
+            return;
+        }
+        while self.superseded_request_ids.len() >= 32 {
+            self.superseded_request_ids.pop_front();
+        }
+        self.superseded_request_ids.push_back(req_id.to_string());
+    }
+
+    fn is_request_superseded(&self, req_id: &str) -> bool {
+        self.superseded_request_ids.iter().any(|id| id == req_id)
     }
 
     pub fn trigger_parse(&mut self, service: &ZusicAppService) -> Option<String> {
@@ -61,12 +87,21 @@ impl PlaylistTab {
             self.status_kind = BannerKind::Error;
             return None;
         }
-        if let Some(ref active) = self.active_request_id {
-            service.cancel_operation(active);
+        if let Some(active) = self.active_request_id.take() {
+            service.cancel_operation(&active);
+            self.mark_request_superseded(&active);
+            self.progress_completed = 0;
+            self.progress_total = 0;
+            self.progress_source.clear();
+            self.progress_message.clear();
         }
         match service.start_playlist_parse(&url) {
             Ok(req_id) => {
                 self.active_request_id = Some(req_id.clone());
+                self.progress_completed = 0;
+                self.progress_total = 0;
+                self.progress_source.clear();
+                self.progress_message = "正在连接并识别歌单...".to_string();
                 self.status_text = "正在解析歌单链接...".to_string();
                 self.status_kind = BannerKind::Muted;
                 Some(req_id)
@@ -103,10 +138,17 @@ impl PlaylistTab {
                 playlist_url,
                 ..
             } => {
+                if self.is_request_superseded(request_id) {
+                    return None;
+                }
                 if self.active_request_id.is_none() {
                     self.active_request_id = Some(request_id.clone());
                 }
                 if self.active_request_id.as_deref() == Some(request_id.as_str()) {
+                    self.progress_completed = 0;
+                    self.progress_total = 0;
+                    self.progress_source.clear();
+                    self.progress_message = "正在连接并识别歌单...".to_string();
                     self.status_text = format!("正在解析 {playlist_url}...");
                     self.status_kind = BannerKind::Muted;
                 }
@@ -117,11 +159,23 @@ impl PlaylistTab {
                 source,
                 completed,
                 total,
+                message,
                 ..
             } => {
+                if self.is_request_superseded(request_id) {
+                    return None;
+                }
                 if self.active_request_id.as_deref() == Some(request_id.as_str()) {
+                    self.progress_completed = *completed;
+                    self.progress_total = *total;
+                    self.progress_source = source.clone();
+                    self.progress_message = message.clone();
                     let src_disp = source_display_name(service, Some(source.as_str()));
-                    self.status_text = format!("正在解析 ({src_disp}): {completed}/{total}");
+                    if *total > 0 {
+                        self.status_text = format!("正在解析 ({src_disp}): {completed}/{total}");
+                    } else if !message.trim().is_empty() {
+                        self.status_text = message.clone();
+                    }
                     self.status_kind = BannerKind::Muted;
                 }
                 None
@@ -135,6 +189,9 @@ impl PlaylistTab {
                 cancelled,
                 ..
             } => {
+                if self.is_request_superseded(request_id) {
+                    return None;
+                }
                 if self
                     .active_request_id
                     .as_deref()
@@ -143,11 +200,18 @@ impl PlaylistTab {
                     return None;
                 }
                 self.active_request_id = None;
+                self.progress_source = source.clone();
                 if *cancelled {
+                    self.progress_completed = 0;
+                    self.progress_total = 0;
+                    self.progress_message.clear();
                     self.status_text = "歌单解析已取消。".to_string();
                     self.status_kind = BannerKind::Muted;
                     return Some("歌单解析已取消。".to_string());
                 }
+                self.progress_completed = tracks.len();
+                self.progress_total = tracks.len();
+                self.progress_message.clear();
                 self.playlist_name = if playlist_name.trim().is_empty() {
                     "歌单".to_string()
                 } else {
@@ -176,6 +240,9 @@ impl PlaylistTab {
                 error_message,
                 ..
             } => {
+                if self.is_request_superseded(request_id) {
+                    return None;
+                }
                 if self
                     .active_request_id
                     .as_deref()
@@ -184,6 +251,10 @@ impl PlaylistTab {
                     return None;
                 }
                 self.active_request_id = None;
+                self.progress_completed = 0;
+                self.progress_total = 0;
+                self.progress_source.clear();
+                self.progress_message.clear();
                 let msg = format!("歌单解析失败: {error_message}");
                 self.status_text = msg.clone();
                 self.status_kind = BannerKind::Error;
@@ -260,38 +331,70 @@ impl PlaylistTab {
         let mut action = PlaylistTabAction::None;
 
         // Top URL input bar
-        egui::Frame::NONE
-            .fill(Palette::SURFACE_ALT)
-            .inner_margin(egui::Margin::symmetric(8, 8))
-            .corner_radius(4.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("歌单链接：");
-                    let is_parsing = self.active_request_id.is_some();
-                    let edit = egui::TextEdit::singleline(&mut self.url_input)
-                        .hint_text("粘贴网易云 / QQ / 酷狗 / 酷我 / 咪咕 / 千千歌单链接...")
-                        .desired_width((ui.available_width() - 190.0).max(160.0));
-                    let resp = ui.add(edit);
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.trigger_parse(service);
-                    }
+        glass_toolbar_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("歌单链接：");
+                let is_parsing = self.active_request_id.is_some();
+                let edit = egui::TextEdit::singleline(&mut self.url_input)
+                    .hint_text("粘贴网易云 / QQ / 酷狗 / 酷我 / 咪咕 / 千千歌单链接...")
+                    .desired_width((ui.available_width() - 190.0).max(160.0));
+                let resp = ui.add(edit);
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.trigger_parse(service);
+                }
 
-                    let parse_btn = egui::Button::new(
-                        egui::RichText::new("解析歌单").color(Palette::ACCENT_TEXT),
-                    )
-                    .fill(Palette::ACCENT);
-                    if ui.add_enabled(!is_parsing, parse_btn).clicked() {
-                        self.trigger_parse(service);
-                    }
+                let parse_btn = egui::Button::new(
+                    egui::RichText::new("解析歌单").color(Palette::ACCENT_TEXT),
+                )
+                .fill(Palette::ACCENT);
+                if ui.add_enabled(!is_parsing, parse_btn).clicked() {
+                    self.trigger_parse(service);
+                }
 
-                    if ui
-                        .add_enabled(is_parsing, egui::Button::new("取消"))
-                        .clicked()
-                    {
-                        self.cancel_parse(service);
-                    }
-                });
+                if ui
+                    .add_enabled(is_parsing, egui::Button::new("取消"))
+                    .clicked()
+                {
+                    self.cancel_parse(service);
+                }
             });
+        });
+
+        // Prominent playlist loading progress bar when active
+        if self.active_request_id.is_some() {
+            ui.add_space(6.0);
+            glass_toolbar_frame().show(ui, |ui| {
+                let (frac, bar_text) = if self.progress_total > 0 {
+                    let f = (self.progress_completed as f32 / self.progress_total as f32)
+                        .clamp(0.0, 1.0);
+                    let src_disp = if self.progress_source.trim().is_empty() {
+                        "歌单".to_string()
+                    } else {
+                        source_display_name(service, Some(self.progress_source.as_str()))
+                    };
+                    (
+                        f,
+                        format!(
+                            "正在解析歌单 ({src_disp}): {}/{} 首 ({:.0}%)",
+                            self.progress_completed,
+                            self.progress_total,
+                            f * 100.0
+                        ),
+                    )
+                } else {
+                    let t = ui.input(|i| i.time) as f32;
+                    let pulse = 0.25 + 0.15 * (t * 4.0).sin();
+                    let msg = if self.progress_message.trim().is_empty() {
+                        "正在连接并识别歌单...".to_string()
+                    } else {
+                        self.progress_message.clone()
+                    };
+                    (pulse, msg)
+                };
+                let bar_w = ui.available_width().max(180.0);
+                glass_progress_bar(ui, frac, &bar_text, bar_w, 20.0);
+            });
+        }
 
         ui.add_space(6.0);
 
@@ -363,15 +466,15 @@ impl PlaylistTab {
         let avail_h = ui.available_height().max(180.0);
         let mut double_clicked_row: Option<usize> = None;
 
-        egui::Frame::group(ui.style())
-            .fill(Palette::SURFACE)
+        glass_card_frame()
+            .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                ui.set_min_height(avail_h - 6.0);
+                ui.set_min_height(avail_h - 16.0);
                 TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
                     .sense(egui::Sense::click())
-                    .max_scroll_height(avail_h - 14.0)
+                    .max_scroll_height(avail_h - 24.0)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(40.0).at_least(32.0)) // Pick
                     .column(Column::initial(40.0).at_least(30.0)) // #

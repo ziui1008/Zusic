@@ -1,6 +1,7 @@
 //! Ximalaya audiobook adapter with multi-episode support matching `musicdl 2.14.2`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
 use async_trait::async_trait;
@@ -13,13 +14,15 @@ use url::Url;
 
 use zusic_core::{AppError, ErrorCode, RequestOverrides, RequestPhase, SongInfo};
 use zusic_net::{
-    byte2mb, legalize_string, resp2json, safe_extract_from_dict, seconds_to_hms, HttpRequestOptions,
-    DEFAULT_USER_AGENT,
+    byte2mb, legalize_string, resp2json, safe_extract_from_dict, seconds_to_hms, DEFAULT_USER_AGENT,
 };
 
 use crate::base::{
     build_song_info, build_url_with_query, json_as_f64, json_as_string, AdapterContext,
     BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+};
+use crate::third_party::{
+    parse_json_payload, run_endpoint_attempt, third_party_request_options, EndpointAttempt,
 };
 
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
@@ -258,21 +261,20 @@ impl XimalayaAdapter {
 
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        let opts = third_party_request_options(
+            &self.metadata.source_id,
+            headers,
+            request_overrides,
+        );
         let resp = ctx
             .http_client
             .get(
                 &format!("https://api.telecom.ac.cn/ximalaya?all=0&trackid={song_id}"),
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    ..Default::default()
-                },
+                opts,
                 cancel.clone(),
             )
             .await?;
-        let download_result = resp2json(&resp.bytes().await?);
+        let download_result = parse_json_payload(&resp.bytes().await?)?;
         let candidates = safe_extract_from_dict(&download_result, &["AudioUrls"])
             .and_then(|v| v.as_array())
             .cloned()
@@ -550,8 +552,20 @@ impl XimalayaAdapter {
                         .await
                 }
                 0 => {
-                    self.parse_with_telecom_api(ctx, track_meta, request_overrides, cancel)
-                        .await
+                    match run_endpoint_attempt(
+                        ctx,
+                        "ximalaya:telecom",
+                        false,
+                        BaseAdapterHelper::is_valid_song,
+                        || self.parse_with_telecom_api(ctx, track_meta, request_overrides, cancel),
+                    )
+                    .await?
+                    {
+                        EndpointAttempt::Hit(cand) => return Ok(cand),
+                        EndpointAttempt::NoHit(_)
+                        | EndpointAttempt::Skipped
+                        | EndpointAttempt::Failed => continue,
+                    }
                 }
                 _ => {
                     self.parse_with_official_api_v2(ctx, track_meta, request_overrides, cancel)
@@ -578,35 +592,276 @@ impl XimalayaAdapter {
         page_size: usize,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
+        sub_prog: Option<&ProgressCallback>,
     ) -> Result<Vec<SongInfo>, AppError> {
-        let docs = search_results
+        let docs: Vec<Value> = search_results
             .get("docs")
             .and_then(|v| v.as_array())
-            .cloned()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|item| {
+                        item.is_object()
+                            && json_as_string(item.get("id"))
+                                .or_else(|| json_as_string(item.get("trackId")))
+                                .is_some()
+                    })
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
-        let mut results = Vec::new();
-        for item in docs {
-            self.helper.check_cancelled(cancel)?;
-            if !item.is_object() {
-                continue;
-            }
-            let has_id = json_as_string(item.get("id"))
-                .or_else(|| json_as_string(item.get("trackId")))
-                .is_some();
-            if !has_id {
-                continue;
-            }
-            let song = self
-                .parse_single_track_item(ctx, &item, request_overrides, cancel)
-                .await?;
-            if BaseAdapterHelper::is_valid_song(&song) {
-                results.push(song);
-            }
-            if ctx.config.strict_limit_search_size_per_page && results.len() >= page_size {
-                break;
-            }
+
+        let adapter = Arc::new(XimalayaAdapter::new(Some(
+            &self
+                .allowed_search_types
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )));
+        let ctx_c = ctx.clone();
+        let ro_c = request_overrides.cloned();
+        let concurrency = ctx
+            .config
+            .effective_threads(Some(&self.metadata.source_id))
+            .clamp(4, 6);
+
+        let resolved = self
+            .helper
+            .resolve_items_concurrently_with_progress(
+                docs,
+                concurrency,
+                cancel,
+                sub_prog,
+                move |item, cancel| {
+                    let adapter = Arc::clone(&adapter);
+                    let ctx = ctx_c.clone();
+                    let ro = ro_c.clone();
+                    async move {
+                        adapter
+                            .parse_single_track_item(&ctx, &item, ro.as_ref(), &cancel)
+                            .await
+                    }
+                },
+            )
+            .await?;
+
+        let mut results: Vec<SongInfo> = resolved
+            .into_iter()
+            .filter(BaseAdapterHelper::is_valid_song)
+            .collect();
+        if ctx.config.strict_limit_search_size_per_page && results.len() > page_size {
+            results.truncate(page_size);
         }
         Ok(results)
+    }
+
+    async fn resolve_single_album_doc(
+        &self,
+        ctx: &AdapterContext,
+        album_doc: &Value,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SongInfo>, AppError> {
+        self.helper.check_cancelled(cancel)?;
+        let Some(album_id) = json_as_string(album_doc.get("id")) else {
+            return Ok(None);
+        };
+
+        const ALBUM_PAGE_SIZE: usize = 50;
+        const MAX_SEARCH_EPISODES_PER_ALBUM: usize = 20;
+        let page_num = 1usize;
+
+        let parent_name = legalize_string(
+            json_as_string(album_doc.get("title"))
+                .as_deref()
+                .unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        );
+        let parent_singers = legalize_string(
+            json_as_string(album_doc.get("nickname"))
+                .as_deref()
+                .unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        );
+        let parent_folder = SongInfo::sanitize_component(
+            Some(&format!("{parent_name} - {parent_singers}")),
+            "episodes",
+        );
+
+        let mut download_result = Value::Null;
+        let mut page_tracks: Vec<Value> = Vec::new();
+
+        let mut v1_headers = BTreeMap::new();
+        v1_headers.insert(
+            "Referer".to_string(),
+            format!("https://www.ximalaya.com/album/{album_id}"),
+        );
+        let v1_url = format!(
+            "https://mobile.ximalaya.com/mobile/v1/album/track/?albumId={album_id}&pageSize={ALBUM_PAGE_SIZE}&pageId={page_num}"
+        );
+        match self
+            .helper
+            .get(
+                ctx,
+                &v1_url,
+                RequestPhase::Parse,
+                Some(&v1_headers),
+                None,
+                request_overrides,
+                cancel,
+            )
+            .await
+        {
+            Ok(resp) => {
+                let pj = resp2json(&resp.bytes().await?);
+                if pj.get("ret").and_then(|v| v.as_i64()) == Some(0) {
+                    if let Some(data) = pj.get("data").filter(|v| v.is_object()) {
+                        if let Some(arr) = data.get("list").and_then(|v| v.as_array()) {
+                            download_result = pj.clone();
+                            page_tracks = arr.clone();
+                        }
+                    }
+                }
+            }
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(_) => {}
+        }
+
+        if page_tracks.is_empty() {
+            self.helper.check_cancelled(cancel)?;
+            let mut show_headers = BTreeMap::new();
+            show_headers.insert(
+                "Referer".to_string(),
+                format!("https://www.ximalaya.com/album/{album_id}"),
+            );
+            show_headers.insert("xm-sign".to_string(), Self::get_xm_sign(None));
+            let show_url = format!(
+                "https://www.ximalaya.com/revision/play/v1/show?id={album_id}&num={page_num}&sort=0&size={ALBUM_PAGE_SIZE}&ptype=0"
+            );
+            match self
+                .helper
+                .get(
+                    ctx,
+                    &show_url,
+                    RequestPhase::Parse,
+                    Some(&show_headers),
+                    None,
+                    request_overrides,
+                    cancel,
+                )
+                .await
+            {
+                Ok(resp) => {
+                    let pj = resp2json(&resp.bytes().await?);
+                    if pj.get("ret").and_then(|v| v.as_i64()) == Some(200) {
+                        if let Some(data) = pj.get("data").filter(|v| v.is_object()) {
+                            if let Some(arr) =
+                                data.get("tracksAudioPlay").and_then(|v| v.as_array())
+                            {
+                                download_result = pj.clone();
+                                page_tracks = arr.clone();
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => {}
+            }
+        }
+
+        if page_tracks.is_empty() {
+            return Ok(None);
+        }
+
+        let mut unique_track_ids = HashSet::new();
+        let mut tracks = Vec::new();
+        for track in page_tracks {
+            if !track.is_object() {
+                continue;
+            }
+            let Some(tid) = json_as_string(track.get("trackId"))
+                .or_else(|| json_as_string(track.get("id")))
+            else {
+                continue;
+            };
+            if unique_track_ids.insert(tid) {
+                tracks.push(track);
+                if tracks.len() >= MAX_SEARCH_EPISODES_PER_ALBUM {
+                    break;
+                }
+            }
+        }
+        if tracks.is_empty() {
+            return Ok(None);
+        }
+
+        let adapter = Arc::new(XimalayaAdapter::new(Some(
+            &self
+                .allowed_search_types
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )));
+        let ctx_c = ctx.clone();
+        let ro_c = request_overrides.cloned();
+        let parent_folder_c = parent_folder.clone();
+
+        let resolved_eps = self
+            .helper
+            .resolve_items_concurrently(tracks, 5, cancel, move |track, cancel| {
+                let adapter = Arc::clone(&adapter);
+                let ctx = ctx_c.clone();
+                let ro = ro_c.clone();
+                let parent_folder = parent_folder_c.clone();
+                async move {
+                    let mut ep = adapter
+                        .parse_single_track_item(&ctx, &track, ro.as_ref(), &cancel)
+                        .await?;
+                    if BaseAdapterHelper::is_valid_song(&ep) {
+                        ep.parent_folder = Some(parent_folder);
+                        Ok(Some(ep))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            })
+            .await?;
+
+        let episodes: Vec<SongInfo> = resolved_eps.into_iter().flatten().collect();
+        if episodes.is_empty() {
+            return Ok(None);
+        }
+
+        let total_dur_s: u64 = episodes.iter().filter_map(|e| e.duration_s).sum();
+        let total_size_bytes: u64 = episodes.iter().filter_map(|e| e.file_size_bytes).sum();
+        let ep_count = episodes.len();
+
+        let song_info = SongInfo {
+            raw_data: json!({"search": album_doc, "download": [download_result], "lyric": {}}),
+            source: Some(self.metadata.source_id.clone()),
+            song_name: Some(parent_name),
+            singers: Some(parent_singers),
+            album: Some(format!("{ep_count} Episodes")),
+            duration_s: Some(total_dur_s),
+            duration: Some(seconds_to_hms(total_dur_s as f64)),
+            file_size_bytes: Some(total_size_bytes),
+            file_size: Some(byte2mb(total_size_bytes)),
+            identifier: Some(album_id),
+            cover_url: json_as_string(album_doc.get("cover_path")),
+            episodes: Some(episodes),
+            ..Default::default()
+        };
+
+        if BaseAdapterHelper::is_valid_song(&song_info) {
+            Ok(Some(song_info))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn parse_by_album(
@@ -616,214 +871,56 @@ impl XimalayaAdapter {
         page_size: usize,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
+        sub_prog: Option<&ProgressCallback>,
     ) -> Result<Vec<SongInfo>, AppError> {
-        let docs = search_results
+        let docs: Vec<Value> = search_results
             .get("docs")
             .and_then(|v| v.as_array())
-            .cloned()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|d| d.is_object() && json_as_string(d.get("id")).is_some())
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
-        let mut results = Vec::new();
-        for album_doc in docs {
-            self.helper.check_cancelled(cancel)?;
-            if !album_doc.is_object() {
-                continue;
-            }
-            let Some(album_id) = json_as_string(album_doc.get("id")) else {
-                continue;
-            };
 
-            let album_page_size = 50usize;
-            let total_tracks = json_as_f64(album_doc.get("tracks")).unwrap_or(0.0) as usize;
-            let mut num_pages = if total_tracks > 0 {
-                total_tracks.div_ceil(album_page_size).max(1)
-            } else {
-                1
-            };
-            let mut page_num = 1usize;
-            let mut tracks = Vec::new();
-            let mut unique_track_ids = HashSet::new();
-            let mut download_results = Vec::new();
+        let adapter = Arc::new(XimalayaAdapter::new(Some(
+            &self
+                .allowed_search_types
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )));
+        let ctx_c = ctx.clone();
+        let ro_c = request_overrides.cloned();
+        let concurrency = ctx
+            .config
+            .effective_threads(Some(&self.metadata.source_id))
+            .clamp(4, 6);
 
-            let parent_name = legalize_string(
-                json_as_string(album_doc.get("title"))
-                    .as_deref()
-                    .unwrap_or(""),
-                true,
-                255,
-                true,
-                "NULL",
-            );
-            let parent_singers = legalize_string(
-                json_as_string(album_doc.get("nickname"))
-                    .as_deref()
-                    .unwrap_or(""),
-                true,
-                255,
-                true,
-                "NULL",
-            );
-            let parent_folder = SongInfo::sanitize_component(
-                Some(&format!("{parent_name} - {parent_singers}")),
-                "episodes",
-            );
-
-            while page_num <= num_pages {
-                self.helper.check_cancelled(cancel)?;
-                let mut download_result = Value::Null;
-                let mut page_tracks: Vec<Value> = Vec::new();
-                let mut max_page_id = page_num;
-
-                let mut v1_headers = BTreeMap::new();
-                v1_headers.insert(
-                    "Referer".to_string(),
-                    format!("https://www.ximalaya.com/album/{album_id}"),
-                );
-                let v1_url = format!(
-                    "https://mobile.ximalaya.com/mobile/v1/album/track/?albumId={album_id}&pageSize={album_page_size}&pageId={page_num}"
-                );
-                match self
-                    .helper
-                    .get(
-                        ctx,
-                        &v1_url,
-                        RequestPhase::Parse,
-                        Some(&v1_headers),
-                        None,
-                        request_overrides,
-                        cancel,
-                    )
-                    .await
-                {
-                    Ok(resp) => {
-                        let pj = resp2json(&resp.bytes().await?);
-                        if pj.get("ret").and_then(|v| v.as_i64()) == Some(0) {
-                            if let Some(data) = pj.get("data").filter(|v| v.is_object()) {
-                                if let Some(arr) = data.get("list").and_then(|v| v.as_array()) {
-                                    download_result = pj.clone();
-                                    page_tracks = arr.clone();
-                                    if !page_tracks.is_empty() {
-                                        max_page_id = json_as_f64(data.get("maxPageId"))
-                                            .map(|v| v as usize)
-                                            .filter(|&v| v > 0)
-                                            .unwrap_or(page_num);
-                                    }
-                                }
-                            }
-                        }
+        let resolved = self
+            .helper
+            .resolve_items_concurrently_with_progress(
+                docs,
+                concurrency,
+                cancel,
+                sub_prog,
+                move |album_doc, cancel| {
+                    let adapter = Arc::clone(&adapter);
+                    let ctx = ctx_c.clone();
+                    let ro = ro_c.clone();
+                    async move {
+                        adapter
+                            .resolve_single_album_doc(&ctx, &album_doc, ro.as_ref(), &cancel)
+                            .await
                     }
-                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                    Err(_) => {}
-                }
+                },
+            )
+            .await?;
 
-                if page_tracks.is_empty() {
-                    self.helper.check_cancelled(cancel)?;
-                    let mut show_headers = BTreeMap::new();
-                    show_headers.insert(
-                        "Referer".to_string(),
-                        format!("https://www.ximalaya.com/album/{album_id}"),
-                    );
-                    show_headers.insert("xm-sign".to_string(), Self::get_xm_sign(None));
-                    let show_url = format!(
-                        "https://www.ximalaya.com/revision/play/v1/show?id={album_id}&num={page_num}&sort=0&size={album_page_size}&ptype=0"
-                    );
-                    match self
-                        .helper
-                        .get(
-                            ctx,
-                            &show_url,
-                            RequestPhase::Parse,
-                            Some(&show_headers),
-                            None,
-                            request_overrides,
-                            cancel,
-                        )
-                        .await
-                    {
-                        Ok(resp) => {
-                            let pj = resp2json(&resp.bytes().await?);
-                            if pj.get("ret").and_then(|v| v.as_i64()) == Some(200) {
-                                if let Some(data) = pj.get("data").filter(|v| v.is_object()) {
-                                    if let Some(arr) =
-                                        data.get("tracksAudioPlay").and_then(|v| v.as_array())
-                                    {
-                                        download_result = pj.clone();
-                                        page_tracks = arr.clone();
-                                        let has_more = data
-                                            .get("hasMore")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false);
-                                        max_page_id = if has_more { page_num + 1 } else { page_num };
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                        Err(_) => {}
-                    }
-                }
-
-                if page_tracks.is_empty() {
-                    break;
-                }
-                download_results.push(download_result);
-                for track in page_tracks {
-                    if !track.is_object() {
-                        continue;
-                    }
-                    let Some(tid) = json_as_string(track.get("trackId"))
-                        .or_else(|| json_as_string(track.get("id")))
-                    else {
-                        continue;
-                    };
-                    if unique_track_ids.insert(tid) {
-                        tracks.push(track);
-                    }
-                }
-                num_pages = num_pages.max(max_page_id);
-                page_num += 1;
-            }
-
-            let mut episodes = Vec::new();
-            for track in tracks {
-                self.helper.check_cancelled(cancel)?;
-                let mut ep = self
-                    .parse_single_track_item(ctx, &track, request_overrides, cancel)
-                    .await?;
-                if BaseAdapterHelper::is_valid_song(&ep) {
-                    ep.parent_folder = Some(parent_folder.clone());
-                    episodes.push(ep);
-                }
-            }
-            if episodes.is_empty() {
-                continue;
-            }
-
-            let total_dur_s: u64 = episodes.iter().filter_map(|e| e.duration_s).sum();
-            let total_size_bytes: u64 = episodes.iter().filter_map(|e| e.file_size_bytes).sum();
-            let ep_count = episodes.len();
-
-            let song_info = SongInfo {
-                raw_data: json!({"search": album_doc, "download": download_results, "lyric": {}}),
-                source: Some(self.metadata.source_id.clone()),
-                song_name: Some(parent_name),
-                singers: Some(parent_singers),
-                album: Some(format!("{ep_count} Episodes")),
-                duration_s: Some(total_dur_s),
-                duration: Some(seconds_to_hms(total_dur_s as f64)),
-                file_size_bytes: Some(total_size_bytes),
-                file_size: Some(byte2mb(total_size_bytes)),
-                identifier: Some(album_id),
-                cover_url: json_as_string(album_doc.get("cover_path")),
-                episodes: Some(episodes),
-                ..Default::default()
-            };
-
-            if BaseAdapterHelper::is_valid_song(&song_info) {
-                results.push(song_info);
-            }
-            if ctx.config.strict_limit_search_size_per_page && results.len() >= page_size {
-                break;
-            }
+        let mut results: Vec<SongInfo> = resolved.into_iter().flatten().collect();
+        if ctx.config.strict_limit_search_size_per_page && results.len() > page_size {
+            results.truncate(page_size);
         }
         Ok(results)
     }
@@ -849,14 +946,14 @@ impl SourceAdapter for XimalayaAdapter {
         let allowed_types: Vec<String> = self.allowed_search_types.clone();
 
         self.helper
-            .run_paginated_search(
+            .run_paginated_search_with_progress(
                 ctx,
                 keyword,
                 &opts,
                 &cancel,
                 on_progress.as_ref(),
                 urls,
-                move |ctx, _kw, search_url, page_size, req_ov, cancel| {
+                move |ctx, _kw, search_url, page_size, req_ov, cancel, sub_prog| {
                     let helper = helper.clone();
                     let allowed_types = allowed_types.clone();
                     async move {
@@ -902,6 +999,7 @@ impl SourceAdapter for XimalayaAdapter {
                                     page_size,
                                     req_ov.as_ref(),
                                     &cancel,
+                                    sub_prog.as_ref(),
                                 )
                                 .await
                         } else {
@@ -912,6 +1010,7 @@ impl SourceAdapter for XimalayaAdapter {
                                     page_size,
                                     req_ov.as_ref(),
                                     &cancel,
+                                    sub_prog.as_ref(),
                                 )
                                 .await
                         }

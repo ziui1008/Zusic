@@ -621,6 +621,14 @@ impl ZusicAppService {
             request_id: op_id.clone(),
             playlist_url: playlist_url.to_string(),
         });
+        self.event_bus.publish(AppEvent::PlaylistProgress {
+            timestamp: now_epoch_seconds(),
+            request_id: op_id.clone(),
+            source: String::new(),
+            completed: 0,
+            total: 0,
+            message: "正在识别歌单链接...".to_string(),
+        });
 
         let cfg = self.config();
         let event_bus = Arc::clone(&self.event_bus);
@@ -944,6 +952,14 @@ impl ZusicAppService {
                 .insert(op_id.clone(), cancel_token.clone());
         }
 
+        self.event_bus.publish(AppEvent::EnvCheckProgress {
+            timestamp: now_epoch_seconds(),
+            stage: "init".to_string(),
+            completed: 1,
+            total: 3,
+            message: "正在检测原生运行环境与目录...".to_string(),
+        });
+
         let cfg = self.config();
         let work_dir = PathBuf::from(cfg.work_dir);
         let config_path = self.config_path.clone();
@@ -954,6 +970,16 @@ impl ZusicAppService {
         let op_id_task = op_id.clone();
 
         let jh = self.runtime_handle.spawn(async move {
+            if !cancel_token.is_cancelled() {
+                event_bus.publish(AppEvent::EnvCheckProgress {
+                    timestamp: now_epoch_seconds(),
+                    stage: "ffmpeg".to_string(),
+                    completed: 2,
+                    total: 3,
+                    message: "正在检测 FFmpeg 组件...".to_string(),
+                });
+            }
+
             let report_res = tokio::task::spawn_blocking(move || {
                 check_environment_with_options(
                     &work_dir,
@@ -971,13 +997,47 @@ impl ZusicAppService {
             }
 
             if cancel_token.is_cancelled() {
-                return;
-            }
-            if let Ok(report) = report_res {
+                event_bus.publish(AppEvent::EnvCheckProgress {
+                    timestamp: now_epoch_seconds(),
+                    stage: "done".to_string(),
+                    completed: 3,
+                    total: 3,
+                    message: "环境检测已取消".to_string(),
+                });
                 event_bus.publish(AppEvent::EnvCheckCompleted {
                     timestamp: now_epoch_seconds(),
-                    report,
+                    report: zusic_core::EnvironmentReport::default(),
                 });
+                return;
+            }
+            match report_res {
+                Ok(report) => {
+                    event_bus.publish(AppEvent::EnvCheckProgress {
+                        timestamp: now_epoch_seconds(),
+                        stage: "done".to_string(),
+                        completed: 3,
+                        total: 3,
+                        message: "环境检测完成".to_string(),
+                    });
+                    event_bus.publish(AppEvent::EnvCheckCompleted {
+                        timestamp: now_epoch_seconds(),
+                        report,
+                    });
+                }
+                Err(join_err) => {
+                    tracing::warn!("Environment check task failed: {}", join_err);
+                    event_bus.publish(AppEvent::EnvCheckProgress {
+                        timestamp: now_epoch_seconds(),
+                        stage: "done".to_string(),
+                        completed: 3,
+                        total: 3,
+                        message: "环境检测异常结束".to_string(),
+                    });
+                    event_bus.publish(AppEvent::EnvCheckCompleted {
+                        timestamp: now_epoch_seconds(),
+                        report: zusic_core::EnvironmentReport::default(),
+                    });
+                }
             }
         });
 
@@ -1209,9 +1269,15 @@ async fn run_search_internal(
         return (all_results, errors);
     }
 
-    let max_workers = cfg.default_threads.min(target_sources.len()).max(1);
+    let timeout_s = if cfg.source_search_timeout_s.is_finite() {
+        cfg.source_search_timeout_s.clamp(2.0, 120.0)
+    } else {
+        15.0
+    };
+    let max_workers = cfg.default_threads.max(target_sources.len()).clamp(1, 12);
     let sem = Arc::new(Semaphore::new(max_workers));
-    let mut join_set: JoinSet<(usize, String, Result<Vec<SongInfo>, AppError>)> = JoinSet::new();
+    let mut join_set: JoinSet<(usize, String, Result<Vec<SongInfo>, AppError>, bool, u64)> =
+        JoinSet::new();
 
     for (idx, sid) in target_sources.iter().enumerate() {
         let sem_clone = Arc::clone(&sem);
@@ -1234,7 +1300,12 @@ async fn run_search_internal(
                     return (
                         idx,
                         sid_owned.clone(),
-                        Err(AppError::cancelled("Search semaphore closed", Some(&sid_owned))),
+                        Err(AppError::cancelled(
+                            "Search semaphore closed",
+                            Some(&sid_owned),
+                        )),
+                        false,
+                        0,
                     );
                 }
             };
@@ -1243,11 +1314,22 @@ async fn run_search_internal(
                     idx,
                     sid_owned.clone(),
                     Err(AppError::cancelled("Search cancelled.", Some(&sid_owned))),
+                    false,
+                    0,
                 );
             }
+            let source_started = std::time::Instant::now();
             let adapter = match reg_clone.create(&sid_owned) {
                 Ok(a) => a,
-                Err(e) => return (idx, sid_owned, Err(e)),
+                Err(e) => {
+                    return (
+                        idx,
+                        sid_owned,
+                        Err(e),
+                        false,
+                        source_started.elapsed().as_millis() as u64,
+                    );
+                }
             };
             let ctx = AdapterContext::new(cfg_clone, http_clone, probe_clone);
             let opts = SearchOptions {
@@ -1270,14 +1352,53 @@ async fn run_search_internal(
                 None
             };
 
-            let res = adapter
-                .search(&ctx, &kw_owned, opts, cancel_clone, on_progress)
-                .await;
-            (idx, sid_owned, res)
+            let source_cancel = cancel_clone.child_token();
+            let timeout_dur = Duration::from_secs_f64(timeout_s);
+            match tokio::time::timeout(
+                timeout_dur,
+                adapter.search(&ctx, &kw_owned, opts, source_cancel.clone(), on_progress),
+            )
+            .await
+            {
+                Ok(res) => (
+                    idx,
+                    sid_owned,
+                    res,
+                    false,
+                    source_started.elapsed().as_millis() as u64,
+                ),
+                Err(_) => {
+                    source_cancel.cancel();
+                    let elapsed_ms = source_started.elapsed().as_millis() as u64;
+                    if cancel_clone.is_cancelled() {
+                        (
+                            idx,
+                            sid_owned.clone(),
+                            Err(AppError::cancelled("Search cancelled.", Some(&sid_owned))),
+                            false,
+                            elapsed_ms,
+                        )
+                    } else {
+                        (
+                            idx,
+                            sid_owned.clone(),
+                            Err(AppError::with_source(
+                                ErrorCode::NetworkError,
+                                format!("请求超时 (>{timeout_s:.0}s)"),
+                                Some(&sid_owned),
+                            )),
+                            true,
+                            elapsed_ms,
+                        )
+                    }
+                }
+            }
         });
     }
 
-    let mut per_source_results: Vec<Vec<SongInfo>> = vec![Vec::new(); target_sources.len()];
+    let total_sources = target_sources.len();
+    let mut completed_sources = 0usize;
+    let mut per_source_results: Vec<Vec<SongInfo>> = vec![Vec::new(); total_sources];
 
     loop {
         if cancel.is_cancelled() {
@@ -1292,23 +1413,76 @@ async fn run_search_internal(
             joined = join_set.join_next() => {
                 match joined {
                     None => break,
-                    Some(Ok((idx, sid, Ok(songs)))) => {
-                        per_source_results[idx] = songs;
-                        let _ = sid;
+                    Some(Ok((idx, sid, Ok(songs), _timed_out, elapsed_ms))) => {
+                        if cancel.is_cancelled() {
+                            join_set.abort_all();
+                            break;
+                        }
+                        completed_sources += 1;
+                        per_source_results[idx] = songs.clone();
+                        if emit_events {
+                            event_bus.publish(AppEvent::SearchSourceCompleted {
+                                timestamp: now_epoch_seconds(),
+                                search_id: op_id.to_string(),
+                                source: sid,
+                                results: songs,
+                                error: None,
+                                timed_out: false,
+                                completed_sources,
+                                total_sources,
+                                elapsed_ms,
+                            });
+                            event_bus.publish(AppEvent::SearchProgress {
+                                timestamp: now_epoch_seconds(),
+                                search_id: op_id.to_string(),
+                                source: String::new(),
+                                completed: completed_sources,
+                                total: total_sources,
+                                message: format!("已完成 {completed_sources}/{total_sources} 个音源"),
+                            });
+                        }
                     }
-                    Some(Ok((_idx, sid, Err(err)))) => {
-                        if err.code == ErrorCode::Cancelled {
+                    Some(Ok((_idx, sid, Err(err), timed_out, elapsed_ms))) => {
+                        if cancel.is_cancelled() {
+                            join_set.abort_all();
+                            break;
+                        }
+                        if !timed_out && err.code == ErrorCode::Cancelled {
                             continue;
                         }
-                        let msg = err.to_string();
+                        completed_sources += 1;
+                        let msg = if timed_out {
+                            format!("请求超时 (>{timeout_s:.0}s)")
+                        } else {
+                            err.to_string()
+                        };
                         errors.insert(sid.clone(), msg.clone());
                         if emit_events {
                             event_bus.publish(AppEvent::SearchFailed {
                                 timestamp: now_epoch_seconds(),
                                 search_id: op_id.to_string(),
-                                source: sid,
-                                error_message: msg,
+                                source: sid.clone(),
+                                error_message: msg.clone(),
                                 error_code: err.code.as_str().to_string(),
+                            });
+                            event_bus.publish(AppEvent::SearchSourceCompleted {
+                                timestamp: now_epoch_seconds(),
+                                search_id: op_id.to_string(),
+                                source: sid,
+                                results: Vec::new(),
+                                error: Some(msg),
+                                timed_out,
+                                completed_sources,
+                                total_sources,
+                                elapsed_ms,
+                            });
+                            event_bus.publish(AppEvent::SearchProgress {
+                                timestamp: now_epoch_seconds(),
+                                search_id: op_id.to_string(),
+                                source: String::new(),
+                                completed: completed_sources,
+                                total: total_sources,
+                                message: format!("已完成 {completed_sources}/{total_sources} 个音源"),
                             });
                         }
                     }

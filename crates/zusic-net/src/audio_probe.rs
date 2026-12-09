@@ -276,6 +276,12 @@ impl AudioProbe {
             }
         }
 
+        let (probe_connect_cap, probe_read_cap) = if phase != RequestPhase::Download {
+            (Some(3.0), Some(5.0))
+        } else {
+            (None, None)
+        };
+
         // 1) HEAD probe
         let head_opts = HttpRequestOptions {
             source_id: source_id.map(str::to_string),
@@ -286,6 +292,8 @@ impl AudioProbe {
             allow_redirects: true,
             raise_for_status: false,
             max_retries: Some(1),
+            timeout_connect_s: probe_connect_cap,
+            timeout_read_s: probe_read_cap,
             ..Default::default()
         };
 
@@ -354,6 +362,8 @@ impl AudioProbe {
             stream: true,
             raise_for_status: false,
             max_retries: Some(1),
+            timeout_connect_s: probe_connect_cap,
+            timeout_read_s: probe_read_cap,
             ..Default::default()
         };
 

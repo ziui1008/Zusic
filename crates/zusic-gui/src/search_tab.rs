@@ -1,13 +1,16 @@
 //! Search Results tab with 10-column checkable table, 180x180 cover inspector + 64-entry LRU, and episode/detail triggers.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use egui_extras::{Column, TableBuilder};
 use zusic_app::ZusicAppService;
 use zusic_core::{AppError, DownloadTask, SongInfo};
 
 use crate::dialogs::format_song_size;
-use crate::theme::{source_display_name_zh, Palette};
+use crate::theme::{
+    glass_card_frame, glass_pill_badge, glass_progress_bar, glass_toolbar_frame,
+    source_display_name_zh, Palette,
+};
 
 pub const MAX_COVER_CACHE: usize = 64;
 pub const COVER_BOX_SIZE: [f32; 2] = [180.0, 180.0];
@@ -110,6 +113,123 @@ pub fn source_display_name(service: &ZusicAppService, source_id: Option<&str>) -
     source_display_name_zh(sid, sid).to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceSearchStatus {
+    Pending,
+    Running { completed: usize, total: usize },
+    Done { count: usize, elapsed_ms: u64 },
+    Failed(String),
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchProgressState {
+    pub active: bool,
+    pub search_id: Option<String>,
+    pub keyword: String,
+    pub total_sources: usize,
+    pub completed_sources: usize,
+    pub had_streaming_results: bool,
+    pub source_states: BTreeMap<String, SourceSearchStatus>,
+}
+
+impl SearchProgressState {
+    pub fn begin(&mut self, search_id: &str, keyword: &str, sources: &[String]) {
+        self.active = true;
+        self.search_id = Some(search_id.to_string());
+        self.keyword = keyword.to_string();
+        self.total_sources = sources.len();
+        self.completed_sources = 0;
+        self.had_streaming_results = false;
+        self.source_states = sources
+            .iter()
+            .map(|s| (s.clone(), SourceSearchStatus::Pending))
+            .collect();
+    }
+
+    pub fn update_source_progress(&mut self, source: &str, completed: usize, total: usize) {
+        if source.trim().is_empty() {
+            return;
+        }
+        let entry = self
+            .source_states
+            .entry(source.to_string())
+            .or_insert(SourceSearchStatus::Pending);
+        if matches!(
+            entry,
+            SourceSearchStatus::Pending | SourceSearchStatus::Running { .. }
+        ) {
+            *entry = SourceSearchStatus::Running { completed, total };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_source_completed(
+        &mut self,
+        source: &str,
+        count: usize,
+        error: Option<&str>,
+        timed_out: bool,
+        completed_sources: usize,
+        total_sources: usize,
+        elapsed_ms: u64,
+    ) {
+        self.completed_sources = completed_sources;
+        self.total_sources = self.total_sources.max(total_sources);
+        if !source.trim().is_empty() {
+            let status = if timed_out {
+                SourceSearchStatus::TimedOut
+            } else if let Some(err) = error {
+                SourceSearchStatus::Failed(err.to_string())
+            } else {
+                SourceSearchStatus::Done { count, elapsed_ms }
+            };
+            self.source_states.insert(source.to_string(), status);
+        }
+    }
+
+    pub fn finish(&mut self, _cancelled: bool) {
+        self.active = false;
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.source_states.is_empty() {
+            if self.total_sources == 0 {
+                return 0.0;
+            }
+            return (self.completed_sources as f32 / self.total_sources as f32).clamp(0.0, 1.0);
+        }
+        let sum: f32 = self
+            .source_states
+            .values()
+            .map(|st| match st {
+                SourceSearchStatus::Pending => 0.0,
+                SourceSearchStatus::Running { completed, total } => {
+                    (*completed as f32 / (*total).max(1) as f32).clamp(0.0, 0.99)
+                }
+                SourceSearchStatus::Done { .. }
+                | SourceSearchStatus::Failed(_)
+                | SourceSearchStatus::TimedOut => 1.0,
+            })
+            .sum();
+        (sum / self.source_states.len() as f32).clamp(0.0, 1.0)
+    }
+}
+
+fn song_identity_key(song: &SongInfo) -> (String, String, String) {
+    let src = song.source.as_deref().unwrap_or("").trim().to_string();
+    let id = song.identifier.as_deref().unwrap_or("").trim();
+    if !id.is_empty() {
+        (src, id.to_string(), String::new())
+    } else {
+        (
+            src,
+            song.song_name.as_deref().unwrap_or("").trim().to_string(),
+            song.singers.as_deref().unwrap_or("").trim().to_string(),
+        )
+    }
+}
+
 pub struct SearchTab {
     pub songs: Vec<SongInfo>,
     pub checked: Vec<bool>,
@@ -118,6 +238,7 @@ pub struct SearchTab {
     pub active_cover_id: Option<String>,
     pub cover_cache: CoverLruCache,
     pub cover_display: CoverDisplayState,
+    pub progress: SearchProgressState,
     cover_textures: HashMap<String, egui::TextureHandle>,
 }
 
@@ -137,7 +258,65 @@ impl SearchTab {
             active_cover_id: None,
             cover_cache: CoverLruCache::new(MAX_COVER_CACHE),
             cover_display: CoverDisplayState::Empty,
+            progress: SearchProgressState::default(),
             cover_textures: HashMap::new(),
+        }
+    }
+
+    pub fn begin_new_search(&mut self, search_id: &str, keyword: &str, sources: &[String]) {
+        self.songs.clear();
+        self.checked.clear();
+        self.focused_index = None;
+        self.current_keyword = keyword.to_string();
+        self.active_cover_id = None;
+        self.cover_cache.clear();
+        self.cover_textures.clear();
+        self.cover_display = CoverDisplayState::Empty;
+        self.progress.begin(search_id, keyword, sources);
+    }
+
+    pub fn append_source_results(&mut self, results: Vec<SongInfo>) {
+        if results.is_empty() {
+            return;
+        }
+        let added = results.len();
+        self.songs.extend(results);
+        self.checked.extend(std::iter::repeat_n(false, added));
+    }
+
+    pub fn reconcile_results(&mut self, results: Vec<SongInfo>, keyword: String) {
+        let mut checked_map: HashMap<(String, String, String), VecDeque<bool>> = HashMap::new();
+        for (idx, song) in self.songs.iter().enumerate() {
+            let key = song_identity_key(song);
+            let flag = self.checked.get(idx).copied().unwrap_or(false);
+            checked_map.entry(key).or_default().push_back(flag);
+        }
+
+        let focused_key = self
+            .focused_index
+            .and_then(|idx| self.songs.get(idx))
+            .map(song_identity_key);
+
+        self.songs = results;
+        self.current_keyword = keyword;
+        self.checked = self
+            .songs
+            .iter()
+            .map(|song| {
+                let key = song_identity_key(song);
+                checked_map
+                    .get_mut(&key)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        self.focused_index = focused_key
+            .and_then(|fk| self.songs.iter().position(|s| song_identity_key(s) == fk));
+
+        if self.focused_index.is_none() {
+            self.active_cover_id = None;
+            self.cover_display = CoverDisplayState::Empty;
         }
     }
 
@@ -317,83 +496,145 @@ impl SearchTab {
         let mut action = SearchTabAction::None;
 
         // Toolbar
-        egui::Frame::NONE
-            .fill(Palette::SURFACE_ALT)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .corner_radius(4.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("全选").clicked() {
-                        self.select_all();
-                    }
-                    if ui.button("反选").clicked() {
-                        self.invert_selection();
-                    }
-                    if ui.button("清空").clicked() {
-                        self.clear_selection();
-                    }
+        glass_toolbar_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("全选").clicked() {
+                    self.select_all();
+                }
+                if ui.button("反选").clicked() {
+                    self.invert_selection();
+                }
+                if ui.button("清空").clicked() {
+                    self.clear_selection();
+                }
 
-                    ui.separator();
+                ui.separator();
 
-                    let has_focused = self.focused_song().is_some();
-                    let has_episodes = self
-                        .focused_song()
-                        .and_then(|s| s.episodes.as_ref())
-                        .is_some_and(|eps| !eps.is_empty());
+                let has_focused = self.focused_song().is_some();
+                let has_episodes = self
+                    .focused_song()
+                    .and_then(|s| s.episodes.as_ref())
+                    .is_some_and(|eps| !eps.is_empty());
 
-                    if ui
-                        .add_enabled(has_episodes, egui::Button::new("展开剧集..."))
-                        .clicked()
-                    {
-                        if let Some(song) = self.focused_song().cloned() {
-                            action = SearchTabAction::OpenEpisodePicker(song);
-                        }
+                if ui
+                    .add_enabled(has_episodes, egui::Button::new("展开剧集..."))
+                    .clicked()
+                {
+                    if let Some(song) = self.focused_song().cloned() {
+                        action = SearchTabAction::OpenEpisodePicker(song);
                     }
+                }
 
-                    if ui
-                        .add_enabled(has_focused, egui::Button::new("详情..."))
-                        .clicked()
-                    {
-                        if let Some(song) = self.focused_song().cloned() {
-                            action = SearchTabAction::OpenTrackDetail(song);
-                        }
+                if ui
+                    .add_enabled(has_focused, egui::Button::new("详情..."))
+                    .clicked()
+                {
+                    if let Some(song) = self.focused_song().cloned() {
+                        action = SearchTabAction::OpenTrackDetail(song);
                     }
+                }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dl_btn = egui::Button::new(
-                            egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT),
-                        )
-                        .fill(Palette::ACCENT);
-                        if ui.add(dl_btn).clicked() {
-                            match self.enqueue_selected(service) {
-                                Ok(tasks) if !tasks.is_empty() => {
-                                    action = SearchTabAction::TasksEnqueued(tasks);
-                                }
-                                Ok(_) => {
-                                    action = SearchTabAction::Status(
-                                        "请先勾选或选中需要下载的曲目。".to_string(),
-                                    );
-                                }
-                                Err(err) => {
-                                    action = SearchTabAction::Status(format!(
-                                        "加入下载队列失败: {err}"
-                                    ));
-                                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let dl_btn = egui::Button::new(
+                        egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT),
+                    )
+                    .fill(Palette::ACCENT);
+                    if ui.add(dl_btn).clicked() {
+                        match self.enqueue_selected(service) {
+                            Ok(tasks) if !tasks.is_empty() => {
+                                action = SearchTabAction::TasksEnqueued(tasks);
+                            }
+                            Ok(_) => {
+                                action = SearchTabAction::Status(
+                                    "请先勾选或选中需要下载的曲目。".to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                action = SearchTabAction::Status(format!(
+                                    "加入下载队列失败: {err}"
+                                ));
                             }
                         }
+                    }
 
-                        ui.add_space(8.0);
-                        ui.colored_label(
-                            Palette::TEXT_SECONDARY,
-                            format!(
-                                "共 {} 条结果 | 已选 {} 项",
-                                self.songs.len(),
-                                self.selected_count()
-                            ),
-                        );
-                    });
+                    ui.add_space(8.0);
+                    ui.colored_label(
+                        Palette::TEXT_SECONDARY,
+                        format!(
+                            "共 {} 条结果 | 已选 {} 项",
+                            self.songs.len(),
+                            self.selected_count()
+                        ),
+                    );
                 });
             });
+        });
+
+        // Compact Search Progress Strip (visible during active search or after streaming search)
+        if self.progress.active || !self.progress.source_states.is_empty() {
+            ui.add_space(6.0);
+            glass_toolbar_frame().show(ui, |ui| {
+                let frac = self.progress.fraction();
+                let bar_text = if self.progress.active {
+                    format!(
+                        "正在搜索 ({}/{} 音源完成 · 已找到 {} 首)",
+                        self.progress.completed_sources,
+                        self.progress.total_sources.max(1),
+                        self.songs.len()
+                    )
+                } else {
+                    format!(
+                        "搜索完成 ({}/{} 音源 · 共 {} 首结果)",
+                        self.progress.completed_sources,
+                        self.progress.total_sources.max(1),
+                        self.songs.len()
+                    )
+                };
+                let bar_w = ui.available_width().max(180.0);
+                glass_progress_bar(ui, frac, &bar_text, bar_w, 18.0);
+
+                if !self.progress.source_states.is_empty() {
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        for (sid, status) in &self.progress.source_states {
+                            let src_name = source_display_name_zh(sid, sid);
+                            let (badge_text, fg, bg) = match status {
+                                SourceSearchStatus::Pending => (
+                                    format!("{src_name} 待命"),
+                                    Palette::TEXT_SECONDARY,
+                                    Palette::GLASS_SUBTLE,
+                                ),
+                                SourceSearchStatus::Running { completed, total } => {
+                                    let txt = if *total > 0 {
+                                        format!("{src_name} ⏳ {completed}/{total}")
+                                    } else {
+                                        format!("{src_name} ⏳")
+                                    };
+                                    (txt, Palette::ACCENT, Palette::ACCENT_SOFT)
+                                }
+                                SourceSearchStatus::Done { count, .. } => (
+                                    format!("{src_name} ✓ {count}"),
+                                    Palette::SUCCESS,
+                                    Palette::SUCCESS_SOFT,
+                                ),
+                                SourceSearchStatus::Failed(_) => (
+                                    format!("{src_name} ✗"),
+                                    Palette::DANGER,
+                                    Palette::DANGER_SOFT,
+                                ),
+                                SourceSearchStatus::TimedOut => (
+                                    format!("{src_name} ⏱"),
+                                    Palette::WARNING,
+                                    Palette::WARNING_SOFT,
+                                ),
+                            };
+                            glass_pill_badge(ui, &badge_text, fg, bg);
+                        }
+                    });
+                }
+            });
+        }
 
         ui.add_space(6.0);
 
@@ -412,15 +653,15 @@ impl SearchTab {
                 egui::vec2(table_w, content_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    egui::Frame::group(ui.style())
-                        .fill(Palette::SURFACE)
+                    glass_card_frame()
+                        .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
-                            ui.set_min_height(content_h - 8.0);
+                            ui.set_min_height(content_h - 16.0);
                             TableBuilder::new(ui)
                                 .striped(true)
                                 .resizable(true)
                                 .sense(egui::Sense::click())
-                                .max_scroll_height(content_h - 16.0)
+                                .max_scroll_height(content_h - 24.0)
                                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                                 .column(Column::initial(40.0).at_least(32.0)) // Pick
                                 .column(Column::initial(36.0).at_least(28.0)) // #
@@ -524,19 +765,19 @@ impl SearchTab {
                 egui::vec2(inspector_w, content_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    egui::Frame::group(ui.style())
-                        .fill(Palette::SURFACE)
-                        .inner_margin(8.0)
+                    glass_card_frame()
+                        .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
-                            ui.set_min_height(content_h - 8.0);
+                            ui.set_min_height(content_h - 16.0);
                             ui.strong("曲目预览");
                             ui.separator();
 
                             // 180x180 cover box
                             ui.vertical_centered(|ui| {
                                 egui::Frame::NONE
-                                    .fill(Palette::SURFACE_ALT)
-                                    .stroke(egui::Stroke::new(1.0_f32, Palette::BORDER))
+                                    .fill(Palette::GLASS_SUBTLE)
+                                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                                    .corner_radius(egui::CornerRadius::same(10))
                                     .inner_margin(4.0)
                                     .show(ui, |ui| {
                                         ui.set_min_size(egui::vec2(

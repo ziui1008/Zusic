@@ -576,10 +576,6 @@ impl QQCryptoUtils {
         headers.insert("timestamp".to_string(), ts_str.clone());
         headers.insert("Content-Type".to_string(), "application/json".to_string());
 
-        let mut req_ov = request_overrides.cloned().unwrap_or_default();
-        req_ov.timeout_connect_s = Some(eff_timeout);
-        req_ov.timeout_read_s = Some(eff_timeout);
-
         let body = serde_json::to_vec(&json!({
             "app": 0,
             "os": 1,
@@ -601,9 +597,11 @@ impl QQCryptoUtils {
                     source_id: Some("QQMusicClient".to_string()),
                     phase: RequestPhase::Parse,
                     base_headers: headers,
-                    request_overrides: Some(req_ov),
+                    request_overrides: request_overrides.cloned(),
                     body: Some(body),
                     max_retries: Some(1),
+                    timeout_connect_s: Some(eff_timeout.min(3.0)),
+                    timeout_read_s: Some(eff_timeout.min(5.0)),
                     ..Default::default()
                 },
                 cancel.clone(),

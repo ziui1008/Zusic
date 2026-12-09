@@ -2381,3 +2381,335 @@ async fn test_empty_keyword_and_shared_third_party_helpers() {
     assert_eq!(jb_song.ext.as_deref(), Some("mp3"));
     assert_eq!(jb_song.lyric.as_deref(), Some("[00:01.00]JB LRC"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_resolve_items_concurrently_order_concurrency_cancel_and_error_skip() {
+    let helper = BaseAdapterHelper::new("TestSource");
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    let items: Vec<usize> = (0..6).collect();
+    let active_c = Arc::clone(&active);
+    let peak_c = Arc::clone(&peak);
+    let cancel = CancellationToken::new();
+
+    let resolved = helper
+        .resolve_items_concurrently(items, 2, &cancel, move |idx, _tok| {
+            let active = Arc::clone(&active_c);
+            let peak = Arc::clone(&peak_c);
+            async move {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                let sleep_ms = if idx == 0 { 40 } else { 5 };
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                if idx == 2 {
+                    return Err(AppError::new(ErrorCode::ParseFailed, "non-fatal item fail"));
+                }
+                Ok(idx * 10)
+            }
+        })
+        .await
+        .unwrap();
+
+    assert!(peak.load(Ordering::SeqCst) <= 2);
+    // Preserves input order despite item 0 sleeping longer, and skips failing item 2
+    assert_eq!(resolved, vec![0, 10, 30, 40, 50]);
+
+    // Immediate cancellation propagation
+    let cancel2 = CancellationToken::new();
+    let cancel2_trigger = cancel2.clone();
+    let res_cancel = helper
+        .resolve_items_concurrently(vec![1usize, 2, 3, 4], 2, &cancel2, move |idx, tok| {
+            let trig = cancel2_trigger.clone();
+            async move {
+                if idx == 1 {
+                    trig.cancel();
+                }
+                tokio::select! {
+                    _ = tok.cancelled() => Err(AppError::cancelled("cancelled", None)),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => Ok(idx),
+                }
+            }
+        })
+        .await;
+    assert_eq!(res_cancel.unwrap_err().code, ErrorCode::Cancelled);
+}
+
+#[tokio::test]
+async fn test_third_party_circuit_breaker_no_false_positive_and_all_open_fallback() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+
+    let (ctx, _transport) = make_ctx(AppConfig::default(), move |req| {
+        let idx = calls_c.fetch_add(1, Ordering::SeqCst);
+        if req.url.contains("api.baka.plus") {
+            return Ok(TransportResponse::from_bytes(
+                200,
+                "https://cdn.test/baka.mp3",
+                BTreeMap::new(),
+                Vec::new(),
+            ));
+        }
+        if req.url.contains("cdn.test/baka.mp3") {
+            return Ok(audio_head_resp(&req.url, "audio/mpeg", 3_145_728));
+        }
+        if req.url.contains("fail.test") {
+            return Err(AppError::new(ErrorCode::NetworkError, "HTTP 502 Bad Gateway"));
+        }
+        let _ = idx;
+        Ok(json_resp(&req.url, json!({})))
+    });
+
+    // 1. Valid 200 Ok(None) / NoHit never trips circuit
+    for _ in 0..5 {
+        let out = crate::third_party::run_endpoint_attempt(
+            &ctx,
+            "netease:tmetu",
+            false,
+            |v: &Option<String>| v.is_some(),
+            || async { Ok(None::<String>) },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, crate::third_party::EndpointAttempt::NoHit(None)));
+    }
+    assert!(!ctx.http_client.health_tracker().is_circuit_open("netease:tmetu"));
+
+    // 2. 2 consecutive endpoint errors trip circuit -> 3rd attempt skips without calling op
+    for _ in 0..2 {
+        let out = crate::third_party::run_endpoint_attempt(
+            &ctx,
+            "netease:tmetu",
+            false,
+            |v: &Option<String>| v.is_some(),
+            || async { Err::<Option<String>, _>(AppError::new(ErrorCode::NetworkError, "HTTP 503")) },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, crate::third_party::EndpointAttempt::Failed));
+    }
+    assert!(ctx.http_client.health_tracker().is_circuit_open("netease:tmetu"));
+    let skipped = crate::third_party::run_endpoint_attempt(
+        &ctx,
+        "netease:tmetu",
+        false,
+        |v: &Option<String>| v.is_some(),
+        || async { panic!("circuit-open endpoint must be skipped in 0ms") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(skipped, crate::third_party::EndpointAttempt::Skipped));
+
+    // 3. All-open fallback guard in KugouAdapter::parse_with_third_party_apis
+    let tracker = ctx.http_client.health_tracker();
+    for key in [
+        "kugou:baka",
+        "third_party:qqovo",
+        "third_party:lzmhhh",
+        "kugou:jbsou",
+        "kugou:317ak",
+        "third_party:chksz",
+        "kugou:cocodownloader",
+        "kugou:haitangw",
+    ] {
+        tracker.record_failure(key);
+        tracker.record_failure(key);
+        assert!(tracker.is_circuit_open(key));
+    }
+
+    let kg = KugouAdapter::new();
+    let song = kg
+        .parse_with_third_party_apis(
+            &ctx,
+            &json!({"FileHash": "HASH_ALL_OPEN", "SongName": "Fallback", "Duration": 180}),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(song.with_valid_download_url());
+    assert_eq!(song.download_url.as_deref(), Some("https://cdn.test/baka.mp3"));
+    assert!(!tracker.is_circuit_open("kugou:baka"));
+}
+
+#[tokio::test]
+async fn test_ximalaya_20_episode_cap_and_bilibili_bounded_pages_no_stale_cookies() {
+    // Part 1: Ximalaya caps search-time album episode resolution at 20 on page 1
+    let ximalaya_album_pages = Arc::new(AtomicUsize::new(0));
+    let xm_pages_c = Arc::clone(&ximalaya_album_pages);
+    let mut xm_cfg = AppConfig::default();
+    xm_cfg.source_overrides.insert(
+        "XimalayaMusicClient".to_string(),
+        SourceOverrideConfig {
+            parse_cookies: CookieInput::Map(BTreeMap::from([(
+                "_xmLog".to_string(),
+                "user1".to_string(),
+            )])),
+            ..Default::default()
+        },
+    );
+    let (xm_ctx, _) = make_ctx(xm_cfg, move |req| {
+        if req.url.contains("www.ximalaya.com/revision/search") {
+            if req.url.contains("core=album") {
+                return Ok(json_resp(
+                    &req.url,
+                    json!({
+                        "ret": 200,
+                        "data": {
+                            "result": {
+                                "response": {
+                                    "total": 1,
+                                    "docs": [{"id": 9001, "title": "Huge Book", "nickname": "Narrator"}]
+                                }
+                            }
+                        }
+                    }),
+                ));
+            }
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "ret": 200,
+                    "data": {
+                        "result": {
+                            "response": {
+                                "total": 0,
+                                "docs": []
+                            }
+                        }
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("mobile.ximalaya.com/mobile/v1/album/track/") {
+            xm_pages_c.fetch_add(1, Ordering::SeqCst);
+            let list: Vec<Value> = (1..=30)
+                .map(|i| json!({"trackId": 10_000 + i, "title": format!("Ep {i}"), "nickname": "Narrator", "duration": 30}))
+                .collect();
+            return Ok(json_resp(
+                &req.url,
+                json!({"ret": 0, "data": {"maxPageId": 5, "list": list}}),
+            ));
+        }
+        if req.url.contains("mobile-playpage/track/v3/baseInfo") {
+            let parsed = url::Url::parse(&req.url).unwrap();
+            let tid = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "trackId")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            let enc = encrypt_ximalaya_url(
+                &format!("https://aod.xmcdn.com/{tid}.m4a"),
+                b"0123456789abcdef",
+            );
+            return Ok(json_resp(
+                &req.url,
+                json!({"ret": 0, "trackInfo": {"isAuthorized": true, "playUrlList": [{"type": "M4A_128", "url": enc}]}}),
+            ));
+        }
+        if req.url.contains("aod.xmcdn.com/") {
+            return Ok(audio_head_resp(&req.url, "audio/mp4", 1_048_576));
+        }
+        Err(AppError::new(ErrorCode::NetworkError, format!("Unexpected {}", req.url)))
+    });
+
+    let xm = XimalayaAdapter::new(None);
+    let xm_res = xm
+        .search(
+            &xm_ctx,
+            "book",
+            SearchOptions::default(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(xm_res.len(), 1);
+    let eps = xm_res[0].episodes.as_ref().unwrap();
+    assert_eq!(eps.len(), 20);
+    assert_eq!(ximalaya_album_pages.load(Ordering::SeqCst), 1);
+
+    // Part 2: Bilibili bounded candidate pages, truncate(page_size), and no stale 2024 session cookies
+    let bili_playurl_calls = Arc::new(AtomicUsize::new(0));
+    let bili_play_c = Arc::clone(&bili_playurl_calls);
+    let search_cookies_cap = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+    let sc_c = Arc::clone(&search_cookies_cap);
+
+    let bili_cfg = AppConfig {
+        search_size_per_source: 3,
+        search_size_per_page: 3,
+        strict_limit_search_size_per_page: true,
+        ..Default::default()
+    };
+    let (bili_ctx, _) = make_ctx(bili_cfg, move |req| {
+        if req.url.contains("x/web-interface/search/type") {
+            sc_c.lock().unwrap().push(req.cookies.clone());
+            return Ok(json_resp(
+                &req.url,
+                json!({"code": 0, "data": {"numPages": 1, "result": [{"bvid": "BV1MULTI", "author": "Uploader", "pic": "//i0.hdslb.com/c.jpg"}]}}),
+            ));
+        }
+        if req.url.contains("x/web-interface/view") {
+            let pages: Vec<Value> = (1..=15)
+                .map(|i| json!({"cid": 500 + i, "part": format!("Part {i}")}))
+                .collect();
+            return Ok(json_resp(
+                &req.url,
+                json!({"code": 0, "data": {"title": "Long Collection", "pages": pages}}),
+            ));
+        }
+        if req.url.contains("x/player/playurl") {
+            bili_play_c.fetch_add(1, Ordering::SeqCst);
+            let parsed = url::Url::parse(&req.url).unwrap();
+            let cid = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "cid")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "dash": {
+                            "duration": 120,
+                            "audio": [{"id": 30280, "bandwidth": 192000, "baseUrl": format!("https://upos.bilivideo.com/{cid}.m4s")}]
+                        }
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("upos.bilivideo.com/") {
+            return Ok(audio_head_resp(&req.url, "audio/mp4", 2_000_000));
+        }
+        Err(AppError::new(ErrorCode::NetworkError, format!("Unexpected {}", req.url)))
+    });
+
+    let bili = BilibiliAdapter::new();
+    let bili_songs = bili
+        .search(
+            &bili_ctx,
+            "mix",
+            SearchOptions {
+                limit: Some(3),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bili_songs.len(), 3);
+    // Bounded candidate window (3*2 = 6 <= 12), never fetches all 15 parts
+    assert!(bili_playurl_calls.load(Ordering::SeqCst) <= 6);
+
+    let sent_cookies = &search_cookies_cap.lock().unwrap()[0];
+    assert!(sent_cookies.contains_key("buvid3"));
+    for stale_key in ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "bili_ticket", "bili_ticket_expires"] {
+        assert!(
+            !sent_cookies.contains_key(stale_key),
+            "Stale session cookie {stale_key} must not be present in default Bilibili cookies"
+        );
+    }
+}

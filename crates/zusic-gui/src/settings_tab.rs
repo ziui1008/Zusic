@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use zusic_app::ZusicAppService;
 use zusic_core::{AppConfig, CookieInput, ProxyConfig, SourceOverrideConfig};
 
-use crate::theme::{source_display_name_zh, Palette};
+use crate::theme::{glass_card_frame, glass_toolbar_frame, source_display_name_zh, Palette};
 
 pub const GLOBAL_OVERRIDE_KEY: &str = "Global";
 
@@ -109,6 +109,7 @@ pub struct SettingsTab {
     pub search_size_per_source: usize,
     pub default_threads: usize,
     pub max_retries: usize,
+    pub source_search_timeout_s: f64,
     pub strict_limit_search_size_per_page: bool,
     pub auto_supplement_tags: bool,
     pub overwrite_tags: bool,
@@ -155,6 +156,7 @@ impl SettingsTab {
             search_size_per_source: 5,
             default_threads: 5,
             max_retries: 3,
+            source_search_timeout_s: 15.0,
             strict_limit_search_size_per_page: true,
             auto_supplement_tags: true,
             overwrite_tags: false,
@@ -203,6 +205,11 @@ impl SettingsTab {
         self.search_size_per_source = cfg.search_size_per_source.max(1);
         self.default_threads = cfg.default_threads.max(1);
         self.max_retries = cfg.max_retries.max(1);
+        self.source_search_timeout_s = if cfg.source_search_timeout_s.is_finite() {
+            cfg.source_search_timeout_s.clamp(2.0, 120.0)
+        } else {
+            15.0
+        };
         self.strict_limit_search_size_per_page = cfg.strict_limit_search_size_per_page;
         self.auto_supplement_tags = cfg.auto_supplement_tags;
         self.overwrite_tags = cfg.overwrite_tags;
@@ -479,6 +486,11 @@ impl SettingsTab {
         new_cfg.strict_limit_search_size_per_page = self.strict_limit_search_size_per_page;
         new_cfg.default_threads = self.default_threads.max(1);
         new_cfg.max_retries = self.max_retries.max(1);
+        new_cfg.source_search_timeout_s = if self.source_search_timeout_s.is_finite() {
+            self.source_search_timeout_s.clamp(2.0, 120.0)
+        } else {
+            15.0
+        };
         new_cfg.auto_supplement_tags = self.auto_supplement_tags;
         new_cfg.overwrite_tags = self.overwrite_tags;
         new_cfg.auto_check_env_on_startup = self.auto_check_env_on_startup;
@@ -544,9 +556,7 @@ impl SettingsTab {
                 // Top 2-column grid
                 ui.columns(2, |cols| {
                     // Left: General & Output
-                    egui::Frame::group(cols[0].style())
-                        .fill(Palette::SURFACE)
-                        .inner_margin(8.0)
+                    glass_card_frame()
                         .show(&mut cols[0], |ui| {
                             ui.strong("常规与输出");
                             ui.separator();
@@ -596,11 +606,19 @@ impl SettingsTab {
                                 ui.label("最大重试次数：");
                                 ui.add(egui::DragValue::new(&mut self.max_retries).range(1..=10));
                                 ui.add_space(12.0);
-                                ui.checkbox(
-                                    &mut self.strict_limit_search_size_per_page,
-                                    "严格限制单页结果数",
+                                ui.label("单源搜索超时(秒)：");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.source_search_timeout_s)
+                                        .range(2.0..=120.0)
+                                        .speed(0.5)
+                                        .suffix(" 秒"),
                                 );
                             });
+
+                            ui.checkbox(
+                                &mut self.strict_limit_search_size_per_page,
+                                "严格限制单页结果数",
+                            );
 
                             ui.horizontal(|ui| {
                                 ui.checkbox(
@@ -612,9 +630,7 @@ impl SettingsTab {
                         });
 
                     // Right: Network, Proxy & TLS
-                    egui::Frame::group(cols[1].style())
-                        .fill(Palette::SURFACE)
-                        .inner_margin(8.0)
+                    glass_card_frame()
                         .show(&mut cols[1], |ui| {
                             ui.strong("网络、代理与运行环境");
                             ui.separator();
@@ -677,9 +693,7 @@ impl SettingsTab {
                 ui.add_space(8.0);
 
                 // Bottom: Request Overrides
-                egui::Frame::group(ui.style())
-                    .fill(Palette::SURFACE)
-                    .inner_margin(8.0)
+                glass_card_frame()
                     .show(ui, |ui| {
                         ui.strong("请求覆盖（全局及分音源 Cookie / 请求头）");
                         ui.separator();
@@ -825,31 +839,33 @@ impl SettingsTab {
                 ui.add_space(8.0);
 
                 // Footer: inline validation banner + action buttons
-                ui.horizontal(|ui| {
-                    if !self.validation_message.is_empty() {
-                        let color = match self.validation_kind {
-                            ValidationKind::None | ValidationKind::Muted => Palette::TEXT_SECONDARY,
-                            ValidationKind::Success => Palette::SUCCESS,
-                            ValidationKind::Error => Palette::DANGER,
-                        };
-                        ui.colored_label(color, &self.validation_message);
-                    }
+                glass_toolbar_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if !self.validation_message.is_empty() {
+                            let color = match self.validation_kind {
+                                ValidationKind::None | ValidationKind::Muted => Palette::TEXT_SECONDARY,
+                                ValidationKind::Success => Palette::SUCCESS,
+                                ValidationKind::Error => Palette::DANGER,
+                            };
+                            ui.colored_label(color, &self.validation_message);
+                        }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("恢复默认").clicked() && self.reset_defaults(service).is_ok()
-                        {
-                            action = SettingsTabAction::ConfigSaved;
-                        }
-                        let save_btn = egui::Button::new(
-                            egui::RichText::new("保存设置").color(Palette::ACCENT_TEXT),
-                        )
-                        .fill(Palette::ACCENT);
-                        if ui.add(save_btn).clicked() && self.save_settings(service).is_ok() {
-                            action = SettingsTabAction::ConfigSaved;
-                        }
-                        if ui.button("应用当前覆盖").clicked() {
-                            self.apply_current_override();
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("恢复默认").clicked() && self.reset_defaults(service).is_ok()
+                            {
+                                action = SettingsTabAction::ConfigSaved;
+                            }
+                            let save_btn = egui::Button::new(
+                                egui::RichText::new("保存设置").color(Palette::ACCENT_TEXT),
+                            )
+                            .fill(Palette::ACCENT);
+                            if ui.add(save_btn).clicked() && self.save_settings(service).is_ok() {
+                                action = SettingsTabAction::ConfigSaved;
+                            }
+                            if ui.button("应用当前覆盖").clicked() {
+                                self.apply_current_override();
+                            }
+                        });
                     });
                 });
             });

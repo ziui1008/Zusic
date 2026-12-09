@@ -1633,3 +1633,337 @@ fn test_extensibility_register_custom_source_adapter_and_execute_via_service() {
 
     svc.shutdown(true);
 }
+
+#[test]
+fn test_incremental_search_source_completed_and_per_source_timeout_isolation() {
+    struct TimingAdapter {
+        meta: SourceMetadata,
+        delay: Duration,
+        songs: Vec<SongInfo>,
+    }
+
+    #[async_trait]
+    impl SourceAdapter for TimingAdapter {
+        fn metadata(&self) -> &SourceMetadata {
+            &self.meta
+        }
+
+        async fn search(
+            &self,
+            _ctx: &AdapterContext,
+            _keyword: &str,
+            _opts: SearchOptions,
+            cancel: CancellationToken,
+            on_progress: Option<ProgressCallback>,
+        ) -> Result<Vec<SongInfo>, AppError> {
+            if let Some(ref cb) = on_progress {
+                cb(&self.meta.source_id, 0, 1);
+            }
+            if !self.delay.is_zero() {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(AppError::cancelled("Cancelled", Some(&self.meta.source_id)));
+                    }
+                    _ = tokio::time::sleep(self.delay) => {}
+                }
+            }
+            if let Some(ref cb) = on_progress {
+                cb(&self.meta.source_id, 1, 1);
+            }
+            Ok(self.songs.clone())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = AppConfig {
+        work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+        source_search_timeout_s: 2.0,
+        enabled_sources: vec!["FastSource".to_string(), "SlowSource".to_string()],
+        ..Default::default()
+    };
+
+    let registry = Arc::new(SourceRegistry::new(false));
+    let fast_songs = vec![
+        SongInfo {
+            source: Some("FastSource".to_string()),
+            song_name: Some("Fast Track 1".to_string()),
+            singers: Some("Fast Artist".to_string()),
+            ext: Some("mp3".to_string()),
+            identifier: Some("f1".to_string()),
+            download_url: Some("https://cdn.test/f1.mp3".to_string()),
+            download_url_status: Some(AudioProbeResult {
+                ok: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        SongInfo {
+            source: Some("FastSource".to_string()),
+            song_name: Some("Fast Track 2".to_string()),
+            singers: Some("Fast Artist".to_string()),
+            ext: Some("mp3".to_string()),
+            identifier: Some("f2".to_string()),
+            download_url: Some("https://cdn.test/f2.mp3".to_string()),
+            download_url_status: Some(AudioProbeResult {
+                ok: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ];
+    let fast_songs_c = fast_songs.clone();
+    registry
+        .register(zusic_app::make_factory(
+            SourceMetadata::new("FastSource", "Fast"),
+            move || {
+                Arc::new(TimingAdapter {
+                    meta: SourceMetadata::new("FastSource", "Fast"),
+                    delay: Duration::from_millis(20),
+                    songs: fast_songs_c.clone(),
+                })
+            },
+        ))
+        .unwrap();
+    registry
+        .register(zusic_app::make_factory(
+            SourceMetadata::new("SlowSource", "Slow"),
+            || {
+                Arc::new(TimingAdapter {
+                    meta: SourceMetadata::new("SlowSource", "Slow"),
+                    delay: Duration::from_secs(12),
+                    songs: Vec::new(),
+                })
+            },
+        ))
+        .unwrap();
+
+    let svc = ZusicAppService::builder()
+        .config(cfg)
+        .registry(registry)
+        .build();
+
+    let start = Instant::now();
+    let op_id = svc
+        .start_search(SearchRequest {
+            keyword: "timing".to_string(),
+            sources: vec!["FastSource".to_string(), "SlowSource".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // FastSource must emit SearchSourceCompleted immediately (< 1.5s) while SlowSource is still running!
+    let early_events = drain_events_until(
+        svc.event_bus(),
+        |evs| {
+            evs.iter().any(|e| {
+                matches!(
+                    e,
+                    AppEvent::SearchSourceCompleted {
+                        search_id,
+                        source,
+                        timed_out: false,
+                        ..
+                    } if search_id == &op_id && source == "FastSource"
+                )
+            })
+        },
+        Duration::from_millis(1500),
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "FastSource SearchSourceCompleted must arrive before SlowSource timeout"
+    );
+    let fast_ev = early_events.iter().find_map(|e| match e {
+        AppEvent::SearchSourceCompleted {
+            search_id,
+            source,
+            results,
+            error,
+            timed_out,
+            ..
+        } if search_id == &op_id && source == "FastSource" => {
+            Some((results.len(), error.clone(), *timed_out))
+        }
+        _ => None,
+    });
+    assert_eq!(fast_ev, Some((2, None, false)));
+
+    // Wait for SlowSource to hit 2s timeout and SearchCompleted to arrive (< 4.5s, well under 12s)
+    let rest_events = drain_events_until(
+        svc.event_bus(),
+        |evs| {
+            evs.iter().any(|e| {
+                matches!(e, AppEvent::SearchCompleted { search_id, .. } if search_id == &op_id)
+            })
+        },
+        Duration::from_secs(5),
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "Per-source timeout must isolate SlowSource around 2s"
+    );
+
+    let all_events: Vec<AppEvent> = early_events.into_iter().chain(rest_events).collect();
+    let slow_timed_out = all_events.iter().any(|e| {
+        matches!(
+            e,
+            AppEvent::SearchSourceCompleted {
+                search_id,
+                source,
+                timed_out: true,
+                error: Some(_),
+                ..
+            } if search_id == &op_id && source == "SlowSource"
+        )
+    });
+    assert!(slow_timed_out, "SlowSource must emit SearchSourceCompleted with timed_out=true");
+
+    let completed = all_events
+        .iter()
+        .find_map(|e| match e {
+            AppEvent::SearchCompleted {
+                search_id,
+                results,
+                errors,
+                cancelled,
+                ..
+            } if search_id == &op_id => Some((results.len(), errors.clone(), *cancelled)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(completed.0, 2);
+    assert!(completed.1.contains_key("SlowSource"));
+    assert!(!completed.2);
+
+    svc.shutdown(true);
+}
+
+#[test]
+fn test_env_check_progress_and_initial_playlist_progress_events() {
+    struct PlaylistStubAdapter {
+        meta: SourceMetadata,
+    }
+
+    #[async_trait]
+    impl SourceAdapter for PlaylistStubAdapter {
+        fn metadata(&self) -> &SourceMetadata {
+            &self.meta
+        }
+
+        async fn search(
+            &self,
+            _ctx: &AdapterContext,
+            _keyword: &str,
+            _opts: SearchOptions,
+            _cancel: CancellationToken,
+            _on_progress: Option<ProgressCallback>,
+        ) -> Result<Vec<SongInfo>, AppError> {
+            Ok(Vec::new())
+        }
+
+        fn can_handle_playlist(&self, playlist_url: &str) -> bool {
+            playlist_url.contains("progress-playlist.test")
+        }
+
+        async fn parse_playlist(
+            &self,
+            _ctx: &AdapterContext,
+            playlist_url: &str,
+            _opts: RequestOverrides,
+            _cancel: CancellationToken,
+            on_progress: Option<ProgressCallback>,
+        ) -> Result<PlaylistResult, AppError> {
+            if let Some(ref cb) = on_progress {
+                cb(&self.meta.source_id, 1, 1);
+            }
+            Ok(PlaylistResult {
+                source: self.meta.source_id.clone(),
+                playlist_id: "p1".to_string(),
+                playlist_name: "Progress Playlist".to_string(),
+                playlist_url: playlist_url.to_string(),
+                tracks: Vec::new(),
+                failed_count: 0,
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let tools_dir = tmp.path().join("tools");
+    let work_dir = tmp.path().join("out");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let registry = Arc::new(SourceRegistry::new(false));
+    let mut meta = SourceMetadata::new("PlStub", "Playlist Stub");
+    meta.supports_playlist = true;
+    registry
+        .register(zusic_app::make_factory(meta.clone(), move || {
+            Arc::new(PlaylistStubAdapter { meta: meta.clone() })
+        }))
+        .unwrap();
+
+    let svc = ZusicAppService::builder()
+        .config(AppConfig {
+            work_dir: work_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .registry(registry)
+        .tools_dir(tools_dir)
+        .env_search_system_path(false)
+        .env_verify_exec(false)
+        .build();
+
+    // 1. EnvCheckProgress events before EnvCheckCompleted
+    svc.start_environment_check().unwrap();
+    let env_events = drain_events_until(
+        svc.event_bus(),
+        |evs| evs.iter().any(|e| matches!(e, AppEvent::EnvCheckCompleted { .. })),
+        Duration::from_secs(5),
+    );
+    let progress_steps: Vec<(usize, usize)> = env_events
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::EnvCheckProgress {
+                completed, total, ..
+            } => Some((*completed, *total)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        progress_steps.len() >= 2,
+        "Expected >= 2 EnvCheckProgress events, got {:?}",
+        progress_steps
+    );
+    assert!(progress_steps.last().is_some_and(|(c, t)| *t > 0 && c == t));
+
+    // 2. Initial PlaylistProgress(0, 0) emitted before adapter completion
+    let req_id = svc
+        .start_playlist_parse("https://progress-playlist.test/list/1")
+        .unwrap();
+    let pl_events = drain_events_until(
+        svc.event_bus(),
+        |evs| {
+            evs.iter().any(|e| {
+                matches!(e, AppEvent::PlaylistCompleted { request_id, .. } if request_id == &req_id)
+            })
+        },
+        Duration::from_secs(5),
+    );
+    let has_initial_progress = pl_events.iter().any(|e| {
+        matches!(
+            e,
+            AppEvent::PlaylistProgress {
+                request_id,
+                completed: 0,
+                total: 0,
+                ..
+            } if request_id == &req_id
+        )
+    });
+    assert!(
+        has_initial_progress,
+        "Expected initial PlaylistProgress(0, 0) event"
+    );
+
+    svc.shutdown(true);
+}

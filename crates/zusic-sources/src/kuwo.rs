@@ -17,7 +17,7 @@ use zusic_core::{
 };
 use zusic_net::{
     clean_lrc, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
-    safe_extract_from_dict, HttpRequestOptions, DEFAULT_USER_AGENT, KUWO_MUSIC_HOSTS,
+    safe_extract_from_dict, DEFAULT_USER_AGENT, KUWO_MUSIC_HOSTS,
 };
 
 use crate::base::{
@@ -25,7 +25,10 @@ use crate::base::{
     BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
 };
 use crate::crypto_kuwo::KuwoCryptoUtils;
-use crate::third_party::parse_duration_text_to_seconds;
+use crate::third_party::{
+    parse_duration_text_to_seconds, parse_json_payload, run_endpoint_attempt,
+    third_party_request_options, EndpointAttempt,
+};
 
 const NON_PLAYLIST_SEGMENTS: &[&str] = &[
     "play_detail",
@@ -388,21 +391,20 @@ impl KuwoAdapter {
 
         for q in ["lossless", "exhigh", "standard"] {
             self.helper.check_cancelled(cancel)?;
+            let opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
             let resp = ctx
                 .http_client
                 .get(
                     &format!("http://music.nxinxz.com/kw.php?id={song_id}&level={q}&type=json"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            download_result = resp2json(&resp.bytes().await?);
+            download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) =
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
@@ -448,21 +450,20 @@ impl KuwoAdapter {
 
         for q in ["lossless", "exhigh", "standard"] {
             self.helper.check_cancelled(cancel)?;
+            let opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
             let resp = ctx
                 .http_client
                 .get(
                     &format!("https://musicapi.haitangw.net/music/kw.php?id={song_id}&level={q}&type=json"),
-                    HttpRequestOptions {
-                        source_id: Some(self.metadata.source_id.clone()),
-                        phase: RequestPhase::Parse,
-                        base_headers: headers.clone(),
-                        request_overrides: request_overrides.cloned(),
-                        ..Default::default()
-                    },
+                    opts,
                     cancel.clone(),
                 )
                 .await?;
-            download_result = resp2json(&resp.bytes().await?);
+            download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) =
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
@@ -517,22 +518,18 @@ impl KuwoAdapter {
         }))
         .unwrap();
         self.helper.check_cancelled(cancel)?;
+        let mut opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        opts.body = Some(body);
         let resp = ctx
             .http_client
             .post(
                 "https://music.xcloudv.top/php/kuwo_backup_source.php",
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: headers,
-                    request_overrides: request_overrides.cloned(),
-                    body: Some(body),
-                    ..Default::default()
-                },
+                opts,
                 cancel.clone(),
             )
             .await?;
-        let download_result = resp2json(&resp.bytes().await?);
+        let download_result = parse_json_payload(&resp.bytes().await?)?;
         let Some(dl_url) =
             json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
         else {
@@ -568,27 +565,69 @@ impl KuwoAdapter {
                 ..Default::default()
             });
         }
-        for idx in 0..3 {
+        const ENDPOINTS: &[(&str, usize)] = &[
+            ("kuwo:nxinxz", 0),
+            ("kuwo:haitangw", 1),
+            ("kuwo:xcloudv", 2),
+        ];
+
+        let mut attempted_any = false;
+        for &(key, idx) in ENDPOINTS {
             self.helper.check_cancelled(cancel)?;
-            let res = match idx {
-                0 => {
-                    self.parse_with_nxinxz_api(ctx, search_result, request_overrides, cancel)
-                        .await
+            let outcome = run_endpoint_attempt(
+                ctx,
+                key,
+                false,
+                BaseAdapterHelper::is_valid_song,
+                || async move {
+                    match idx {
+                        0 => {
+                            self.parse_with_nxinxz_api(ctx, search_result, request_overrides, cancel)
+                                .await
+                        }
+                        1 => {
+                            self.parse_with_haitangw_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                        _ => {
+                            self.parse_with_xcloudv_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
+                        }
+                    }
+                },
+            )
+            .await?;
+
+            match outcome {
+                EndpointAttempt::Skipped => continue,
+                EndpointAttempt::Hit(cand) => return Ok(cand),
+                EndpointAttempt::NoHit(_) | EndpointAttempt::Failed => {
+                    attempted_any = true;
                 }
-                1 => {
-                    self.parse_with_haitangw_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-                _ => {
-                    self.parse_with_xcloudv_api(ctx, search_result, request_overrides, cancel)
-                        .await
-                }
-            };
-            match res {
-                Ok(cand) if BaseAdapterHelper::is_valid_song(&cand) => return Ok(cand),
-                Ok(_) => continue,
-                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => continue,
+            }
+        }
+
+        if !attempted_any {
+            if let EndpointAttempt::Hit(cand) = run_endpoint_attempt(
+                ctx,
+                ENDPOINTS[0].0,
+                true,
+                BaseAdapterHelper::is_valid_song,
+                || self.parse_with_nxinxz_api(ctx, search_result, request_overrides, cancel),
+            )
+            .await?
+            {
+                return Ok(cand);
             }
         }
         Ok(self.empty_song(search_result, json!({})))
@@ -639,20 +678,23 @@ impl KuwoAdapter {
                 );
                 let resp = match self
                     .helper
-                    .get(
+                    .request_with_retry_cap(
                         ctx,
+                        false,
                         &mobi_url,
                         RequestPhase::Parse,
                         Some(&extra_headers),
                         None,
                         request_overrides,
+                        None,
+                        Some(1),
                         cancel,
                     )
                     .await
                 {
                     Ok(r) => r,
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                    Err(_) => continue,
+                    Err(_) => break,
                 };
                 let resp_text = resp.text().await?;
                 let Some(dl_url) = RE_HTTP_URL
@@ -864,18 +906,18 @@ impl SourceAdapter for KuwoAdapter {
         let helper = self.helper.clone();
 
         self.helper
-            .run_paginated_search(
+            .run_paginated_search_with_progress(
                 ctx,
                 keyword,
                 &opts,
                 &cancel,
                 on_progress.as_ref(),
                 urls,
-                move |ctx, _kw, search_url, page_size, req_ov, cancel| {
+                move |ctx, _kw, search_url, page_size, req_ov, cancel, sub_prog| {
                     let helper = helper.clone();
                     async move {
                         helper.check_cancelled(&cancel)?;
-                        let adapter = KuwoAdapter::new();
+                        let adapter = Arc::new(KuwoAdapter::new());
                         let resp = helper
                             .get(
                                 &ctx,
@@ -894,26 +936,56 @@ impl SourceAdapter for KuwoAdapter {
                             .cloned()
                             .unwrap_or_default();
 
-                        let mut results = Vec::new();
-                        let mut seen_ids = HashSet::new();
+                        let mut candidates = Vec::new();
+                        let mut cand_ids = HashSet::new();
                         for item in songs {
-                            helper.check_cancelled(&cancel)?;
                             if !item.is_object() {
                                 continue;
                             }
                             let item_id = KuwoAdapter::extract_song_id(&item);
-                            if !item_id.is_empty() && seen_ids.contains(&item_id) {
+                            if !item_id.is_empty() && !cand_ids.insert(item_id) {
                                 continue;
                             }
-                            let song = adapter
-                                .parse_single_track(&ctx, &item, req_ov.as_ref(), &cancel)
-                                .await?;
-                            if BaseAdapterHelper::is_valid_song(&song) {
-                                if let Some(ref ident) = song.identifier {
-                                    seen_ids.insert(ident.clone());
-                                }
-                                results.push(song);
+                            candidates.push(item);
+                        }
+
+                        let concurrency = ctx
+                            .config
+                            .effective_threads(Some(&helper.source_id))
+                            .clamp(4, 6);
+                        let ctx_c = ctx.clone();
+                        let ro_c = req_ov.clone();
+                        let resolved = helper
+                            .resolve_items_concurrently_with_progress(
+                                candidates,
+                                concurrency,
+                                &cancel,
+                                sub_prog.as_ref(),
+                                move |item, cancel| {
+                                    let adapter = Arc::clone(&adapter);
+                                    let ctx = ctx_c.clone();
+                                    let ro = ro_c.clone();
+                                    async move {
+                                        adapter
+                                            .parse_single_track(&ctx, &item, ro.as_ref(), &cancel)
+                                            .await
+                                    }
+                                },
+                            )
+                            .await?;
+
+                        let mut results = Vec::new();
+                        let mut seen_ids = HashSet::new();
+                        for song in resolved {
+                            if !BaseAdapterHelper::is_valid_song(&song) {
+                                continue;
                             }
+                            if let Some(ref ident) = song.identifier {
+                                if !seen_ids.insert(ident.clone()) {
+                                    continue;
+                                }
+                            }
+                            results.push(song);
                             if ctx.config.strict_limit_search_size_per_page
                                 && results.len() >= page_size
                             {

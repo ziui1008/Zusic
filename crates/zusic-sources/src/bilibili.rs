@@ -1,6 +1,7 @@
 //! Bilibili audio adapter matching `musicdl 2.14.2`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -66,8 +67,6 @@ fn default_bilibili_cookies() -> BTreeMap<String, String> {
     c.insert("CURRENT_FNVAL".to_string(), "4048".to_string());
     c.insert("nostalgia_conf".to_string(), "-1".to_string());
     c.insert("b_ut".to_string(), "5".to_string());
-    c.insert("DedeUserID__ckMd5".to_string(), "66450f2302095cc5".to_string());
-    c.insert("DedeUserID".to_string(), "520271156".to_string());
     c.insert("FEED_LIVE_VERSION".to_string(), "V8".to_string());
     c.insert("header_theme_version".to_string(), "CLOSE".to_string());
     c.insert("CURRENT_QUALITY".to_string(), "80".to_string());
@@ -79,31 +78,14 @@ fn default_bilibili_cookies() -> BTreeMap<String, String> {
         "418c8490-cadb-11ed-b23b-dd640f2e1c14".to_string(),
     );
     c.insert("browser_resolution".to_string(), "1912-924".to_string());
-    c.insert(
-        "bp_video_offset_520271156".to_string(),
-        "883089613008142344".to_string(),
-    );
     c.insert("hit-dyn-v2".to_string(), "1".to_string());
-    c.insert(
-        "bili_jct".to_string(),
-        "4c583b61b86b16d812a7804078828688".to_string(),
-    );
     c.insert("sid".to_string(), "8dt1ioao".to_string());
-    c.insert(
-        "bili_ticket".to_string(),
-        "eyJhbGciOiJIUzI1NiIsImtpZCI6InMwMyIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3MDQ2MjUzNjAsImlhdCI6MTcwNDM2NjEwMCwicGx0IjotMX0.4E-V4K2y452cy6eexwY2x_q3-xgcNF2qtugddiuF8d4".to_string(),
-    );
     c.insert("rpdid".to_string(), "|(JY))RmR~|u0J'uY~YkuJ~Ru".to_string());
     c.insert("buvid_fp_plain".to_string(), "undefined".to_string());
     c.insert("home_feed_column".to_string(), "5".to_string());
-    c.insert(
-        "SESSDATA".to_string(),
-        "8036f42c%2C1719895843%2C19675%2A12CjATThdxG8TyQ2panBpBQcmT0gDKjexwc-zXNGiMnIQ2I9oLVmOiE9YkLao2_aawEhoSVlhGY05PVjVkZWM0T042Z2hZRXBOdElYWXhJa3RpVmZ0M3NvcWw1N0tPcGRVSmRoOVNQZnNHT1JHS05yR1Y1MUFLX3RXeXVJa3NjbEVBQkUxRVN6RFRRIIEC".to_string(),
-    );
     c.insert("fingerprint".to_string(), "847f1839b443252d91ff0df7465fa8d9".to_string());
     c.insert("LIVE_BUVID".to_string(), "AUTO8716766313471956".to_string());
     c.insert("hit-new-style-dyn".to_string(), "1".to_string());
-    c.insert("bili_ticket_expires".to_string(), "1704625300".to_string());
     c
 }
 
@@ -278,107 +260,141 @@ impl BilibiliAdapter {
             json_as_string(safe_extract_from_dict(&view_json, &["data", "title"]))
                 .unwrap_or_default();
 
-        let mut flat_songs = Vec::new();
-        for page in pages {
-            self.helper.check_cancelled(cancel)?;
-            if !page.is_object() {
-                continue;
-            }
-            let Some(cid) = json_as_string(page.get("cid")) else {
-                continue;
-            };
-            let Some(episode_name) = json_as_string(page.get("part")) else {
-                continue;
-            };
+        let cand_limit = if ctx.config.strict_limit_search_size_per_page {
+            (page_size * 2).max(4).min(12)
+        } else {
+            10
+        };
+        let cand_pages: Vec<(String, String)> = pages
+            .into_iter()
+            .filter(|page| page.is_object())
+            .filter_map(|page| {
+                let cid = json_as_string(page.get("cid"))?;
+                let episode_name = json_as_string(page.get("part"))?;
+                Some((cid, episode_name))
+            })
+            .take(cand_limit)
+            .collect();
 
-            let play_resp = match self
-                .helper
-                .get(
-                    ctx,
-                    &format!("https://api.bilibili.com/x/player/playurl?fnval=16&bvid={song_bvid}&cid={cid}"),
-                    RequestPhase::Parse,
-                    None,
-                    None,
-                    request_overrides,
-                    cancel,
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => continue,
-            };
-
-            let download_result = resp2json(&play_resp.bytes().await?);
-            if !download_result.is_object()
-                || download_result.as_object().is_none_or(|m| m.is_empty())
-            {
-                continue;
-            }
-
-            let mut audios = Self::extract_dash_audios(&download_result);
-            if audios.is_empty() {
-                continue;
-            }
-            audios.sort_by(|a, b| {
-                let bw_a = json_as_f64(a.get("bandwidth")).unwrap_or(0.0) as u64;
-                let fs_a = json_as_f64(a.get("filesize")).unwrap_or(0.0) as u64;
-                let bw_b = json_as_f64(b.get("bandwidth")).unwrap_or(0.0) as u64;
-                let fs_b = json_as_f64(b.get("filesize")).unwrap_or(0.0) as u64;
-                (bw_b, fs_b).cmp(&(bw_a, fs_a))
-            });
-
-            let Some(dl_url) = audios.iter().find_map(Self::pick_audio_url) else {
-                continue;
-            };
-
-            let mut probe = self
-                .helper
-                .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
-                .await?;
-            if matches!(probe.ext.as_str(), "m4s" | "mp4") {
-                probe.ext = "m4a".to_string();
-            }
-
-            let duration_s = json_as_f64(safe_extract_from_dict(
-                &download_result,
-                &["data", "dash", "duration"],
-            ))
-            .unwrap_or(0.0) as u64;
-
-            let cover_url = json_as_string(search_result.get("pic")).map(|c| {
-                if c.starts_with("http") {
-                    c
-                } else {
-                    format!("https:{c}")
-                }
-            });
-
-            let display_title = if episode_name == root_title {
-                episode_name
+        let cover_url = json_as_string(search_result.get("pic")).map(|c| {
+            if c.starts_with("http") {
+                c
             } else {
-                format!("{root_title} - {episode_name}")
-            };
+                format!("https:{c}")
+            }
+        });
+        let author = json_as_string(search_result.get("author"));
+        let source_id = self.metadata.source_id.clone();
+        let helper = self.helper.clone();
+        let ctx_owned = ctx.clone();
+        let ro_owned = request_overrides.cloned();
+        let search_result_owned = search_result.clone();
 
-            let eps_info = build_song_info(
-                &self.metadata.source_id,
-                json!({"search": search_result, "download": download_result, "lyric": {}}),
-                Some(&display_title),
-                json_as_string(search_result.get("author")).as_deref(),
-                Some(&song_bvid),
-                probe,
-                &cid,
-                duration_s,
-                None,
-                cover_url,
-                None,
-            );
-            if BaseAdapterHelper::is_valid_song(&eps_info) {
-                flat_songs.push(eps_info);
-            }
-            if ctx.config.strict_limit_search_size_per_page && flat_songs.len() >= page_size {
-                break;
-            }
+        let resolved = self
+            .helper
+            .resolve_items_concurrently(
+                cand_pages,
+                ctx.config
+                    .effective_threads(Some(&self.metadata.source_id))
+                    .clamp(4, 6),
+                cancel,
+                move |(cid, episode_name), cancel| {
+                    let helper = helper.clone();
+                    let ctx = ctx_owned.clone();
+                    let ro = ro_owned.clone();
+                    let song_bvid = song_bvid.clone();
+                    let root_title = root_title.clone();
+                    let cover_url = cover_url.clone();
+                    let author = author.clone();
+                    let source_id = source_id.clone();
+                    let search_result = search_result_owned.clone();
+                    async move {
+                        helper.check_cancelled(&cancel)?;
+                        let play_resp = match helper
+                            .get(
+                                &ctx,
+                                &format!("https://api.bilibili.com/x/player/playurl?fnval=16&bvid={song_bvid}&cid={cid}"),
+                                RequestPhase::Parse,
+                                None,
+                                None,
+                                ro.as_ref(),
+                                &cancel,
+                            )
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                            Err(_) => return Ok(None),
+                        };
+
+                        let download_result = resp2json(&play_resp.bytes().await?);
+                        if !download_result.is_object()
+                            || download_result.as_object().is_none_or(|m| m.is_empty())
+                        {
+                            return Ok(None);
+                        }
+
+                        let mut audios = Self::extract_dash_audios(&download_result);
+                        if audios.is_empty() {
+                            return Ok(None);
+                        }
+                        audios.sort_by(|a, b| {
+                            let bw_a = json_as_f64(a.get("bandwidth")).unwrap_or(0.0) as u64;
+                            let fs_a = json_as_f64(a.get("filesize")).unwrap_or(0.0) as u64;
+                            let bw_b = json_as_f64(b.get("bandwidth")).unwrap_or(0.0) as u64;
+                            let fs_b = json_as_f64(b.get("filesize")).unwrap_or(0.0) as u64;
+                            (bw_b, fs_b).cmp(&(bw_a, fs_a))
+                        });
+
+                        let Some(dl_url) = audios.iter().find_map(Self::pick_audio_url) else {
+                            return Ok(None);
+                        };
+
+                        let mut probe = helper
+                            .probe_audio(&ctx, &dl_url, RequestPhase::Parse, ro.as_ref(), &cancel)
+                            .await?;
+                        if matches!(probe.ext.as_str(), "m4s" | "mp4") {
+                            probe.ext = "m4a".to_string();
+                        }
+
+                        let duration_s = json_as_f64(safe_extract_from_dict(
+                            &download_result,
+                            &["data", "dash", "duration"],
+                        ))
+                        .unwrap_or(0.0) as u64;
+
+                        let display_title = if episode_name == root_title {
+                            episode_name
+                        } else {
+                            format!("{root_title} - {episode_name}")
+                        };
+
+                        let eps_info = build_song_info(
+                            &source_id,
+                            json!({"search": search_result, "download": download_result, "lyric": {}}),
+                            Some(&display_title),
+                            author.as_deref(),
+                            Some(&song_bvid),
+                            probe,
+                            &cid,
+                            duration_s,
+                            None,
+                            cover_url,
+                            None,
+                        );
+                        if BaseAdapterHelper::is_valid_song(&eps_info) {
+                            Ok(Some(eps_info))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                },
+            )
+            .await?;
+
+        let mut flat_songs: Vec<SongInfo> = resolved.into_iter().flatten().collect();
+        if ctx.config.strict_limit_search_size_per_page && flat_songs.len() > page_size {
+            flat_songs.truncate(page_size);
         }
         Ok(flat_songs)
     }
@@ -403,18 +419,18 @@ impl SourceAdapter for BilibiliAdapter {
         let helper = self.helper.clone();
 
         self.helper
-            .run_paginated_search(
+            .run_paginated_search_with_progress(
                 ctx,
                 keyword,
                 &opts,
                 &cancel,
                 on_progress.as_ref(),
                 urls,
-                move |ctx, _kw, search_url, page_size, req_ov, cancel| {
+                move |ctx, _kw, search_url, page_size, req_ov, cancel, sub_prog| {
                     let helper = helper.clone();
                     async move {
                         helper.check_cancelled(&cancel)?;
-                        let adapter = BilibiliAdapter::new();
+                        let adapter = Arc::new(BilibiliAdapter::new());
                         let resp = helper
                             .get(
                                 &ctx,
@@ -427,32 +443,41 @@ impl SourceAdapter for BilibiliAdapter {
                             )
                             .await?;
                         let json_val = resp2json(&resp.bytes().await?);
-                        let videos = safe_extract_from_dict(&json_val, &["data", "result"])
+                        let videos: Vec<Value> = safe_extract_from_dict(&json_val, &["data", "result"])
                             .and_then(|v| v.as_array())
-                            .cloned()
+                            .map(|arr| arr.iter().filter(|v| v.is_object()).cloned().collect())
                             .unwrap_or_default();
+
+                        let ctx_c = ctx.clone();
+                        let ro_c = req_ov.clone();
+                        let per_video = helper
+                            .resolve_items_concurrently_with_progress(
+                                videos,
+                                4,
+                                &cancel,
+                                sub_prog.as_ref(),
+                                move |item, cancel| {
+                                    let adapter = Arc::clone(&adapter);
+                                    let ctx = ctx_c.clone();
+                                    let req_ov = ro_c.clone();
+                                    async move {
+                                        adapter
+                                            .parse_with_official_api(
+                                                &ctx,
+                                                &item,
+                                                page_size,
+                                                req_ov.as_ref(),
+                                                &cancel,
+                                            )
+                                            .await
+                                    }
+                                },
+                            )
+                            .await?;
 
                         let mut results = Vec::new();
                         let mut seen_ids = HashSet::new();
-                        for item in videos {
-                            helper.check_cancelled(&cancel)?;
-                            if !item.is_object() {
-                                continue;
-                            }
-                            let parsed_songs = match adapter
-                                .parse_with_official_api(
-                                    &ctx,
-                                    &item,
-                                    page_size,
-                                    req_ov.as_ref(),
-                                    &cancel,
-                                )
-                                .await
-                            {
-                                Ok(v) => v,
-                                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                                Err(_) => continue,
-                            };
+                        for parsed_songs in per_video {
                             for song in parsed_songs {
                                 if let Some(ref ident) = song.identifier {
                                     if seen_ids.contains(ident) {

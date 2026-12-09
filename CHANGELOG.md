@@ -5,6 +5,13 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-09
+
+### Changed
+- **8-Source Speed Optimization & Fault Isolation**: Added per-source search timeout isolation (`source_search_timeout_s`, default `15.0s`), incremental per-source result streaming (`SearchSourceCompleted`), bounded concurrent per-track parsing across all 8 adapters, Ximalaya album search expansion caps, Bilibili expired-cookie cleanup and concurrent multi-P parsing, fast-fail probing timeouts (`3.0s` connect / `5.0s` read), and instance-scoped `EndpointHealthTracker` circuit breakers (90s cooldown with half-open single-probe guard).
+- **Full-Flow Async Progress Bars**: Added real-time progress bars and status feedback across all 4 main async flows: multi-source search (top bar + per-source pill badges + superseded-request protection), playlist/episode parsing (`PlaylistStarted` / `PlaylistProgress`), downloads (inline + overall progress bars and fixed HLS segment progress), and startup environment/FFmpeg preparation (`EnvCheckProgress`).
+- **Liquid Glass UI & 0 Hz Idle Repaint Control**: Upgraded `zusic-gui` with a frosted `#EDF2F8` Liquid Glass backdrop (`paint_liquid_backdrop`), translucent glass cards/toolbars, high-contrast `#141E28` typography, and `glass_progress_bar`. Removed continuous `ui.spinner()` / `.animate(true)` redraw loops and gated repaints via `has_active_async_work()` / `next_repaint_hint()` (0 Hz at idle, capped at 10 Hz only during active async work).
+
 ## [0.2.1] - 2026-12-09
 
 ### Changed
