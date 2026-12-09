@@ -24,6 +24,14 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install FFmpeg (for audio tagging & HLS tests)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+          ffmpeg -version
+
       - name: Run workspace test suite
         run: cargo test --workspace
 

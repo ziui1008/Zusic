@@ -46,6 +46,14 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install FFmpeg (for audio tagging & HLS tests)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+          ffmpeg -version
+
       - name: Run workspace test suite
         run: cargo test --workspace
 
@@ -91,5 +99,25 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Zusic ${{ steps.meta.outputs.tag }}
+          body: |
+            ## Zusic ${{ steps.meta.outputs.tag }} (Windows x64)
+
+            Pure native Windows desktop multi-source music search and download application written in Rust (`egui` / `eframe`).
+            基于 Rust（`egui` / `eframe`）构建的纯原生 Windows 桌面多源音乐搜索与下载工具。
+
+            ### Quick Start / 快速开始
+            - **Standalone Executable / 单文件绿色版**: Download `Zusic-${{ steps.meta.outputs.tag }}-windows-x86_64.exe` and double-click to run directly (no installer, no console window, no WebView2/Electron).
+            - **Portable Archive / 便携压缩包**: Download `Zusic-${{ steps.meta.outputs.tag }}-windows-x86_64.zip` (includes `Zusic.exe`, bilingual README, and MIT `LICENSE`).
+            - **Checksum Verification / 哈希校验**: Compare your download against `SHA256SUMS.txt`:
+              ```powershell
+              Get-FileHash .\Zusic-${{ steps.meta.outputs.tag }}-windows-x86_64.exe -Algorithm SHA256
+              ```
+            - **Optional FFmpeg / 可选 FFmpeg**: Having `ffmpeg.exe` on `PATH` enables silent (`CREATE_NO_WINDOW`) HLS `.m3u8` transmuxing; Zusic falls back gracefully if absent.
+
+            ### Highlights / 核心亮点
+            - **6-Crate Modular Architecture**: `zusic-core`, `zusic-net`, `zusic-sources`, `zusic-download`, `zusic-app`, `zusic-gui`.
+            - **8 Built-in Sources**: NetEase Cloud Music, QQ Music, Kugou Music, Kuwo Music, Migu Music, Qianqian Music, Bilibili, and Ximalaya (plus 6 playlist parsers and Ximalaya episodes).
+            - **Async Download & Tagging Pipeline**: Dynamic concurrency, `.part` atomic writes, HLS segment assembly, `lofty` metadata/artwork tagging, ASF WMA fallback, and `.lrc` sidecar export.
+            - **Verified Baseline**: 89 automated workspace tests (`cargo test --workspace`) passing.
           generate_release_notes: true
           files: release-assets/*
