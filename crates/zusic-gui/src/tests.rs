@@ -536,7 +536,7 @@ fn test_gui_app_full_e2e_workflow_headless() {
 
     let detail = TrackDetailDialog::new(single_track);
     assert_eq!(detail.metadata_rows().len(), 14);
-    assert!(CookieHelpDialog::HELP_TEXT.contains("Accepted Cookie Formats"));
+    assert!(CookieHelpDialog::HELP_TEXT.contains("支持的 Cookie 格式"));
 
     let removed = app.downloads_tab.clear_completed(&service);
     assert!(removed >= 2);

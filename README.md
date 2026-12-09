@@ -21,7 +21,7 @@ A lightweight, pure native Windows desktop multi-source music search and downloa
 3. Optionally verify the file checksum against `SHA256SUMS.txt`.
 4. Double-click `Zusic.exe` to run directly — single-file portable execution with **no installer**, **no console window**, and **no WebView2 / Electron / browser runtime**.
 
-> **Automatic Environment & FFmpeg Check**: On startup, Zusic automatically inspects local runtime directories and checks whether `ffmpeg.exe` is available (for lossless HLS `.m3u8` transmuxing). If `ffmpeg.exe` is missing, Zusic opens a native **Environment & Dependencies** modal and automatically downloads/extracts `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe` (with live progress, mirror fallback, and toggle options in Settings). If offline or cancelled, Zusic gracefully falls back to native segment assembly.
+> **Automatic Environment & FFmpeg Check**: On startup, Zusic automatically inspects local runtime directories and checks whether `ffmpeg.exe` is available (for lossless HLS `.m3u8` transmuxing). If `ffmpeg.exe` is missing, Zusic opens a native Simplified Chinese **运行环境与依赖检测** modal and automatically downloads/installs `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe` via Mainland China friendly mirrors (`npmmirror` primary + `gh-proxy` secondary, with live progress and toggle options in Settings). If offline or cancelled, Zusic gracefully falls back to native segment assembly.
 
 ## Supported Platforms
 

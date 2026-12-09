@@ -584,7 +584,7 @@ fn test_headless_gui_app_full_e2e_workflow() {
     // Cookie help dialog state
     app.open_cookie_help();
     assert!(app.cookie_help_open);
-    assert!(CookieHelpDialog::HELP_TEXT.contains("Accepted Cookie Formats"));
+    assert!(CookieHelpDialog::HELP_TEXT.contains("支持的 Cookie 格式"));
     app.close_dialogs();
     assert!(!app.cookie_help_open);
 

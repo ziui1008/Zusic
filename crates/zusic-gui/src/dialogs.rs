@@ -3,7 +3,7 @@
 use egui_extras::{Column, TableBuilder};
 use zusic_core::{DependencyStatus, EnvironmentReport, SongInfo};
 
-use crate::theme::Palette;
+use crate::theme::{env_stage_zh, Palette};
 
 #[derive(Debug, Clone)]
 pub struct EpisodePickerDialog {
@@ -102,9 +102,9 @@ impl EpisodePickerDialog {
     pub fn show(&mut self, ctx: &egui::Context) -> Option<bool> {
         let mut open = true;
         let mut action: Option<bool> = None;
-        let title_name = self.parent_song.song_name.as_deref().unwrap_or("Episodes");
+        let title_name = self.parent_song.song_name.as_deref().unwrap_or("剧集列表");
 
-        egui::Window::new(format!("Episodes - {title_name}"))
+        egui::Window::new(format!("剧集选择 - {title_name}"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -114,29 +114,29 @@ impl EpisodePickerDialog {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let header_title = format!(
-                        "{} — {} ({} episodes)",
-                        self.parent_song.song_name.as_deref().unwrap_or("Album"),
-                        self.parent_song.singers.as_deref().unwrap_or("Unknown"),
+                        "{} — {}（共 {} 集）",
+                        self.parent_song.song_name.as_deref().unwrap_or("专辑"),
+                        self.parent_song.singers.as_deref().unwrap_or("未知"),
                         self.episodes.len()
                     );
                     ui.strong(header_title);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.colored_label(
                             Palette::TEXT_SECONDARY,
-                            format!("Subfolder: {}", self.parent_folder),
+                            format!("保存子目录: {}", self.parent_folder),
                         );
                     });
                 });
                 ui.add_space(6.0);
 
                 ui.horizontal(|ui| {
-                    if ui.button("Select All").clicked() {
+                    if ui.button("全选").clicked() {
                         self.select_all();
                     }
-                    if ui.button("Invert").clicked() {
+                    if ui.button("反选").clicked() {
                         self.invert_selection();
                     }
-                    if ui.button("Clear").clicked() {
+                    if ui.button("清空").clicked() {
                         self.clear_selection();
                     }
                 });
@@ -159,7 +159,7 @@ impl EpisodePickerDialog {
                             .column(Column::initial(85.0).at_least(60.0))
                             .column(Column::initial(65.0).at_least(50.0))
                             .header(24.0, |mut header| {
-                                for h in ["Pick", "#", "Episode Title", "Duration", "Size", "Format"] {
+                                for h in ["选", "#", "剧集标题", "时长", "大小", "格式"] {
                                     header.col(|ui| {
                                         ui.strong(h);
                                     });
@@ -179,7 +179,7 @@ impl EpisodePickerDialog {
                                         ui.label((idx + 1).to_string());
                                     });
                                     row.col(|ui| {
-                                        let fallback = format!("Episode {}", idx + 1);
+                                        let fallback = format!("第 {} 集", idx + 1);
                                         ui.label(ep.song_name.as_deref().unwrap_or(&fallback));
                                     });
                                     row.col(|ui| {
@@ -202,14 +202,14 @@ impl EpisodePickerDialog {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         Palette::TEXT_SECONDARY,
-                        format!("{} / {} selected", self.selected_count(), self.episodes.len()),
+                        format!("已选 {} / 共 {} 集", self.selected_count(), self.episodes.len()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
+                        if ui.button("取消").clicked() {
                             action = Some(false);
                         }
                         let dl_btn = egui::Button::new(
-                            egui::RichText::new("Download Selected").color(Palette::ACCENT_TEXT),
+                            egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT),
                         )
                         .fill(Palette::ACCENT);
                         if ui.add(dl_btn).clicked() {
@@ -250,13 +250,13 @@ impl TrackDetailDialog {
                     .unwrap_or_default()
             });
         vec![
-            ("Title", self.song.song_name.clone().unwrap_or_default()),
-            ("Artists", self.song.singers.clone().unwrap_or_default()),
-            ("Album", self.song.album.clone().unwrap_or_default()),
-            ("Source", self.song.source.clone().unwrap_or_default()),
-            ("Identifier", self.song.identifier.clone().unwrap_or_default()),
+            ("歌曲名", self.song.song_name.clone().unwrap_or_default()),
+            ("歌手", self.song.singers.clone().unwrap_or_default()),
+            ("专辑", self.song.album.clone().unwrap_or_default()),
+            ("音源", self.song.source.clone().unwrap_or_default()),
+            ("标识 ID", self.song.identifier.clone().unwrap_or_default()),
             (
-                "Format",
+                "格式",
                 self.song
                     .ext
                     .as_deref()
@@ -264,15 +264,15 @@ impl TrackDetailDialog {
                     .to_ascii_uppercase(),
             ),
             (
-                "Duration",
+                "时长",
                 self.song
                     .duration
                     .clone()
                     .unwrap_or_else(|| "-:-:-".to_string()),
             ),
-            ("Size", size_str),
+            ("大小", size_str),
             (
-                "Bitrate / Codec",
+                "码率 / 编码",
                 format!(
                     "{} kbps / {}",
                     self.song
@@ -283,7 +283,7 @@ impl TrackDetailDialog {
                 ),
             ),
             (
-                "Sample Rate / Ch",
+                "采样率 / 声道",
                 format!(
                     "{} Hz / {}",
                     self.song
@@ -296,14 +296,14 @@ impl TrackDetailDialog {
                         .unwrap_or_else(|| "-".to_string())
                 ),
             ),
-            ("Protocol", self.song.protocol.clone()),
-            ("Cover URL", self.song.cover_url.clone().unwrap_or_default()),
+            ("协议", self.song.protocol.clone()),
+            ("封面链接", self.song.cover_url.clone().unwrap_or_default()),
             (
-                "Download URL",
+                "下载链接",
                 self.song.download_url.clone().unwrap_or_default(),
             ),
             (
-                "Parent Folder",
+                "上级文件夹",
                 self.song.parent_folder.clone().unwrap_or_default(),
             ),
         ]
@@ -313,10 +313,10 @@ impl TrackDetailDialog {
     pub fn show(&self, ctx: &egui::Context) -> bool {
         let mut open = true;
         let mut closed = false;
-        let title_name = self.song.song_name.as_deref().unwrap_or("Unknown");
+        let title_name = self.song.song_name.as_deref().unwrap_or("未知曲目");
         let rows = self.metadata_rows();
 
-        egui::Window::new(format!("Track Details - {title_name}"))
+        egui::Window::new(format!("曲目详情 - {title_name}"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -327,14 +327,14 @@ impl TrackDetailDialog {
                 egui::Frame::group(ui.style())
                     .fill(Palette::SURFACE)
                     .show(ui, |ui| {
-                        ui.strong("Metadata");
+                        ui.strong("音频元数据");
                         ui.add_space(4.0);
                         egui::Grid::new("track_detail_meta_grid")
                             .num_columns(2)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
                                 for (label, val) in &rows {
-                                    ui.label(format!("{label}:"));
+                                    ui.label(format!("{label}："));
                                     let mut readonly_val = val.clone();
                                     ui.add(
                                         egui::TextEdit::singleline(&mut readonly_val)
@@ -347,7 +347,7 @@ impl TrackDetailDialog {
                     });
 
                 ui.add_space(6.0);
-                ui.strong("Lyrics");
+                ui.strong("歌词内容");
                 let lyric_h = (ui.available_height() - 38.0).max(100.0);
                 egui::Frame::group(ui.style())
                     .fill(Palette::SURFACE)
@@ -360,7 +360,7 @@ impl TrackDetailDialog {
                                     .lyric
                                     .as_deref()
                                     .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("(No lyrics available)")
+                                    .unwrap_or("（暂无歌词）")
                                     .to_string();
                                 ui.add(
                                     egui::TextEdit::multiline(&mut lyric_buf)
@@ -372,7 +372,7 @@ impl TrackDetailDialog {
 
                 ui.add_space(6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if ui.button("关闭").clicked() {
                         closed = true;
                     }
                 });
@@ -387,29 +387,29 @@ pub struct CookieHelpDialog;
 
 impl CookieHelpDialog {
     pub const HELP_TEXT: &'static str = "\
-Accepted Cookie Formats
------------------------
-1. Semicolon-separated browser Cookie header string:
+支持的 Cookie 格式
+------------------
+1. 分号分隔的浏览器 Cookie 字符串：
    MUSIC_U=abc123; __csrf=xyz789
 
-2. JSON object string:
+2. JSON 对象字符串：
    {\"MUSIC_U\": \"abc123\", \"__csrf\": \"xyz789\"}
 
-Request Phases
---------------
-- Search Cookies: sent during keyword search API calls.
-- Parse Cookies: sent during track/playlist URL resolution.
-- Download Cookies: sent when streaming audio & fetching covers.
+请求阶段说明
+------------
+- 搜索 Cookie：在关键词搜索接口请求时携带。
+- 解析 Cookie：在获取曲目播放链接或歌单解析时携带。
+- 下载 Cookie：在拉取音频流与专辑封面时携带。
 
-Override Precedence
+覆盖优先级
+----------
+1. 音源内置默认请求参数
+2. 全局请求头 / Cookie / 代理
+3. 分音源独立覆盖配置（设置 -> 请求覆盖）
+
+自定义请求头 (JSON)
 -------------------
-1. Built-in source adapter defaults
-2. Global headers / cookies / proxy
-3. Per-source overrides (Settings -> Request Overrides)
-
-Custom Headers (JSON)
----------------------
-Must be a JSON object mapping string header names to values:
+必须是字符串键值对 JSON 对象：
    {\"Referer\": \"https://music.163.com/\", \"X-Custom\": \"1\"}
 ";
 
@@ -417,7 +417,7 @@ Must be a JSON object mapping string header names to values:
         let mut open = true;
         let mut closed = false;
 
-        egui::Window::new("Cookies & Headers Override Help")
+        egui::Window::new("Cookie 与请求头格式帮助")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -442,7 +442,7 @@ Must be a JSON object mapping string header names to values:
 
                 ui.add_space(6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if ui.button("关闭").clicked() {
                         closed = true;
                     }
                 });
@@ -483,7 +483,7 @@ impl EnvCheckDialog {
         let mut open = true;
         let mut action = EnvCheckDialogAction::None;
 
-        egui::Window::new("Environment & Dependencies")
+        egui::Window::new("运行环境与依赖检测")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -492,7 +492,7 @@ impl EnvCheckDialog {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(
-                    "Zusic checks local runtime dependencies at startup. If FFmpeg is missing, it can be automatically downloaded to your local user folder.",
+                    "Zusic 在启动时会自动检测本地运行环境与依赖；若缺少 FFmpeg，将自动从国内镜像源下载安装至用户本地目录。",
                 );
                 ui.add_space(6.0);
 
@@ -560,7 +560,7 @@ impl EnvCheckDialog {
                             ui.centered_and_justified(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label("Checking runtime environment...");
+                                    ui.label("正在检测本地运行环境...");
                                 });
                             });
                         }
@@ -570,26 +570,27 @@ impl EnvCheckDialog {
 
                 if install_state.installing {
                     let frac = (install_state.progress_pct / 100.0).clamp(0.0, 1.0);
+                    let stage_zh = env_stage_zh(&install_state.stage);
                     let bar_text = if install_state.total_bytes > 0 {
                         format!(
                             "{}: {:.1}% ({:.2} / {:.2} MB)",
-                            install_state.stage,
+                            stage_zh,
                             install_state.progress_pct,
                             install_state.bytes_downloaded as f64 / (1024.0 * 1024.0),
                             install_state.total_bytes as f64 / (1024.0 * 1024.0),
                         )
                     } else if install_state.bytes_downloaded > 0 {
                         format!(
-                            "{}: {:.2} MB downloaded",
-                            install_state.stage,
+                            "{}: 已下载 {:.2} MB",
+                            stage_zh,
                             install_state.bytes_downloaded as f64 / (1024.0 * 1024.0),
                         )
                     } else {
-                        format!("{} FFmpeg...", install_state.stage)
+                        format!("{} FFmpeg...", stage_zh)
                     };
                     ui.add(egui::ProgressBar::new(frac).text(bar_text).animate(true));
                 } else if let Some(ref err) = install_state.error {
-                    ui.colored_label(Palette::DANGER, format!("Install failed: {err}"));
+                    ui.colored_label(Palette::DANGER, format!("安装失败: {err}"));
                 } else if let Some(ref ok_msg) = install_state.success_message {
                     ui.colored_label(Palette::SUCCESS, ok_msg);
                 }
@@ -600,22 +601,22 @@ impl EnvCheckDialog {
                     .unwrap_or(false);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if ui.button("关闭").clicked() {
                         action = EnvCheckDialogAction::Close;
                     }
                     if ui
-                        .add_enabled(!install_state.installing, egui::Button::new("Re-check"))
+                        .add_enabled(!install_state.installing, egui::Button::new("重新检测"))
                         .clicked()
                     {
                         action = EnvCheckDialogAction::Recheck;
                     }
                     if install_state.installing {
-                        if ui.button("Cancel Download").clicked() {
+                        if ui.button("取消下载").clicked() {
                             action = EnvCheckDialogAction::CancelInstall;
                         }
                     } else if has_missing_ffmpeg {
                         let btn = egui::Button::new(
-                            egui::RichText::new("Install FFmpeg").color(Palette::ACCENT_TEXT),
+                            egui::RichText::new("安装 FFmpeg").color(Palette::ACCENT_TEXT),
                         )
                         .fill(Palette::ACCENT);
                         if ui.add(btn).clicked() {

@@ -45,6 +45,12 @@ fn main() -> std::process::ExitCode {
     };
 
     let resolved_config_path = cli.config.clone().unwrap_or_else(default_config_path);
+    tracing::info!(
+        "Zusic v{} starting (config: {}, withdraw: {})",
+        env!("CARGO_PKG_VERSION"),
+        resolved_config_path.display(),
+        cli.withdraw
+    );
     let mut builder = ZusicAppService::builder()
         .config_path(resolved_config_path)
         .event_bus(Arc::clone(&event_bus));

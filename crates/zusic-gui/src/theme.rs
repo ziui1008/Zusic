@@ -196,3 +196,37 @@ pub fn reveal_file_in_explorer(path: &Path) -> Result<(), String> {
     let target = path.parent().unwrap_or(path);
     open_folder_in_explorer(target)
 }
+
+pub fn source_display_name_zh<'a>(source_id: &str, fallback: &'a str) -> &'a str {
+    match source_id {
+        "NeteaseMusicClient" => "网易云音乐",
+        "QQMusicClient" => "QQ音乐",
+        "KugouMusicClient" => "酷狗音乐",
+        "KuwoMusicClient" => "酷我音乐",
+        "MiguMusicClient" => "咪咕音乐",
+        "QianqianMusicClient" => "千千音乐",
+        "BilibiliMusicClient" => "哔哩哔哩",
+        "XimalayaMusicClient" => "喜马拉雅",
+        _ => fallback,
+    }
+}
+
+pub fn task_status_zh(status: zusic_core::TaskStatus) -> &'static str {
+    match status {
+        zusic_core::TaskStatus::Queued => "排队中",
+        zusic_core::TaskStatus::Downloading => "下载中",
+        zusic_core::TaskStatus::Tagging => "写入标签",
+        zusic_core::TaskStatus::Completed => "已完成",
+        zusic_core::TaskStatus::Failed => "失败",
+        zusic_core::TaskStatus::Cancelled => "已取消",
+    }
+}
+
+pub fn env_stage_zh(stage: &str) -> &str {
+    match stage {
+        "downloading" => "正在下载",
+        "extracting" => "正在解压安装",
+        "verifying" => "正在校验",
+        _ => stage,
+    }
+}

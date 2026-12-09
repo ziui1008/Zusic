@@ -5,6 +5,14 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-09
+
+### Changed
+- **Mainland China Mirror Chain**: Prioritized `npmmirror` (`ffmpeg-static` PE binary) and `gh-proxy.com` ahead of `gyan.dev` so Mainland China users do not need direct GitHub access for FFmpeg auto-installation.
+- **Full Simplified Chinese Desktop UI**: Localized all GUI tabs, search/source bars, table headers, modal dialogs, status bar, and validation messages into Simplified Chinese.
+- **Startup & Environment Logging**: Added structured startup, environment check, mirror download, and installation logs to `zusic.log` and the GUI log drawer.
+- **README**: Placed the Simplified Chinese link before English in both `README.md` and `README.zh-CN.md`.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

@@ -1931,3 +1931,40 @@ async fn test_env_check_and_ffmpeg_mirror_fallback_and_cancel() {
     assert_eq!(cancel_res.unwrap_err().code, ErrorCode::Cancelled);
     assert!(!tools_cancel.join("ffmpeg.exe").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_install_ffmpeg_direct_pe_binary_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tools_dir = tmp.path().join("tools_pe");
+    let fake_pe = b"MZ\x90\x00\x03\x00\x00\x00DIRECT_FFMPEG_BINARY".to_vec();
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("content-length".to_string(), fake_pe.len().to_string());
+    let transport = Arc::new(MockTransport::from_responses(vec![
+        Ok(TransportResponse::from_bytes(
+            200,
+            "https://mirror.test/ffmpeg-win32-x64",
+            hdrs,
+            fake_pe.clone(),
+        )),
+    ]));
+    let client = Arc::new(HttpClient::with_transport(AppConfig::default(), transport));
+    let urls = vec!["https://mirror.test/ffmpeg-win32-x64".to_string()];
+
+    let (installed, _) = install_ffmpeg_with_options(
+        client,
+        tools_dir.clone(),
+        &urls,
+        CancellationToken::new(),
+        false,
+        None,
+    )
+    .await
+    .expect("direct PE binary install should succeed");
+
+    assert!(installed.exists());
+    assert_eq!(std::fs::read(&installed).unwrap(), fake_pe);
+    assert!(std::fs::read_dir(&tools_dir)
+        .unwrap()
+        .flatten()
+        .all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
+}

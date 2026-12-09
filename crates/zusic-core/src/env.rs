@@ -15,11 +15,11 @@ pub enum DependencyStatus {
 impl DependencyStatus {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Ready => "Ready",
-            Self::Missing => "Missing",
-            Self::Installing => "Installing",
-            Self::Warning => "Warning",
-            Self::Failed => "Failed",
+            Self::Ready => "就绪",
+            Self::Missing => "缺失",
+            Self::Installing => "安装中",
+            Self::Warning => "警告",
+            Self::Failed => "失败",
         }
     }
 }

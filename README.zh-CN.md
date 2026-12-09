@@ -21,7 +21,7 @@
 3. 可对照 `SHA256SUMS.txt` 校验文件 SHA-256 哈希。
 4. 双击 `Zusic.exe` 即可直接运行：单文件免安装、**无控制台黑框**、**不依赖 WebView2 / Electron / 本地网页服务**。
 
-> **开机依赖自检与 FFmpeg 自动安装**：Zusic 启动时会自动检测本地目录与 `ffmpeg.exe` 环境；若检测到缺失 `ffmpeg.exe`（用于无损 HLS `.m3u8` 混流），会自动弹出原生 **Environment & Dependencies** 窗口，在后台流式下载并纯 Rust 解压安装至 `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe`（支持镜像回退、实时进度条、取消与设置项开关）。若处于离线或主动取消，程序也会优雅降级为纯本地分片拼接。
+> **开机依赖自检与 FFmpeg 自动安装**：Zusic 启动时会自动检测本地目录与 `ffmpeg.exe` 环境；若检测到缺失 `ffmpeg.exe`（用于无损 HLS `.m3u8` 混流），会自动弹出纯中文原生 **运行环境与依赖检测** 窗口，默认通过国内镜像源（首选 `npmmirror`、`gh-proxy` 次之，免直连 GitHub）流式下载安装至 `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe`（支持实时进度条、取消与设置项开关）。若处于离线或主动取消，程序也会优雅降级为纯本地分片拼接。
 
 ## 支持平台
 

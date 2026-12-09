@@ -8,7 +8,7 @@ use zusic_app::ZusicAppService;
 use zusic_core::{AppEvent, DownloadTask, TaskStatus};
 
 use crate::search_tab::source_display_name;
-use crate::theme::{open_folder_in_explorer, reveal_file_in_explorer, Palette};
+use crate::theme::{open_folder_in_explorer, reveal_file_in_explorer, task_status_zh, Palette};
 
 pub fn format_bytes(num: u64) -> String {
     if num == 0 {
@@ -123,7 +123,7 @@ impl DownloadsTab {
                         .unwrap_or(task_id.as_str())
                         .to_string();
                     self.upsert_task(t.clone());
-                    return Some(format!("Download [{}]: {title}", status.as_str()));
+                    return Some(format!("下载 [{}]: {title}", task_status_zh(*status)));
                 }
                 None
             }
@@ -249,7 +249,7 @@ impl DownloadsTab {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         Palette::TEXT_SECONDARY,
-                        format!("{active} Active / {total} Total"),
+                        format!("{active} 进行中 / 共 {total} 项"),
                     );
                     ui.add_space(8.0);
                     let bar_w = (ui.available_width() - 60.0).max(120.0);
@@ -265,21 +265,21 @@ impl DownloadsTab {
 
         // Action bar
         ui.horizontal(|ui| {
-            if ui.button("Cancel Selected").clicked() {
+            if ui.button("取消所选").clicked() {
                 self.cancel_selected(service);
             }
-            if ui.button("Cancel All").clicked() {
+            if ui.button("全部取消").clicked() {
                 self.cancel_all(service);
             }
-            if ui.button("Retry Failed").clicked() {
+            if ui.button("重试失败项").clicked() {
                 self.retry_failed(service);
             }
-            if ui.button("Clear Completed").clicked() {
+            if ui.button("清除已完成").clicked() {
                 self.clear_completed(service);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Open Output Folder").clicked() {
+                if ui.button("打开输出目录").clicked() {
                     let _ = self.open_output_folder(service);
                 }
             });
@@ -319,16 +319,16 @@ impl DownloadsTab {
                     .column(Column::remainder().at_least(100.0)) // Message
                     .header(24.0, |mut header| {
                         for title in [
-                            "Title",
-                            "Artists",
-                            "Source",
-                            "Format",
-                            "Progress",
-                            "Size",
-                            "Speed",
-                            "Status",
-                            "Save Path",
-                            "Message",
+                            "歌曲名",
+                            "歌手",
+                            "来源",
+                            "格式",
+                            "进度",
+                            "大小",
+                            "速度",
+                            "状态",
+                            "保存路径",
+                            "说明",
                         ] {
                             header.col(|ui| {
                                 ui.strong(title);
@@ -370,7 +370,7 @@ impl DownloadsTab {
                             };
 
                             row.col(|ui| {
-                                ui.label(song.song_name.as_deref().unwrap_or("Unknown"));
+                                ui.label(song.song_name.as_deref().unwrap_or("未知"));
                             });
                             row.col(|ui| {
                                 ui.label(song.singers.as_deref().unwrap_or(""));
@@ -391,7 +391,7 @@ impl DownloadsTab {
                                 ui.label(format_speed(task.speed_bps));
                             });
                             row.col(|ui| {
-                                ui.colored_label(status_color, task.status.as_str());
+                                ui.colored_label(status_color, task_status_zh(task.status));
                             });
                             row.col(|ui| {
                                 ui.label(task.output_path.as_deref().unwrap_or(""));

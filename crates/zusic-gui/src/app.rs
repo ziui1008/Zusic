@@ -16,7 +16,7 @@ use crate::downloads_tab::DownloadsTab;
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
 use crate::settings_tab::{SettingsTab, SettingsTabAction};
-use crate::theme::Palette;
+use crate::theme::{env_stage_zh, source_display_name_zh, Palette};
 
 pub const MAX_LOG_LINES: usize = 1000;
 pub const MAX_EVENTS_PER_PUMP: usize = 100;
@@ -32,10 +32,10 @@ pub enum ActiveTab {
 impl ActiveTab {
     pub fn title(&self) -> &'static str {
         match self {
-            Self::Search => "Search Results",
-            Self::Playlist => "Playlist Parser",
-            Self::Downloads => "Downloads",
-            Self::Settings => "Settings",
+            Self::Search => "搜索结果",
+            Self::Playlist => "歌单解析",
+            Self::Downloads => "下载管理",
+            Self::Settings => "设置",
         }
     }
 
@@ -129,7 +129,7 @@ impl GuiApp {
             env_install_state: EnvInstallViewState::default(),
             logs_visible: false,
             log_lines: VecDeque::new(),
-            status_text: "Ready".to_string(),
+            status_text: "就绪".to_string(),
             is_busy: false,
         };
         app.load_initial_logs();
@@ -232,7 +232,7 @@ impl GuiApp {
     pub fn trigger_search(&mut self) -> Option<String> {
         let kw = self.keyword.trim().to_string();
         if kw.is_empty() {
-            self.status_text = "Please enter a search keyword.".to_string();
+            self.status_text = "请输入搜索关键词。".to_string();
             return None;
         }
 
@@ -248,7 +248,7 @@ impl GuiApp {
             .collect();
 
         if sources.is_empty() {
-            self.status_text = "Please select at least one enabled source.".to_string();
+            self.status_text = "请至少选择一个启用的音源。".to_string();
             return None;
         }
 
@@ -267,14 +267,14 @@ impl GuiApp {
                 self.active_search_id = Some(op_id.clone());
                 self.is_busy = true;
                 self.status_text = format!(
-                    "Searching '{kw}' across {} source(s)...",
+                    "正在 {} 个音源中搜索“{kw}”...",
                     sources.len()
                 );
                 self.active_tab = ActiveTab::Search;
                 Some(op_id)
             }
             Err(err) => {
-                self.status_text = format!("Search failed to start: {err}");
+                self.status_text = format!("启动搜索失败: {err}");
                 None
             }
         }
@@ -283,7 +283,7 @@ impl GuiApp {
     pub fn cancel_search(&mut self) -> bool {
         if let Some(ref op_id) = self.active_search_id {
             let ok = self.service.cancel_operation(op_id);
-            self.status_text = "Cancelling search...".to_string();
+            self.status_text = "正在取消搜索...".to_string();
             ok
         } else {
             false
@@ -379,7 +379,7 @@ impl GuiApp {
             self.env_dialog_open = true;
         }
         if let Err(err) = self.service.start_environment_check() {
-            self.status_text = format!("Environment check failed to start: {err}");
+            self.status_text = format!("启动环境检测失败: {err}");
         }
     }
 
@@ -400,12 +400,12 @@ impl GuiApp {
         match self.service.start_install_dependency("ffmpeg") {
             Ok(op_id) => {
                 self.active_env_install_op = Some(op_id);
-                self.status_text = "Downloading FFmpeg dependency...".to_string();
+                self.status_text = "正在从国内镜像下载 FFmpeg 依赖...".to_string();
             }
             Err(err) => {
                 self.env_install_state.installing = false;
                 self.env_install_state.error = Some(err.to_string());
-                self.status_text = format!("FFmpeg install failed to start: {err}");
+                self.status_text = format!("启动 FFmpeg 安装失败: {err}");
             }
         }
     }
@@ -413,7 +413,7 @@ impl GuiApp {
     pub fn cancel_env_install(&mut self) {
         if let Some(ref op_id) = self.active_env_install_op {
             self.service.cancel_operation(op_id);
-            self.status_text = "Cancelling FFmpeg download...".to_string();
+            self.status_text = "正在取消 FFmpeg 下载...".to_string();
         }
     }
 
@@ -436,14 +436,14 @@ impl GuiApp {
     fn on_tasks_enqueued(&mut self, tasks: &[DownloadTask]) {
         if !tasks.is_empty() {
             self.downloads_tab.add_tasks(tasks.to_vec());
-            self.status_text = format!("Enqueued {} download task(s).", tasks.len());
+            self.status_text = format!("已加入 {} 个下载任务。", tasks.len());
         }
     }
 
     fn on_config_saved(&mut self, new_cfg: &AppConfig) {
         self.sync_source_checks_from_config(new_cfg);
         self.status_text = format!(
-            "Settings saved (output: {}, threads: {}).",
+            "设置已保存（输出目录: {}，并发线程: {}）。",
             new_cfg.work_dir, new_cfg.default_threads
         );
     }
@@ -472,7 +472,7 @@ impl GuiApp {
                 if self.active_search_id.as_deref() == Some(search_id.as_str()) {
                     self.is_busy = true;
                     self.status_text = format!(
-                        "Searching '{keyword}' across {} source(s)...",
+                        "正在 {} 个音源中搜索“{keyword}”...",
                         sources.len()
                     );
                 }
@@ -484,8 +484,9 @@ impl GuiApp {
                 ..
             } => {
                 if self.active_search_id.as_deref() == Some(search_id.as_str()) {
+                    let src_zh = source_display_name_zh(&source, &source);
                     self.status_text = if message.is_empty() {
-                        format!("Searching {source}...")
+                        format!("正在搜索 {src_zh}...")
                     } else {
                         message
                     };
@@ -499,7 +500,8 @@ impl GuiApp {
             } => {
                 if self.active_search_id.as_deref() == Some(search_id.as_str()) {
                     tracing::warn!("Search error ({}): {}", source, error_message);
-                    self.status_text = format!("Search warning ({source}): {error_message}");
+                    let src_zh = source_display_name_zh(&source, &source);
+                    self.status_text = format!("搜索警告 ({src_zh}): {error_message}");
                 }
             }
             AppEvent::SearchCompleted {
@@ -520,16 +522,16 @@ impl GuiApp {
                 self.active_search_id = None;
                 self.is_busy = false;
                 if cancelled {
-                    self.status_text = "Search cancelled.".to_string();
+                    self.status_text = "搜索已取消。".to_string();
                 } else {
                     let total = results.len();
                     self.search_tab.set_results(results, keyword);
                     let err_suffix = if errors.is_empty() {
                         String::new()
                     } else {
-                        format!(" ({} source error(s))", errors.len())
+                        format!("（{} 个音源返回错误）", errors.len())
                     };
-                    self.status_text = format!("Search complete: {total} result(s){err_suffix}.");
+                    self.status_text = format!("搜索完成：共 {total} 条结果{err_suffix}。");
                 }
             }
             ref ev @ (AppEvent::PlaylistStarted { .. }
@@ -572,8 +574,12 @@ impl GuiApp {
                 self.env_check_triggered_by_startup = false;
                 self.env_report = Some(report.clone());
                 if missing_ffmpeg {
+                    tracing::info!(
+                        "Startup environment check: FFmpeg missing (auto_install={})",
+                        self.service.config().auto_install_missing_deps
+                    );
                     self.status_text =
-                        "Environment check: FFmpeg missing (optional for direct downloads, required for lossless HLS).".to_string();
+                        "环境检测：缺少 FFmpeg（常规下载可正常使用，HLS 无损混流需安装）。".to_string();
                     if startup_auto {
                         self.env_dialog_open = true;
                         if self.service.config().auto_install_missing_deps
@@ -582,8 +588,15 @@ impl GuiApp {
                             self.trigger_install_ffmpeg();
                         }
                     }
-                } else if self.status_text == "Ready" || startup_auto {
-                    self.status_text = "Environment check passed (FFmpeg ready).".to_string();
+                } else {
+                    tracing::info!(
+                        "Environment check passed (ffmpeg_path={:?}, ffmpeg_version={:?})",
+                        report.ffmpeg_path,
+                        report.ffmpeg_version
+                    );
+                    if self.status_text == "就绪" || self.status_text == "Ready" || startup_auto {
+                        self.status_text = "环境检测通过（FFmpeg 已就绪）。".to_string();
+                    }
                 }
             }
             AppEvent::EnvInstallProgress {
@@ -600,10 +613,11 @@ impl GuiApp {
                     self.env_install_state.bytes_downloaded = bytes_downloaded;
                     self.env_install_state.total_bytes = total_bytes;
                     self.env_install_state.progress_pct = progress_pct as f32;
+                    let stage_zh = env_stage_zh(&stage);
                     self.status_text = if total_bytes > 0 {
-                        format!("Installing FFmpeg ({stage}): {progress_pct:.1}%")
+                        format!("FFmpeg {stage_zh}: {progress_pct:.1}%")
                     } else {
-                        format!("Installing FFmpeg ({stage})...")
+                        format!("FFmpeg {stage_zh}...")
                     };
                 }
             }
@@ -629,14 +643,16 @@ impl GuiApp {
                             .as_deref()
                             .map(|v| format!(" {v}"))
                             .unwrap_or_default();
-                        let path_txt = installed_path.as_deref().unwrap_or("tools dir");
-                        let msg = format!("FFmpeg{ver_txt} installed to {path_txt}");
+                        let path_txt = installed_path.as_deref().unwrap_or("本地工具目录");
+                        let msg = format!("FFmpeg{ver_txt} 已安装至 {path_txt}");
+                        tracing::info!("{}", msg);
                         self.env_install_state.success_message = Some(msg.clone());
                         self.status_text = msg;
                     } else {
-                        let err = error_message.unwrap_or_else(|| "Unknown error".to_string());
+                        let err = error_message.unwrap_or_else(|| "未知错误".to_string());
+                        tracing::warn!("FFmpeg install failed: {}", err);
                         self.env_install_state.error = Some(err.clone());
-                        self.status_text = format!("FFmpeg install failed: {err}");
+                        self.status_text = format!("FFmpeg 安装失败: {err}");
                     }
                 }
             }
@@ -688,11 +704,11 @@ impl eframe::App for GuiApp {
             .show(ctx, |ui| {
                 // Row 1: Keyword + Search + Cancel
                 ui.horizontal(|ui| {
-                    ui.label("Keyword:");
+                    ui.label("关键词：");
                     let edit_w = (ui.available_width() - 160.0).max(160.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.keyword)
-                            .hint_text("Search song, artist, album, or podcast...")
+                            .hint_text("搜索歌曲、歌手、专辑或有声书...")
                             .desired_width(edit_w),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -701,7 +717,7 @@ impl eframe::App for GuiApp {
 
                     let searching = self.active_search_id.is_some();
                     let search_btn = egui::Button::new(
-                        egui::RichText::new("Search").color(Palette::ACCENT_TEXT),
+                        egui::RichText::new("搜索").color(Palette::ACCENT_TEXT),
                     )
                     .fill(Palette::ACCENT);
                     if ui.add(search_btn).clicked() {
@@ -709,7 +725,7 @@ impl eframe::App for GuiApp {
                     }
 
                     if ui
-                        .add_enabled(searching, egui::Button::new("Cancel"))
+                        .add_enabled(searching, egui::Button::new("取消"))
                         .clicked()
                     {
                         self.cancel_search();
@@ -720,7 +736,7 @@ impl eframe::App for GuiApp {
 
                 // Row 2: Source checkboxes + All + Mainstream 5
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(Palette::TEXT_SECONDARY, "Sources:");
+                    ui.colored_label(Palette::TEXT_SECONDARY, "音源：");
                     let mut changed_id: Option<(String, bool)> = None;
                     for meta in &self.source_metadata {
                         let mut val = self
@@ -728,7 +744,8 @@ impl eframe::App for GuiApp {
                             .get(&meta.source_id)
                             .copied()
                             .unwrap_or(false);
-                        if ui.checkbox(&mut val, &meta.display_name).changed() {
+                        let label = source_display_name_zh(&meta.source_id, &meta.display_name);
+                        if ui.checkbox(&mut val, label).changed() {
                             changed_id = Some((meta.source_id.clone(), val));
                         }
                     }
@@ -737,10 +754,10 @@ impl eframe::App for GuiApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Mainstream 5").clicked() {
+                        if ui.button("主流 5 源").clicked() {
                             self.select_mainstream_five();
                         }
-                        if ui.button("All").clicked() {
+                        if ui.button("全选").clicked() {
                             self.select_all_sources();
                         }
                     });
@@ -780,7 +797,7 @@ impl eframe::App for GuiApp {
                         .inner_margin(6.0)
                         .corner_radius(4.0)
                         .show(ui, |ui| {
-                            ui.colored_label(Palette::LOG_FG, "Application Logs");
+                            ui.colored_label(Palette::LOG_FG, "应用运行日志");
                             ui.add_space(2.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("app_log_drawer_scroll")
@@ -805,26 +822,26 @@ impl eframe::App for GuiApp {
                     ui.colored_label(Palette::TEXT_SECONDARY, &self.status_text);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let toggle_text = if self.logs_visible {
-                            "Hide Logs"
+                            "收起日志"
                         } else {
-                            "Show Logs"
+                            "查看日志"
                         };
                         if ui.button(toggle_text).clicked() {
                             self.toggle_logs();
                         }
 
                         let env_label = if self.env_install_state.installing {
-                            "Env: Installing..."
+                            "环境：安装中..."
                         } else if self
                             .env_report
                             .as_ref()
                             .is_some_and(|r| !r.missing_installable_ids.is_empty())
                         {
-                            "Env: Missing FFmpeg"
+                            "环境：缺少 FFmpeg"
                         } else if self.env_report.is_some() {
-                            "Env: OK"
+                            "环境：正常"
                         } else {
-                            "Environment"
+                            "运行环境"
                         };
                         if ui.button(env_label).clicked() {
                             self.trigger_env_check(true);
@@ -911,7 +928,7 @@ impl eframe::App for GuiApp {
                         {
                             Ok(tasks) => self.on_tasks_enqueued(&tasks),
                             Err(err) => {
-                                self.status_text = format!("Episode download failed: {err}");
+                                self.status_text = format!("剧集下载加入队列失败: {err}");
                             }
                         }
                     }

@@ -5707,7 +5707,7 @@ dependencies = [
 
 [[package]]
 name = "zusic-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -5725,7 +5725,7 @@ dependencies = [
 
 [[package]]
 name = "zusic-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cargo_metadata",
  "chrono",
@@ -5743,7 +5743,7 @@ dependencies = [
 
 [[package]]
 name = "zusic-download"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -5773,7 +5773,7 @@ dependencies = [
 
 [[package]]
 name = "zusic-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cargo_metadata",
  "clap",
@@ -5794,7 +5794,7 @@ dependencies = [
 
 [[package]]
 name = "zusic-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "encoding_rs",
@@ -5821,7 +5821,7 @@ dependencies = [
 
 [[package]]
 name = "zusic-sources"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "aes-gcm",

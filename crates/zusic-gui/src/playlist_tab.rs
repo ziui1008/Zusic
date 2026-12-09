@@ -49,7 +49,7 @@ impl PlaylistTab {
             checked: Vec::new(),
             focused_index: None,
             playlist_name: String::new(),
-            status_text: "Enter a playlist URL and click Parse Playlist.".to_string(),
+            status_text: "请输入歌单链接后点击「解析歌单」。".to_string(),
             status_kind: BannerKind::Muted,
         }
     }
@@ -57,7 +57,7 @@ impl PlaylistTab {
     pub fn trigger_parse(&mut self, service: &ZusicAppService) -> Option<String> {
         let url = self.url_input.trim().to_string();
         if url.is_empty() {
-            self.status_text = "Please enter a playlist URL.".to_string();
+            self.status_text = "请输入歌单链接。".to_string();
             self.status_kind = BannerKind::Error;
             return None;
         }
@@ -67,12 +67,12 @@ impl PlaylistTab {
         match service.start_playlist_parse(&url) {
             Ok(req_id) => {
                 self.active_request_id = Some(req_id.clone());
-                self.status_text = "Resolving playlist URL...".to_string();
+                self.status_text = "正在解析歌单链接...".to_string();
                 self.status_kind = BannerKind::Muted;
                 Some(req_id)
             }
             Err(err) => {
-                self.status_text = format!("Failed to start playlist parse: {err}");
+                self.status_text = format!("启动歌单解析失败: {err}");
                 self.status_kind = BannerKind::Error;
                 None
             }
@@ -82,7 +82,7 @@ impl PlaylistTab {
     pub fn cancel_parse(&mut self, service: &ZusicAppService) -> bool {
         if let Some(ref req_id) = self.active_request_id {
             let ok = service.cancel_operation(req_id);
-            self.status_text = "Cancelling playlist parse...".to_string();
+            self.status_text = "正在取消歌单解析...".to_string();
             self.status_kind = BannerKind::Muted;
             ok
         } else {
@@ -107,7 +107,7 @@ impl PlaylistTab {
                     self.active_request_id = Some(request_id.clone());
                 }
                 if self.active_request_id.as_deref() == Some(request_id.as_str()) {
-                    self.status_text = format!("Parsing {playlist_url}...");
+                    self.status_text = format!("正在解析 {playlist_url}...");
                     self.status_kind = BannerKind::Muted;
                 }
                 None
@@ -120,7 +120,8 @@ impl PlaylistTab {
                 ..
             } => {
                 if self.active_request_id.as_deref() == Some(request_id.as_str()) {
-                    self.status_text = format!("Parsing ({source}): {completed}/{total}");
+                    let src_disp = source_display_name(service, Some(source.as_str()));
+                    self.status_text = format!("正在解析 ({src_disp}): {completed}/{total}");
                     self.status_kind = BannerKind::Muted;
                 }
                 None
@@ -143,29 +144,29 @@ impl PlaylistTab {
                 }
                 self.active_request_id = None;
                 if *cancelled {
-                    self.status_text = "Playlist parsing cancelled.".to_string();
+                    self.status_text = "歌单解析已取消。".to_string();
                     self.status_kind = BannerKind::Muted;
-                    return Some("Playlist parsing cancelled.".to_string());
+                    return Some("歌单解析已取消。".to_string());
                 }
                 self.playlist_name = if playlist_name.trim().is_empty() {
-                    "playlist".to_string()
+                    "歌单".to_string()
                 } else {
                     playlist_name.clone()
                 };
                 self.set_tracks(tracks.clone());
                 let src_disp = source_display_name(service, Some(source.as_str()));
                 let mut summary = format!(
-                    "[{src_disp}] {} — {} tracks loaded",
+                    "[{src_disp}] {} — 共加载 {} 首曲目",
                     self.playlist_name,
                     tracks.len()
                 );
                 if *failed_count > 0 {
-                    summary.push_str(&format!(" ({failed_count} failed)"));
+                    summary.push_str(&format!("（{failed_count} 首解析失败）"));
                 }
                 self.status_text = summary;
                 self.status_kind = BannerKind::Success;
                 Some(format!(
-                    "Playlist '{}': {} tracks.",
+                    "歌单“{}”：共 {} 首曲目。",
                     self.playlist_name,
                     tracks.len()
                 ))
@@ -183,7 +184,7 @@ impl PlaylistTab {
                     return None;
                 }
                 self.active_request_id = None;
-                let msg = format!("Playlist parse failed: {error_message}");
+                let msg = format!("歌单解析失败: {error_message}");
                 self.status_text = msg.clone();
                 self.status_kind = BannerKind::Error;
                 Some(msg)
@@ -265,10 +266,10 @@ impl PlaylistTab {
             .corner_radius(4.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Playlist URL:");
+                    ui.label("歌单链接：");
                     let is_parsing = self.active_request_id.is_some();
                     let edit = egui::TextEdit::singleline(&mut self.url_input)
-                        .hint_text("Paste NetEase / QQ / Kugou / Kuwo / Migu / Qianqian playlist URL...")
+                        .hint_text("粘贴网易云 / QQ / 酷狗 / 酷我 / 咪咕 / 千千歌单链接...")
                         .desired_width((ui.available_width() - 190.0).max(160.0));
                     let resp = ui.add(edit);
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -276,7 +277,7 @@ impl PlaylistTab {
                     }
 
                     let parse_btn = egui::Button::new(
-                        egui::RichText::new("Parse Playlist").color(Palette::ACCENT_TEXT),
+                        egui::RichText::new("解析歌单").color(Palette::ACCENT_TEXT),
                     )
                     .fill(Palette::ACCENT);
                     if ui.add_enabled(!is_parsing, parse_btn).clicked() {
@@ -284,7 +285,7 @@ impl PlaylistTab {
                     }
 
                     if ui
-                        .add_enabled(is_parsing, egui::Button::new("Cancel"))
+                        .add_enabled(is_parsing, egui::Button::new("取消"))
                         .clicked()
                     {
                         self.cancel_parse(service);
@@ -296,13 +297,13 @@ impl PlaylistTab {
 
         // Action toolbar + status banner
         ui.horizontal(|ui| {
-            if ui.button("Select All").clicked() {
+            if ui.button("全选").clicked() {
                 self.select_all();
             }
-            if ui.button("Invert").clicked() {
+            if ui.button("反选").clicked() {
                 self.invert_selection();
             }
-            if ui.button("Clear").clicked() {
+            if ui.button("清空").clicked() {
                 self.clear_selection();
             }
 
@@ -315,25 +316,25 @@ impl PlaylistTab {
             ui.colored_label(banner_color, &self.status_text);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Download All").clicked() {
+                if ui.button("全部下载").clicked() {
                     match self.download_all(service) {
                         Ok(tasks) if !tasks.is_empty() => {
                             action = PlaylistTabAction::TasksEnqueued(tasks);
                         }
                         Ok(_) => {
                             action = PlaylistTabAction::Status(
-                                "No playlist tracks loaded.".to_string(),
+                                "当前没有可下载的歌单曲目。".to_string(),
                             );
                         }
                         Err(err) => {
                             action = PlaylistTabAction::Status(format!(
-                                "Playlist download failed: {err}"
+                                "歌单下载加入队列失败: {err}"
                             ));
                         }
                     }
                 }
                 let dl_sel = egui::Button::new(
-                    egui::RichText::new("Download Selected").color(Palette::ACCENT_TEXT),
+                    egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT),
                 )
                 .fill(Palette::ACCENT);
                 if ui.add(dl_sel).clicked() {
@@ -343,12 +344,12 @@ impl PlaylistTab {
                         }
                         Ok(_) => {
                             action = PlaylistTabAction::Status(
-                                "No playlist tracks selected.".to_string(),
+                                "请先勾选需要下载的歌单曲目。".to_string(),
                             );
                         }
                         Err(err) => {
                             action = PlaylistTabAction::Status(format!(
-                                "Playlist download failed: {err}"
+                                "歌单下载加入队列失败: {err}"
                             ));
                         }
                     }
@@ -384,8 +385,8 @@ impl PlaylistTab {
                     .column(Column::remainder().at_least(70.0)) // Episodes
                     .header(24.0, |mut header| {
                         for title in [
-                            "Pick", "#", "Title", "Artists", "Album", "Duration", "Size",
-                            "Format", "Source", "Episodes",
+                            "选", "#", "歌曲名", "歌手", "专辑", "时长", "大小",
+                            "格式", "来源", "剧集",
                         ] {
                             header.col(|ui| {
                                 ui.strong(title);
@@ -402,7 +403,7 @@ impl PlaylistTab {
                                 .episodes
                                 .as_ref()
                                 .filter(|e| !e.is_empty())
-                                .map(|e| format!("{} eps", e.len()))
+                                .map(|e| format!("{} 集", e.len()))
                                 .unwrap_or_default();
                             let src_disp = source_display_name(service, song.source.as_deref());
                             let size_disp = format_song_size(song);
@@ -416,7 +417,7 @@ impl PlaylistTab {
                                 ui.label((idx + 1).to_string());
                             });
                             row.col(|ui| {
-                                ui.label(song.song_name.as_deref().unwrap_or("Unknown"));
+                                ui.label(song.song_name.as_deref().unwrap_or("未知"));
                             });
                             row.col(|ui| {
                                 ui.label(song.singers.as_deref().unwrap_or(""));

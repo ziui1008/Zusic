@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use zusic_app::ZusicAppService;
 use zusic_core::{AppConfig, CookieInput, ProxyConfig, SourceOverrideConfig};
 
-use crate::theme::Palette;
+use crate::theme::{source_display_name_zh, Palette};
 
 pub const GLOBAL_OVERRIDE_KEY: &str = "Global";
 
@@ -454,7 +454,7 @@ impl SettingsTab {
         }
 
         self.validation_message = format!(
-            "Applied overrides for {target_key}. Click Save Settings to persist."
+            "已应用“{target_key}”的覆盖配置，点击「保存设置」即可持久化生效。"
         );
         self.validation_kind = ValidationKind::Muted;
         true
@@ -467,7 +467,7 @@ impl SettingsTab {
 
         let work_dir = self.work_dir.trim().to_string();
         if work_dir.is_empty() {
-            self.validation_message = "Output directory must not be empty.".to_string();
+            self.validation_message = "输出目录不能为空。".to_string();
             self.validation_kind = ValidationKind::Error;
             return Err(self.validation_message.clone());
         }
@@ -514,7 +514,7 @@ impl SettingsTab {
         })?;
 
         self.working_config = saved_cfg.clone();
-        self.validation_message = "Settings saved and applied live.".to_string();
+        self.validation_message = "设置已保存并实时生效。".to_string();
         self.validation_kind = ValidationKind::Success;
         Ok(saved_cfg)
     }
@@ -523,13 +523,13 @@ impl SettingsTab {
         let defaults = AppConfig::default();
         self.load_from_config(&defaults);
         let saved_cfg = service.update_config(defaults, true).map_err(|e| {
-            let msg = format!("Failed to reset defaults: {e}");
+            let msg = format!("恢复默认设置失败: {e}");
             self.validation_message = msg.clone();
             self.validation_kind = ValidationKind::Error;
             msg
         })?;
         self.working_config = saved_cfg.clone();
-        self.validation_message = "Reset to defaults and saved.".to_string();
+        self.validation_message = "已恢复默认设置并保存。".to_string();
         self.validation_kind = ValidationKind::Success;
         Ok(saved_cfg)
     }
@@ -548,19 +548,19 @@ impl SettingsTab {
                         .fill(Palette::SURFACE)
                         .inner_margin(8.0)
                         .show(&mut cols[0], |ui| {
-                            ui.strong("General & Output");
+                            ui.strong("常规与输出");
                             ui.separator();
 
                             ui.horizontal(|ui| {
-                                ui.label("Output Directory:");
+                                ui.label("输出目录：");
                                 let edit_w = (ui.available_width() - 80.0).max(120.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.work_dir)
                                         .desired_width(edit_w),
                                 );
-                                if ui.button("Browse...").clicked() {
+                                if ui.button("浏览...").clicked() {
                                     let mut dlg = rfd::FileDialog::new()
-                                        .set_title("Select Output Directory");
+                                        .set_title("选择音乐下载输出目录");
                                     let trimmed = self.work_dir.trim();
                                     if !trimmed.is_empty() {
                                         let p = PathBuf::from(trimmed);
@@ -576,38 +576,38 @@ impl SettingsTab {
 
                             ui.checkbox(
                                 &mut self.organize_by_source_and_query,
-                                "Organize subfolders by source & query",
+                                "按音源与关键词自动归类子目录",
                             );
 
                             ui.horizontal(|ui| {
-                                ui.label("Search Size / Source:");
+                                ui.label("每源搜索数量：");
                                 ui.add(
                                     egui::DragValue::new(&mut self.search_size_per_source)
                                         .range(1..=50),
                                 );
                                 ui.add_space(12.0);
-                                ui.label("Thread Count:");
+                                ui.label("并发线程数：");
                                 ui.add(
                                     egui::DragValue::new(&mut self.default_threads).range(1..=20),
                                 );
                             });
 
                             ui.horizontal(|ui| {
-                                ui.label("Max Retries:");
+                                ui.label("最大重试次数：");
                                 ui.add(egui::DragValue::new(&mut self.max_retries).range(1..=10));
                                 ui.add_space(12.0);
                                 ui.checkbox(
                                     &mut self.strict_limit_search_size_per_page,
-                                    "Strict Page Limit",
+                                    "严格限制单页结果数",
                                 );
                             });
 
                             ui.horizontal(|ui| {
                                 ui.checkbox(
                                     &mut self.auto_supplement_tags,
-                                    "Auto-Save Lyrics & Embed Tags",
+                                    "自动保存歌词并写入音乐标签/封面",
                                 );
-                                ui.checkbox(&mut self.overwrite_tags, "Overwrite Existing Tags");
+                                ui.checkbox(&mut self.overwrite_tags, "覆盖已有标签");
                             });
                         });
 
@@ -616,11 +616,11 @@ impl SettingsTab {
                         .fill(Palette::SURFACE)
                         .inner_margin(8.0)
                         .show(&mut cols[1], |ui| {
-                            ui.strong("Network, Proxy & TLS");
+                            ui.strong("网络、代理与运行环境");
                             ui.separator();
 
                             ui.horizontal(|ui| {
-                                ui.label("HTTP Proxy: ");
+                                ui.label("HTTP 代理： ");
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.http_proxy)
                                         .hint_text("http://127.0.0.1:7890")
@@ -632,7 +632,7 @@ impl SettingsTab {
                             });
 
                             ui.horizontal(|ui| {
-                                ui.label("HTTPS Proxy:");
+                                ui.label("HTTPS 代理：");
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.https_proxy)
                                         .hint_text("http://127.0.0.1:7890")
@@ -644,31 +644,31 @@ impl SettingsTab {
                             });
 
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.verify_tls, "Verify TLS");
-                                ui.checkbox(&mut self.random_update_ua, "Random UA");
-                                ui.checkbox(&mut self.maintain_session, "Maintain Session");
+                                ui.checkbox(&mut self.verify_tls, "校验 TLS 证书");
+                                ui.checkbox(&mut self.random_update_ua, "随机 UA");
+                                ui.checkbox(&mut self.maintain_session, "保持会话");
                             });
 
                             ui.horizontal(|ui| {
-                                ui.label("curl_cffi / TLS Impersonate:");
-                                ui.checkbox(&mut self.enable_search_curl_cffi, "Search");
-                                ui.checkbox(&mut self.enable_parse_curl_cffi, "Parse");
-                                ui.checkbox(&mut self.enable_download_curl_cffi, "Download");
+                                ui.label("TLS 指纹伪装（curl_cffi）：");
+                                ui.checkbox(&mut self.enable_search_curl_cffi, "搜索");
+                                ui.checkbox(&mut self.enable_parse_curl_cffi, "解析");
+                                ui.checkbox(&mut self.enable_download_curl_cffi, "下载");
                             });
 
                             ui.add_space(4.0);
-                            ui.strong("Environment & Dependencies");
+                            ui.strong("运行环境与依赖");
                             ui.horizontal(|ui| {
                                 ui.checkbox(
                                     &mut self.auto_check_env_on_startup,
-                                    "Check Environment on Startup",
+                                    "启动时自动检测依赖环境",
                                 );
                                 ui.checkbox(
                                     &mut self.auto_install_missing_deps,
-                                    "Auto-Install Missing FFmpeg",
+                                    "缺失 FFmpeg 时自动下载安装",
                                 );
                             });
-                            if ui.button("Check Environment / Install FFmpeg...").clicked() {
+                            if ui.button("立即检测环境 / 安装 FFmpeg...").clicked() {
                                 action = SettingsTabAction::OpenEnvDialog;
                             }
                         });
@@ -681,21 +681,34 @@ impl SettingsTab {
                     .fill(Palette::SURFACE)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
-                        ui.strong("Request Overrides (Per-Source & Global Cookies / Headers)");
+                        ui.strong("请求覆盖（全局及分音源 Cookie / 请求头）");
                         ui.separator();
 
                         let choices = self.override_choices();
                         let mut pending_target: Option<String> = None;
+                        let current_label = if self.current_override_key == GLOBAL_OVERRIDE_KEY {
+                            "全局默认"
+                        } else {
+                            source_display_name_zh(
+                                &self.current_override_key,
+                                &self.current_override_key,
+                            )
+                        };
 
                         ui.horizontal(|ui| {
-                            ui.label("Target Scope:");
+                            ui.label("作用域：");
                             egui::ComboBox::from_id_salt("settings_override_scope")
-                                .selected_text(&self.current_override_key)
-                                .width(200.0)
+                                .selected_text(current_label)
+                                .width(180.0)
                                 .show_ui(ui, |ui| {
                                     for choice in &choices {
                                         let selected = choice == &self.current_override_key;
-                                        if ui.selectable_label(selected, choice).clicked() {
+                                        let choice_label = if choice == GLOBAL_OVERRIDE_KEY {
+                                            "全局默认"
+                                        } else {
+                                            source_display_name_zh(choice, choice)
+                                        };
+                                        if ui.selectable_label(selected, choice_label).clicked() {
                                             pending_target = Some(choice.clone());
                                         }
                                     }
@@ -703,17 +716,17 @@ impl SettingsTab {
 
                             ui.add_enabled(
                                 !is_global,
-                                egui::Checkbox::new(&mut self.ov_enabled, "Enabled"),
+                                egui::Checkbox::new(&mut self.ov_enabled, "启用"),
                             );
 
-                            ui.label("Search Size:");
+                            ui.label("搜索数量：");
                             ui.add_enabled(
                                 !is_global,
                                 egui::TextEdit::singleline(&mut self.ov_search_size)
                                     .desired_width(50.0),
                             );
 
-                            ui.label("Threads:");
+                            ui.label("线程数：");
                             ui.add_enabled(
                                 !is_global,
                                 egui::TextEdit::singleline(&mut self.ov_threads)
@@ -723,7 +736,7 @@ impl SettingsTab {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Cookie Help...").clicked() {
+                                    if ui.button("Cookie 格式帮助...").clicked() {
                                         action = SettingsTabAction::OpenCookieHelp;
                                     }
                                 },
@@ -739,7 +752,7 @@ impl SettingsTab {
 
                         ui.columns(2, |cols| {
                             cols[0].horizontal(|ui| {
-                                ui.label("Override HTTP Proxy: ");
+                                ui.label("覆盖 HTTP 代理： ");
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.ov_http_proxy)
                                         .desired_width(f32::INFINITY),
@@ -749,7 +762,7 @@ impl SettingsTab {
                                 }
                             });
                             cols[1].horizontal(|ui| {
-                                ui.label("Override HTTPS Proxy:");
+                                ui.label("覆盖 HTTPS 代理：");
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.ov_https_proxy)
                                         .desired_width(f32::INFINITY),
@@ -761,27 +774,27 @@ impl SettingsTab {
                         });
 
                         ui.horizontal(|ui| {
-                            ui.label("Shared Cookies:");
+                            ui.label("通用 Cookie：");
                             let w = (ui.available_width() - 220.0).max(160.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.ov_shared_cookies)
                                     .desired_width(w),
                             );
-                            if ui.button("Sync to Search/Parse/Download").clicked() {
+                            if ui.button("同步到 搜索 / 解析 / 下载").clicked() {
                                 self.sync_shared_cookies();
                             }
                         });
 
                         ui.columns(2, |cols| {
                             cols[0].horizontal(|ui| {
-                                ui.label("Search Cookies:");
+                                ui.label("搜索 Cookie：");
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.ov_search_cookies)
                                         .desired_width(f32::INFINITY),
                                 );
                             });
                             cols[1].horizontal(|ui| {
-                                ui.label("Parse Cookies: ");
+                                ui.label("解析 Cookie：");
                                 ui.add_enabled(
                                     !is_global_now,
                                     egui::TextEdit::singleline(&mut self.ov_parse_cookies)
@@ -791,7 +804,7 @@ impl SettingsTab {
                         });
 
                         ui.horizontal(|ui| {
-                            ui.label("Download Cookies:");
+                            ui.label("下载 Cookie：");
                             ui.add_enabled(
                                 !is_global_now,
                                 egui::TextEdit::singleline(&mut self.ov_download_cookies)
@@ -800,7 +813,7 @@ impl SettingsTab {
                         });
 
                         ui.add_space(4.0);
-                        ui.label("Custom Headers (JSON):");
+                        ui.label("自定义请求头 (JSON)：");
                         ui.add(
                             egui::TextEdit::multiline(&mut self.ov_headers_json)
                                 .font(egui::TextStyle::Monospace)
@@ -823,18 +836,18 @@ impl SettingsTab {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Reset Defaults").clicked() && self.reset_defaults(service).is_ok()
+                        if ui.button("恢复默认").clicked() && self.reset_defaults(service).is_ok()
                         {
                             action = SettingsTabAction::ConfigSaved;
                         }
                         let save_btn = egui::Button::new(
-                            egui::RichText::new("Save Settings").color(Palette::ACCENT_TEXT),
+                            egui::RichText::new("保存设置").color(Palette::ACCENT_TEXT),
                         )
                         .fill(Palette::ACCENT);
                         if ui.add(save_btn).clicked() && self.save_settings(service).is_ok() {
                             action = SettingsTabAction::ConfigSaved;
                         }
-                        if ui.button("Apply Override").clicked() {
+                        if ui.button("应用当前覆盖").clicked() {
                             self.apply_current_override();
                         }
                     });

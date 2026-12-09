@@ -22,8 +22,9 @@ use zusic_net::{HttpClient, HttpRequestOptions};
 use crate::hls::{find_ffmpeg_in_path, CREATE_NO_WINDOW};
 
 pub const DEFAULT_FFMPEG_MIRRORS: &[&str] = &[
+    "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64",
+    "https://gh-proxy.com/https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
 ];
 
 pub type EnvProgressCallback = Arc<dyn Fn(&str, u64, u64, f64) + Send + Sync>;
@@ -163,7 +164,7 @@ pub fn check_environment_with_options(
 
     items.push(DependencyItem {
         id: "native_runtime".to_string(),
-        name: "Native Runtime & TLS".to_string(),
+        name: "原生运行环境与 TLS".to_string(),
         required: true,
         installable: false,
         status: DependencyStatus::Ready,
@@ -171,24 +172,24 @@ pub fn check_environment_with_options(
         path: std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().into_owned()),
-        detail: "Pure Rust native GUI + rustls/ring (no WebView2 or console required)".to_string(),
+        detail: "纯 Rust 原生界面 + rustls/ring 加密通信（无需 WebView2 或控制台）".to_string(),
     });
 
     items.push(DependencyItem {
         id: "audio_tagger".to_string(),
-        name: "Audio Metadata Engine".to_string(),
+        name: "音频标签与歌词引擎".to_string(),
         required: true,
         installable: false,
         status: DependencyStatus::Ready,
-        version: Some("built-in".to_string()),
+        version: Some("内置".to_string()),
         path: None,
-        detail: "lofty metadata writer + pure-Rust ASF/WMA fallback + LRC cleaner".to_string(),
+        detail: "lofty 标签封面写入 + 纯 Rust ASF/WMA 回退 + LRC 歌词清洗".to_string(),
     });
 
     let work_ok = directory_writable_or_creatable(work_dir);
     items.push(DependencyItem {
         id: "work_dir".to_string(),
-        name: "Download Output Directory".to_string(),
+        name: "下载输出目录".to_string(),
         required: true,
         installable: false,
         status: if work_ok {
@@ -199,9 +200,9 @@ pub fn check_environment_with_options(
         version: None,
         path: Some(work_dir.to_string_lossy().into_owned()),
         detail: if work_ok {
-            "Output directory is accessible.".to_string()
+            "输出目录可正常读写。".to_string()
         } else {
-            "Output directory parent is missing or not a directory.".to_string()
+            "输出目录或其父目录不存在或不可写。".to_string()
         },
     });
 
@@ -213,7 +214,7 @@ pub fn check_environment_with_options(
     let cfg_ok = directory_writable_or_creatable(&cfg_parent);
     items.push(DependencyItem {
         id: "config_dir".to_string(),
-        name: "Config & Log Storage".to_string(),
+        name: "配置与日志目录".to_string(),
         required: true,
         installable: false,
         status: if cfg_ok {
@@ -224,9 +225,9 @@ pub fn check_environment_with_options(
         version: None,
         path: Some(cfg_parent.to_string_lossy().into_owned()),
         detail: if cfg_ok {
-            "Config and runtime log directory is accessible.".to_string()
+            "配置文件与运行日志目录可正常访问。".to_string()
         } else {
-            "Config/log parent directory is not accessible.".to_string()
+            "配置或日志父目录不可访问。".to_string()
         },
     });
 
@@ -242,17 +243,17 @@ pub fn check_environment_with_options(
         DependencyStatus::Missing
     };
     let ffmpeg_detail = match (&ffmpeg_path_str, &ffmpeg_version) {
-        (Some(_), Some(ver)) => format!("FFmpeg {ver} ready for lossless HLS (.m3u8) remuxing."),
-        (Some(_), None) => "FFmpeg executable found for HLS (.m3u8) remuxing.".to_string(),
+        (Some(_), Some(ver)) => format!("FFmpeg {ver} 已就绪，可用于无损 HLS（.m3u8）流混流。"),
+        (Some(_), None) => "已检测到 FFmpeg 可执行文件，可用于 HLS（.m3u8）流混流。".to_string(),
         (None, _) => {
-            "Optional for direct downloads; needed for lossless HLS (.m3u8) remuxing."
+            "常规音频下载不强制依赖；用于 HLS（.m3u8）无损混流，可点击自动下载安装。"
                 .to_string()
         }
     };
 
     items.push(DependencyItem {
         id: "ffmpeg".to_string(),
-        name: "FFmpeg (HLS Remuxer)".to_string(),
+        name: "FFmpeg（HLS 无损混流组件）".to_string(),
         required: false,
         installable: true,
         status: ffmpeg_status,
@@ -402,6 +403,58 @@ fn extract_ffmpeg_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<PathBuf, 
     }
 
     Ok(dest_exe.to_path_buf())
+}
+
+fn install_downloaded_payload(payload_path: &Path, dest_exe: &Path) -> Result<PathBuf, AppError> {
+    let mut header = [0u8; 4];
+    let n = {
+        let mut f = fs::File::open(payload_path).map_err(|e| {
+            AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("Failed to inspect downloaded FFmpeg payload: {e}"),
+            )
+        })?;
+        io::Read::read(&mut f, &mut header).map_err(|e| {
+            AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("Failed to read FFmpeg payload header: {e}"),
+            )
+        })?
+    };
+
+    if n >= 2 && &header[..2] == b"PK" {
+        return extract_ffmpeg_from_zip(payload_path, dest_exe);
+    }
+    if (n >= 2 && &header[..2] == b"MZ") || (n >= 4 && &header[..4] == b"\x7fELF") {
+        if let Some(parent) = dest_exe.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    AppError::new(
+                        ErrorCode::DownloadFailed,
+                        format!("Failed to create tools directory: {e}"),
+                    )
+                })?;
+            }
+        }
+        if dest_exe.exists() {
+            let _ = fs::remove_file(dest_exe);
+        }
+        if fs::rename(payload_path, dest_exe).is_err() {
+            fs::copy(payload_path, dest_exe).map_err(|e| {
+                AppError::new(
+                    ErrorCode::DownloadFailed,
+                    format!("Failed to copy FFmpeg binary to {}: {e}", dest_exe.display()),
+                )
+            })?;
+            let _ = fs::remove_file(payload_path);
+        }
+        return Ok(dest_exe.to_path_buf());
+    }
+
+    Err(AppError::new(
+        ErrorCode::DownloadFailed,
+        "Downloaded FFmpeg payload is neither a ZIP archive nor an executable binary.",
+    ))
 }
 
 async fn download_archive_to_part(
@@ -554,6 +607,7 @@ pub async fn install_ffmpeg_with_options(
             return Err(AppError::cancelled("FFmpeg installation cancelled.", None));
         }
 
+        tracing::info!("Downloading FFmpeg from {}", url);
         if let Err(err) =
             download_archive_to_part(&http_client, url, &zip_part, &cancel, on_progress.as_ref())
                 .await
@@ -571,15 +625,15 @@ pub async fn install_ffmpeg_with_options(
             cb("extracting", 0, 0, 100.0);
         }
 
-        let zip_clone = zip_part.clone();
+        let payload_clone = zip_part.clone();
         let dest_clone = dest_exe.clone();
         let extract_res =
-            tokio::task::spawn_blocking(move || extract_ffmpeg_from_zip(&zip_clone, &dest_clone))
+            tokio::task::spawn_blocking(move || install_downloaded_payload(&payload_clone, &dest_clone))
                 .await
                 .map_err(|e| {
                     AppError::new(
                         ErrorCode::DownloadFailed,
-                        format!("FFmpeg extraction task failed: {e}"),
+                        format!("FFmpeg installation task failed: {e}"),
                     )
                 })?;
 
@@ -631,6 +685,12 @@ pub async fn install_ffmpeg_with_options(
             continue;
         }
 
+        tracing::info!(
+            "Installed FFmpeg at {} (version: {:?}, bytes: {})",
+            extracted.display(),
+            version,
+            len
+        );
         return Ok((extracted, version));
     }
 
