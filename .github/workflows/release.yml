@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) {
+            $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}") {
+            "${{ inputs.tag }}"
+          } else {
+            "v0.1.0"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved tag: $tag"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Build release binary (Zusic.exe)
+        run: cargo build --release -p zusic-gui
+
+      - name: Package release assets and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $exe = "target\release\Zusic.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found at $exe"
+          }
+
+          $outDir = "release-assets"
+          $pkgDir = Join-Path $outDir "pkg"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+          $exeName = "Zusic-$tag-windows-x86_64.exe"
+          $zipName = "Zusic-$tag-windows-x86_64.zip"
+          $exeOut = Join-Path $outDir $exeName
+          $zipOut = Join-Path $outDir $zipName
+
+          Copy-Item $exe $exeOut -Force
+          Copy-Item $exe (Join-Path $pkgDir "Zusic.exe") -Force
+          Copy-Item "README.md" (Join-Path $pkgDir "README.md") -Force
+          Copy-Item "README.zh-CN.md" (Join-Path $pkgDir "README.zh-CN.md") -Force
+          Copy-Item "LICENSE" (Join-Path $pkgDir "LICENSE") -Force
+
+          Compress-Archive -Path (Join-Path $pkgDir "*") -DestinationPath $zipOut -Force
+          Remove-Item $pkgDir -Recurse -Force
+
+          $sums = @($exeName, $zipName) | ForEach-Object {
+            $hash = (Get-FileHash (Join-Path $outDir $_) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $_"
+          }
+          $sums | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+          Get-ChildItem $outDir
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Zusic ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*

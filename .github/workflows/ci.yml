@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Windows x64 Test & Release Build
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Build release binary (Zusic.exe)
+        run: cargo build --release -p zusic-gui
+
+      - name: Smoke check release executable
+        shell: pwsh
+        run: |
+          $exe = "target\release\Zusic.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found at $exe"
+          }
+          $item = Get-Item $exe
+          Write-Host "Built $($item.FullName) ($($item.Length) bytes)"
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "Zusic.exe --help exited with code $LASTEXITCODE"
+          }

@@ -14,6 +14,11 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Zusic - Native Windows desktop multi-source music search and download application."
+repository = "https://github.com/ziui1008/Zusic"
+homepage = "https://github.com/ziui1008/Zusic"
+readme = "README.md"
+keywords = ["music", "downloader", "desktop", "egui", "windows"]
+categories = ["multimedia::audio", "gui"]
 
 [workspace.dependencies]
 zusic-core = { path = "crates/zusic-core" }
