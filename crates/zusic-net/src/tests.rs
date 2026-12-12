@@ -204,7 +204,8 @@ async fn test_http_client_no_set_cookie_bleed_and_partition_cleanup() {
     // Real local TCP HTTP server exercising ReqwestTransport end-to-end
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let seen_requests: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    type SeenRequestLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen_requests: SeenRequestLog = Arc::new(Mutex::new(Vec::new()));
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let seen_clone = Arc::clone(&seen_requests);
@@ -661,6 +662,12 @@ fn test_audio_and_text_helpers_and_golden() {
     let dur = extract_duration_seconds_from_lrc(Some(&cleaned)).unwrap();
     assert!((dur - 62.3).abs() < 1e-6);
 
+    // Pure-music placeholders, credit-only lines, and [99:00.00] sentinels must NOT produce bogus 5s/99m durations
+    let instrumental_lrc = "[00:00.00] 编曲 : Richard Clayderman\n[00:01.00] 制作人 : Richard Clayderman\n[00:02.00] 作曲 : Paul de Senneville\n[00:05.00]纯音乐，请欣赏\n";
+    assert_eq!(extract_duration_seconds_from_lrc(Some(instrumental_lrc)), None);
+    let sentinel_lrc = "[00:00.00]此歌曲为没有填词的纯音乐，请您欣赏\n[99:00.00]纯音乐，请欣赏\n";
+    assert_eq!(extract_duration_seconds_from_lrc(Some(sentinel_lrc)), None);
+
     assert_eq!(seconds_to_hms(0.0), "-:-:-");
     assert_eq!(seconds_to_hms(3665.0), "01:01:05");
     assert_eq!(byte2mb(1_048_576), "1.0 MB");
@@ -862,8 +869,7 @@ async fn test_audio_probe_mid_stream_error_and_cancel() {
             cancel,
         )
         .await
-        .err()
-        .expect("cancelled mid-stream must propagate Err");
+        .expect_err("cancelled mid-stream must propagate Err");
     assert_eq!(err.code, ErrorCode::Cancelled);
 }
 
@@ -1016,4 +1022,94 @@ async fn test_http_request_options_min_timeout_clamping_respects_overrides() {
     assert_eq!(recorded[1].timeout_read_s, 2.0);
     assert_eq!(recorded[2].timeout_connect_s, 7.5);
     assert_eq!(recorded[2].timeout_read_s, 12.5);
+}
+
+#[tokio::test]
+async fn test_p0_cookie_isolation_206_range_size_and_non_retryable_404() {
+    // 1. isolate_cookies prevents global & per-source VIP cookies from leaking
+    let transport = Arc::new(MockTransport::new(|req| {
+        Ok(TransportResponse::from_bytes(
+            200,
+            req.url.clone(),
+            BTreeMap::new(),
+            b"ok".to_vec(),
+        ))
+    }));
+    let mut cfg = AppConfig {
+        global_cookies: CookieInput::Raw("MUSIC_U=secret_vip_token".to_string()),
+        ..Default::default()
+    };
+    cfg.source_overrides.insert(
+        "NeteaseMusicClient".to_string(),
+        zusic_core::SourceOverrideConfig {
+            parse_cookies: CookieInput::Raw("VIP_PARSE=top_secret".to_string()),
+            ..Default::default()
+        },
+    );
+    let client = HttpClient::with_transport(cfg, Arc::clone(&transport) as Arc<dyn HttpTransport>);
+    let isolated_opts = HttpRequestOptions {
+        source_id: Some("NeteaseMusicClient".to_string()),
+        phase: RequestPhase::Parse,
+        isolate_cookies: true,
+        ..Default::default()
+    };
+    client
+        .get(
+            "https://third-party.example/api",
+            isolated_opts,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let rec = transport.recorded_requests();
+    assert_eq!(rec.len(), 1);
+    assert!(
+        rec[0].cookies.is_empty(),
+        "isolated third-party request must not carry global/source VIP cookies: {:?}",
+        rec[0].cookies
+    );
+
+    // 2. Content-Range total size takes precedence over slice Content-Length on 206
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("content-length".to_string(), "8192".to_string());
+    hdrs.insert(
+        "content-range".to_string(),
+        "bytes 0-8191/12345678".to_string(),
+    );
+    assert_eq!(
+        AudioProbe::parse_size_from_headers(&hdrs),
+        Some(12_345_678)
+    );
+
+    // 3. Permanent 404 does not burn retries
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = Arc::clone(&attempts);
+    let t404 = Arc::new(MockTransport::new(move |req| {
+        attempts_c.fetch_add(1, Ordering::SeqCst);
+        Ok(TransportResponse::from_bytes(
+            404,
+            req.url.clone(),
+            BTreeMap::new(),
+            b"not found".to_vec(),
+        ))
+    }));
+    let c404 = HttpClient::with_transport(
+        AppConfig {
+            max_retries: 3,
+            ..Default::default()
+        },
+        t404,
+    );
+    let Err(err) = c404
+        .get(
+            "https://example.com/missing",
+            HttpRequestOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+    else {
+        panic!("404 should fail");
+    };
+    assert_eq!(err.code, ErrorCode::NetworkError);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }

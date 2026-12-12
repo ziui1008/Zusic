@@ -17,7 +17,7 @@ use zusic_core::{
     RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo,
 };
 use zusic_download::{
-    check_environment_with_options, install_ffmpeg_with_options, DownloadManager,
+    check_environment_with_verify, install_ffmpeg_with_options, DownloadManager,
     EnvProgressCallback, DEFAULT_FFMPEG_MIRRORS,
 };
 use zusic_net::{AudioProbe, HttpClient, HttpRequestOptions, HttpTransport};
@@ -31,6 +31,7 @@ const DEFAULT_WORKER_THREADS: usize = 4;
 struct ServiceState {
     operations: HashMap<String, CancellationToken>,
     op_handles: HashMap<String, JoinHandle<()>>,
+    ffmpeg_installing: bool,
     shutdown: bool,
 }
 
@@ -187,6 +188,7 @@ impl ZusicAppServiceBuilder {
         let registry = self
             .registry
             .unwrap_or_else(|| Arc::new(SourceRegistry::new(true)));
+        let resolved_tools_dir = self.tools_dir.unwrap_or_else(default_tools_dir);
         let download_manager = self.download_manager.unwrap_or_else(|| {
             Arc::new(
                 DownloadManager::new(
@@ -194,7 +196,8 @@ impl ZusicAppServiceBuilder {
                     Arc::clone(&event_bus),
                     Arc::clone(&http_client),
                 )
-                .with_runtime_handle(runtime_handle.clone()),
+                .with_runtime_handle(runtime_handle.clone())
+                .with_tools_dir(resolved_tools_dir.clone()),
             )
         });
 
@@ -209,7 +212,7 @@ impl ZusicAppServiceBuilder {
             registry,
             download_manager,
             log_ring: self.log_ring,
-            tools_dir: self.tools_dir.unwrap_or_else(default_tools_dir),
+            tools_dir: resolved_tools_dir,
             ffmpeg_download_urls: self.ffmpeg_download_urls.unwrap_or_else(|| {
                 DEFAULT_FFMPEG_MIRRORS
                     .iter()
@@ -221,6 +224,7 @@ impl ZusicAppServiceBuilder {
             state: Arc::new(Mutex::new(ServiceState {
                 operations: HashMap::new(),
                 op_handles: HashMap::new(),
+                ffmpeg_installing: false,
                 shutdown: false,
             })),
         }
@@ -925,12 +929,13 @@ impl ZusicAppService {
 
     pub fn check_environment_sync(&self) -> EnvironmentReport {
         let cfg = self.config();
-        check_environment_with_options(
+        check_environment_with_verify(
             Path::new(&cfg.work_dir),
             self.config_path.as_deref(),
             Some(self.tools_dir.as_path()),
             self.env_search_system_path,
             self.env_search_system_path,
+            self.env_verify_exec,
         )
     }
 
@@ -965,6 +970,7 @@ impl ZusicAppService {
         let config_path = self.config_path.clone();
         let tools_dir = self.tools_dir.clone();
         let search_sys = self.env_search_system_path;
+        let verify_exec = self.env_verify_exec;
         let event_bus = Arc::clone(&self.event_bus);
         let state = Arc::clone(&self.state);
         let op_id_task = op_id.clone();
@@ -981,12 +987,13 @@ impl ZusicAppService {
             }
 
             let report_res = tokio::task::spawn_blocking(move || {
-                check_environment_with_options(
+                check_environment_with_verify(
                     &work_dir,
                     config_path.as_deref(),
                     Some(tools_dir.as_path()),
                     search_sys,
                     search_sys,
+                    verify_exec,
                 )
             })
             .await;
@@ -1071,6 +1078,13 @@ impl ZusicAppService {
                     None,
                 ));
             }
+            if guard.ffmpeg_installing {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "FFmpeg installation is already in progress.",
+                ));
+            }
+            guard.ffmpeg_installing = true;
             guard.op_handles.retain(|_, h| !h.is_finished());
             guard
                 .operations
@@ -1115,15 +1129,17 @@ impl ZusicAppService {
             {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.operations.remove(&op_id_task);
+                guard.ffmpeg_installing = false;
             }
 
             let refreshed_report = tokio::task::spawn_blocking(move || {
-                check_environment_with_options(
+                check_environment_with_verify(
                     &work_dir,
                     config_path.as_deref(),
                     Some(tools_dir.as_path()),
                     search_sys,
                     search_sys,
+                    verify_exec,
                 )
             })
             .await
@@ -1276,8 +1292,8 @@ async fn run_search_internal(
     };
     let max_workers = cfg.default_threads.max(target_sources.len()).clamp(1, 12);
     let sem = Arc::new(Semaphore::new(max_workers));
-    let mut join_set: JoinSet<(usize, String, Result<Vec<SongInfo>, AppError>, bool, u64)> =
-        JoinSet::new();
+    type SourceSearchJoinOutcome = (usize, String, Result<Vec<SongInfo>, AppError>, bool, u64);
+    let mut join_set: JoinSet<SourceSearchJoinOutcome> = JoinSet::new();
 
     for (idx, sid) in target_sources.iter().enumerate() {
         let sem_clone = Arc::clone(&sem);

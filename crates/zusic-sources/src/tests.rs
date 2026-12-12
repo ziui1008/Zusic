@@ -1447,9 +1447,11 @@ async fn test_multipage_search_strict_limit_and_playlist_cancel() {
             .collect::<Vec<_>>(),
         vec!["H1A", "H1B", "H2A"]
     );
-    let calls = progress_calls.lock().unwrap();
-    assert_eq!(calls.first().unwrap(), &("KugouMusicClient".to_string(), 0, 2));
-    assert_eq!(calls.last().unwrap(), &("KugouMusicClient".to_string(), 2, 2));
+    {
+        let calls = progress_calls.lock().unwrap();
+        assert_eq!(calls.first().unwrap(), &("KugouMusicClient".to_string(), 0, 2));
+        assert_eq!(calls.last().unwrap(), &("KugouMusicClient".to_string(), 2, 2));
+    }
 
     let cancel_err = adapter
         .parse_playlist(
@@ -2712,4 +2714,97 @@ async fn test_ximalaya_20_episode_cap_and_bilibili_bounded_pages_no_stale_cookie
             "Stale session cookie {stale_key} must not be present in default Bilibili cookies"
         );
     }
+}
+
+#[tokio::test]
+async fn test_netease_bugpk_preserves_authoritative_dt_for_instrumental_and_playlist_tracks() {
+    let (ctx, _) = make_ctx(AppConfig::default(), |req| {
+        if req.url.contains("api.bugpk.com/api/163_music") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "status": 200,
+                    "name": "梦中的婚礼",
+                    "ar_name": "Richard Clayderman",
+                    "al_name": "Richard Clayderman",
+                    "pic": "https://img.example.com/rc.jpg",
+                    "url": "https://cdn.example.com/wedding.flac",
+                    "lyric": "[00:00.00] 编曲 : Richard Clayderman\n[00:02.00] 作曲 : Paul de Senneville\n[00:05.00]纯音乐，请欣赏\n"
+                }),
+            ));
+        }
+        if req.url.contains("cdn.example.com/wedding.flac") {
+            return Ok(audio_head_resp(&req.url, "audio/flac", 52_428_800));
+        }
+        if req.url.contains("api/v6/playlist/detail") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "playlist": {
+                        "name": "Instrumental Mix",
+                        "tracks": [],
+                        "trackIds": [{"id": 34341360}]
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("api/v3/song/detail") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "songs": [{
+                        "id": 34341360,
+                        "name": "梦中的婚礼",
+                        "ar": [{"name": "Richard Clayderman"}],
+                        "al": {"name": "Richard Clayderman", "picUrl": "https://img.example.com/rc.jpg"},
+                        "dt": 163000
+                    }]
+                }),
+            ));
+        }
+        if req.url.contains("api/song/lyric") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "lrc": {
+                        "lyric": "[00:00.00] 编曲 : Richard Clayderman\n[00:05.00]纯音乐，请欣赏\n"
+                    }
+                }),
+            ));
+        }
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("unmocked {}", req.url),
+        ))
+    });
+
+    let adapter = NeteaseAdapter::new();
+    // 1) Search result with authoritative dt must NOT be overwritten by [00:05.00]纯音乐，请欣赏
+    let song = adapter
+        .parse_with_third_party_apis(
+            &ctx,
+            &json!({"id": 34341360, "name": "梦中的婚礼", "dt": 163000}),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(song.with_valid_download_url());
+    assert_eq!(song.duration_s, Some(163));
+    assert_eq!(song.duration.as_deref(), Some("00:02:43"));
+
+    // 2) Playlist track only present in trackIds (without tracks[] entry) gets batch dt from /api/v3/song/detail
+    let pl = adapter
+        .parse_playlist(
+            &ctx,
+            "https://music.163.com/playlist?id=99999",
+            RequestOverrides::default(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pl.tracks.len(), 1);
+    assert_eq!(pl.tracks[0].duration_s, Some(163));
+    assert_eq!(pl.tracks[0].duration.as_deref(), Some("00:02:43"));
 }

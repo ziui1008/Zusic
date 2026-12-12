@@ -95,7 +95,7 @@ impl DownloadsTab {
             } => {
                 let mut task = service.get_download_task(task_id).or_else(|| {
                     song_info.as_ref().map(|si| {
-                        let mut t = DownloadTask::new(task_id.clone(), si.clone());
+                        let mut t = DownloadTask::new(task_id.clone(), (**si).clone());
                         t.status = *status;
                         t.output_path = output_path.clone();
                         t.error_message = error_message.clone();
@@ -302,7 +302,8 @@ impl DownloadsTab {
 
         // 10-column live table
         let avail_h = ui.available_height().max(180.0);
-        let ordered_ids = self.task_order.clone();
+        let row_count = self.task_order.len();
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let mut clicked_id: Option<String> = None;
         let mut reveal_path: Option<String> = None;
 
@@ -316,16 +317,16 @@ impl DownloadsTab {
                     .sense(egui::Sense::click())
                     .max_scroll_height(avail_h - 24.0)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(160.0).at_least(90.0).resizable(true)) // Title
-                    .column(Column::initial(110.0).at_least(70.0).resizable(true)) // Artists
-                    .column(Column::initial(100.0).at_least(70.0)) // Source
-                    .column(Column::initial(54.0).at_least(42.0)) // Format
-                    .column(Column::initial(120.0).at_least(90.0)) // Progress
-                    .column(Column::initial(120.0).at_least(80.0)) // Size
-                    .column(Column::initial(80.0).at_least(60.0)) // Speed
-                    .column(Column::initial(88.0).at_least(68.0)) // Status
-                    .column(Column::initial(220.0).at_least(120.0).resizable(true)) // Save Path
-                    .column(Column::remainder().at_least(100.0)) // Message
+                    .column(Column::initial(130.0).at_least(75.0).resizable(true).clip(true)) // Title
+                    .column(Column::initial(92.0).at_least(60.0).resizable(true).clip(true)) // Artists
+                    .column(Column::initial(78.0).at_least(56.0).clip(true)) // Source
+                    .column(Column::initial(48.0).at_least(38.0).clip(true)) // Format
+                    .column(Column::initial(104.0).at_least(86.0).clip(true)) // Progress
+                    .column(Column::initial(102.0).at_least(72.0).clip(true)) // Size
+                    .column(Column::initial(72.0).at_least(54.0).clip(true)) // Speed
+                    .column(Column::initial(66.0).at_least(54.0).clip(true)) // Status
+                    .column(Column::initial(150.0).at_least(90.0).resizable(true).clip(true)) // Save Path
+                    .column(Column::remainder().at_least(75.0).clip(true)) // Message
                     .header(24.0, |mut header| {
                         for title in [
                             "歌曲名",
@@ -345,9 +346,9 @@ impl DownloadsTab {
                         }
                     })
                     .body(|body| {
-                        body.rows(24.0, ordered_ids.len(), |mut row| {
+                        body.rows(24.0, row_count, |mut row| {
                             let idx = row.index();
-                            let tid = &ordered_ids[idx];
+                            let tid = &self.task_order[idx];
                             let Some(task) = self.tasks.get(tid) else {
                                 return;
                             };
@@ -378,16 +379,38 @@ impl DownloadsTab {
                             };
 
                             row.col(|ui| {
-                                ui.label(song.song_name.as_deref().unwrap_or("未知"));
+                                ui.add(
+                                    egui::Label::new(
+                                        song.song_name.as_deref().unwrap_or("未知"),
+                                    )
+                                    .truncate(),
+                                );
                             });
                             row.col(|ui| {
-                                ui.label(song.singers.as_deref().unwrap_or(""));
+                                ui.add(
+                                    egui::Label::new(song.singers.as_deref().unwrap_or(""))
+                                        .truncate(),
+                                );
                             });
                             row.col(|ui| {
-                                ui.label(source_display_name(service, song.source.as_deref()));
+                                ui.add(
+                                    egui::Label::new(source_display_name(
+                                        service,
+                                        song.source.as_deref(),
+                                    ))
+                                    .truncate(),
+                                );
                             });
                             row.col(|ui| {
-                                ui.label(song.ext.as_deref().unwrap_or("").to_ascii_uppercase());
+                                ui.add(
+                                    egui::Label::new(
+                                        song.ext
+                                            .as_deref()
+                                            .unwrap_or("")
+                                            .to_ascii_uppercase(),
+                                    )
+                                    .truncate(),
+                                );
                             });
                             row.col(|ui| {
                                 let bar_w = ui.available_width().max(86.0);
@@ -441,26 +464,35 @@ impl DownloadsTab {
                                 }
                             });
                             row.col(|ui| {
-                                ui.label(size_str);
+                                ui.add(egui::Label::new(size_str).truncate());
                             });
                             row.col(|ui| {
-                                ui.label(format_speed(task.speed_bps));
+                                ui.add(egui::Label::new(format_speed(task.speed_bps)).truncate());
                             });
                             row.col(|ui| {
-                                ui.colored_label(status_color, task_status_zh(task.status));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(task_status_zh(task.status))
+                                            .color(status_color),
+                                    )
+                                    .truncate(),
+                                );
                             });
                             row.col(|ui| {
-                                ui.label(task.output_path.as_deref().unwrap_or(""));
+                                ui.add(
+                                    egui::Label::new(task.output_path.as_deref().unwrap_or(""))
+                                        .truncate(),
+                                );
                             });
                             row.col(|ui| {
-                                ui.label(msg);
+                                ui.add(egui::Label::new(msg).truncate());
                             });
 
                             let resp = row.response();
                             if resp.clicked() {
                                 clicked_id = Some(tid.clone());
                             }
-                            if resp.double_clicked() {
+                            if resp.double_clicked() && task.status == TaskStatus::Completed {
                                 if let Some(ref p) = task.output_path {
                                     if !p.is_empty() {
                                         reveal_path = Some(p.clone());
@@ -472,7 +504,11 @@ impl DownloadsTab {
             });
 
         if let Some(tid) = clicked_id {
-            if self.selected_task_ids.contains(&tid) {
+            if ctrl_held {
+                if !self.selected_task_ids.remove(&tid) {
+                    self.selected_task_ids.insert(tid);
+                }
+            } else if self.selected_task_ids.contains(&tid) && self.selected_task_ids.len() == 1 {
                 self.selected_task_ids.remove(&tid);
             } else {
                 self.selected_task_ids.clear();
@@ -480,7 +516,9 @@ impl DownloadsTab {
             }
         }
         if let Some(path_str) = reveal_path {
-            let _ = reveal_file_in_explorer(Path::new(&path_str));
+            if let Err(err) = reveal_file_in_explorer(Path::new(&path_str)) {
+                self.last_error = Some(err);
+            }
         }
     }
 }

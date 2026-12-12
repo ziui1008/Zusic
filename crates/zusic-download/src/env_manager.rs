@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +27,40 @@ pub const DEFAULT_FFMPEG_MIRRORS: &[&str] = &[
     "https://gh-proxy.com/https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
 ];
+
+/// Pinned SHA-256 digests for version-immutable FFmpeg mirror URLs.
+pub fn pinned_sha256_for_url(url: &str) -> Option<&'static str> {
+    match url.trim() {
+        "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64" => {
+            Some("e9fd5e711debab9d680955fc1e38a2c1160fd280b144476cc3f62bc43ef49db1")
+        }
+        _ => None,
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, AppError> {
+    let mut f = fs::File::open(path).map_err(|e| {
+        AppError::new(
+            ErrorCode::DownloadFailed,
+            format!("Failed opening {} for SHA-256 verification: {e}", path.display()),
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = io::Read::read(&mut f, &mut buf).map_err(|e| {
+            AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("Failed reading {} for SHA-256 verification: {e}", path.display()),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
 
 pub type EnvProgressCallback = Arc<dyn Fn(&str, u64, u64, f64) + Send + Sync>;
 
@@ -87,7 +122,7 @@ pub fn resolve_ffmpeg_path_with_search(
     None
 }
 
-/// Run `ffmpeg -version` silently (`CREATE_NO_WINDOW`) and parse its version token.
+/// Run `ffmpeg -version` silently (`CREATE_NO_WINDOW`) with a bounded 5s timeout and parse its version token.
 pub fn probe_ffmpeg_version(ffmpeg_path: &Path) -> Option<String> {
     if !ffmpeg_path.is_file() {
         return None;
@@ -103,13 +138,43 @@ pub fn probe_ffmpeg_version(ffmpeg_path: &Path) -> Option<String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = io::Read::read_to_end(&mut out, &mut stdout_buf);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = io::Read::read_to_end(&mut err, &mut stderr_buf);
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    let stderr = String::from_utf8_lossy(&stderr_buf);
     let combined = if stdout.trim().is_empty() {
         stderr.as_ref()
     } else {
@@ -129,18 +194,36 @@ pub fn probe_ffmpeg_version(ffmpeg_path: &Path) -> Option<String> {
     Some(version.to_string())
 }
 
+fn probe_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe_path = dir.join(format!(".zusic_write_probe_{}", fastrand::u64(..)));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe_path);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn directory_writable_or_creatable(dir: &Path) -> bool {
     if dir.exists() {
-        return dir.is_dir();
+        return probe_dir_writable(dir);
     }
     let mut cursor = dir.parent();
     while let Some(parent) = cursor {
         if parent.exists() {
-            return parent.is_dir();
+            return probe_dir_writable(parent);
         }
         cursor = parent.parent();
     }
-    true
+    false
 }
 
 /// Inspect runtime environment, output directories, and `FFmpeg` availability.
@@ -149,7 +232,7 @@ pub fn check_environment(
     config_path: Option<&Path>,
     tools_dir: Option<&Path>,
 ) -> EnvironmentReport {
-    check_environment_with_options(work_dir, config_path, tools_dir, true, true)
+    check_environment_with_verify(work_dir, config_path, tools_dir, true, true, true)
 }
 
 /// Inspect environment with explicit search toggles (supports isolated tests).
@@ -159,6 +242,25 @@ pub fn check_environment_with_options(
     tools_dir: Option<&Path>,
     search_exe_dir: bool,
     search_path: bool,
+) -> EnvironmentReport {
+    check_environment_with_verify(
+        work_dir,
+        config_path,
+        tools_dir,
+        search_exe_dir,
+        search_path,
+        false,
+    )
+}
+
+/// Inspect environment with explicit search and executable-verification toggles.
+pub fn check_environment_with_verify(
+    work_dir: &Path,
+    config_path: Option<&Path>,
+    tools_dir: Option<&Path>,
+    search_exe_dir: bool,
+    search_path: bool,
+    verify_exec: bool,
 ) -> EnvironmentReport {
     let mut items = Vec::with_capacity(5);
 
@@ -232,20 +334,36 @@ pub fn check_environment_with_options(
     });
 
     let ffmpeg_found = resolve_ffmpeg_path_with_search(tools_dir, search_exe_dir, search_path);
-    let ffmpeg_version = ffmpeg_found.as_deref().and_then(probe_ffmpeg_version);
+    let ffmpeg_non_empty = ffmpeg_found
+        .as_deref()
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.len() > 0);
+    let ffmpeg_version = if ffmpeg_non_empty {
+        ffmpeg_found.as_deref().and_then(probe_ffmpeg_version)
+    } else {
+        None
+    };
     let ffmpeg_path_str = ffmpeg_found
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
 
-    let ffmpeg_status = if ffmpeg_found.is_some() {
+    let ffmpeg_ready = if verify_exec {
+        ffmpeg_found.is_some() && ffmpeg_non_empty && ffmpeg_version.is_some()
+    } else {
+        ffmpeg_found.is_some() && ffmpeg_non_empty
+    };
+    let ffmpeg_status = if ffmpeg_ready {
         DependencyStatus::Ready
     } else {
         DependencyStatus::Missing
     };
-    let ffmpeg_detail = match (&ffmpeg_path_str, &ffmpeg_version) {
-        (Some(_), Some(ver)) => format!("FFmpeg {ver} 已就绪，可用于无损 HLS（.m3u8）流混流。"),
-        (Some(_), None) => "已检测到 FFmpeg 可执行文件，可用于 HLS（.m3u8）流混流。".to_string(),
-        (None, _) => {
+    let ffmpeg_detail = match (&ffmpeg_path_str, &ffmpeg_version, ffmpeg_ready) {
+        (Some(_), Some(ver), true) => format!("FFmpeg {ver} 已就绪，可用于无损 HLS（.m3u8）流混流。"),
+        (Some(_), None, true) => "已检测到 FFmpeg 可执行文件，可用于 HLS（.m3u8）流混流。".to_string(),
+        (Some(_), _, false) => {
+            "检测到 FFmpeg 文件但运行校验失败（文件可能损坏），可点击重新下载修复。".to_string()
+        }
+        (None, _, _) => {
             "常规音频下载不强制依赖；用于 HLS（.m3u8）无损混流，可点击自动下载安装。"
                 .to_string()
         }
@@ -473,8 +591,9 @@ async fn download_archive_to_part(
         allow_redirects: true,
         stream: true,
         raise_for_status: true,
-        tls_fallback: true,
+        tls_fallback: false,
         max_retries: Some(2),
+        isolate_cookies: true,
         ..Default::default()
     };
 
@@ -548,6 +667,16 @@ async fn download_archive_to_part(
         )
     })?;
     drop(file);
+
+    if total_bytes > 0 && downloaded != total_bytes {
+        let _ = tokio::fs::remove_file(zip_part).await;
+        return Err(AppError::new(
+            ErrorCode::DownloadFailed,
+            format!(
+                "FFmpeg download truncated: expected {total_bytes} bytes, received {downloaded} bytes."
+            ),
+        ));
+    }
 
     if let Some(cb) = on_progress {
         let raw_pct = if total_bytes > 0 {
@@ -623,27 +752,69 @@ pub async fn install_ffmpeg_with_options(
             continue;
         }
 
-        if let Some(cb) = &on_progress {
-            cb("extracting", 0, 0, 95.0);
-        }
-
-        let payload_clone = zip_part.clone();
-        let dest_clone = dest_exe.clone();
-        let extract_res =
-            tokio::task::spawn_blocking(move || install_downloaded_payload(&payload_clone, &dest_clone))
+        if let Some(expected_sha256) = pinned_sha256_for_url(url) {
+            let hash_path = zip_part.clone();
+            let actual_res = tokio::task::spawn_blocking(move || sha256_file_hex(&hash_path))
                 .await
                 .map_err(|e| {
                     AppError::new(
                         ErrorCode::DownloadFailed,
-                        format!("FFmpeg installation task failed: {e}"),
+                        format!("FFmpeg SHA-256 verification task failed: {e}"),
                     )
                 })?;
+            match actual_res {
+                Ok(actual) if actual.eq_ignore_ascii_case(expected_sha256) => {
+                    tracing::info!("Verified FFmpeg SHA-256 ({}) for {}", actual, url);
+                }
+                Ok(actual) => {
+                    let _ = tokio::fs::remove_file(&zip_part).await;
+                    let err = AppError::new(
+                        ErrorCode::DownloadFailed,
+                        format!(
+                            "FFmpeg SHA-256 mismatch for {}: expected {}, got {}",
+                            url, expected_sha256, actual
+                        ),
+                    );
+                    tracing::warn!("{}", err);
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(&zip_part).await;
+                    last_err = Some(err);
+                    continue;
+                }
+            }
+        }
+
+        if let Some(cb) = &on_progress {
+            cb("extracting", 0, 0, 95.0);
+        }
+
+        let staging_exe = tools_dir.join(format!(
+            "ffmpeg_staging_{}_{}",
+            fastrand::u64(..),
+            ffmpeg_binary_name()
+        ));
+        let payload_clone = zip_part.clone();
+        let staging_clone = staging_exe.clone();
+        let extract_res = tokio::task::spawn_blocking(move || {
+            install_downloaded_payload(&payload_clone, &staging_clone)
+        })
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("FFmpeg installation task failed: {e}"),
+            )
+        })?;
 
         let _ = tokio::fs::remove_file(&zip_part).await;
 
-        let extracted = match extract_res {
+        let staged = match extract_res {
             Ok(path) => path,
             Err(err) => {
+                let _ = tokio::fs::remove_file(&staging_exe).await;
                 tracing::warn!("FFmpeg extraction from {} failed: {}", url, err);
                 last_err = Some(err);
                 continue;
@@ -651,35 +822,16 @@ pub async fn install_ffmpeg_with_options(
         };
 
         if cancel.is_cancelled() {
-            let _ = tokio::fs::remove_file(&extracted).await;
+            let _ = tokio::fs::remove_file(&staged).await;
             return Err(AppError::cancelled("FFmpeg installation cancelled.", None));
         }
 
-        if let Some(cb) = &on_progress {
-            cb("verifying", 0, 0, 98.0);
-        }
-
-        let check_path = extracted.clone();
-        let version = tokio::task::spawn_blocking(move || probe_ffmpeg_version(&check_path))
-            .await
-            .ok()
-            .flatten();
-
-        if verify_exec && version.is_none() {
-            let _ = tokio::fs::remove_file(&extracted).await;
-            last_err = Some(AppError::new(
-                ErrorCode::DownloadFailed,
-                format!("Installed {} failed `-version` verification.", extracted.display()),
-            ));
-            continue;
-        }
-
-        let len = tokio::fs::metadata(&extracted)
+        let len = tokio::fs::metadata(&staged)
             .await
             .map(|m| m.len())
             .unwrap_or(0);
         if len == 0 {
-            let _ = tokio::fs::remove_file(&extracted).await;
+            let _ = tokio::fs::remove_file(&staged).await;
             last_err = Some(AppError::new(
                 ErrorCode::DownloadFailed,
                 "Extracted FFmpeg file is empty.",
@@ -687,13 +839,63 @@ pub async fn install_ffmpeg_with_options(
             continue;
         }
 
+        if let Some(cb) = &on_progress {
+            cb("verifying", 0, 0, 98.0);
+        }
+
+        let check_path = staged.clone();
+        let version = tokio::task::spawn_blocking(move || probe_ffmpeg_version(&check_path))
+            .await
+            .ok()
+            .flatten();
+
+        if verify_exec && version.is_none() {
+            let _ = tokio::fs::remove_file(&staged).await;
+            last_err = Some(AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("Staged {} failed `-version` verification.", staged.display()),
+            ));
+            continue;
+        }
+
+        let backup_exe = tools_dir.join(format!(
+            "ffmpeg_backup_{}_{}",
+            fastrand::u64(..),
+            ffmpeg_binary_name()
+        ));
+        let had_existing = dest_exe.exists();
+        if had_existing {
+            if let Err(err) = tokio::fs::rename(&dest_exe, &backup_exe).await {
+                let _ = tokio::fs::remove_file(&staged).await;
+                last_err = Some(AppError::new(
+                    ErrorCode::DownloadFailed,
+                    format!("Failed to stage backup of existing {}: {err}", dest_exe.display()),
+                ));
+                continue;
+            }
+        }
+        if let Err(err) = tokio::fs::rename(&staged, &dest_exe).await {
+            if had_existing {
+                let _ = tokio::fs::rename(&backup_exe, &dest_exe).await;
+            }
+            let _ = tokio::fs::remove_file(&staged).await;
+            last_err = Some(AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("Failed to install verified FFmpeg at {}: {err}", dest_exe.display()),
+            ));
+            continue;
+        }
+        if had_existing {
+            let _ = tokio::fs::remove_file(&backup_exe).await;
+        }
+
         tracing::info!(
             "Installed FFmpeg at {} (version: {:?}, bytes: {})",
-            extracted.display(),
+            dest_exe.display(),
             version,
             len
         );
-        return Ok((extracted, version));
+        return Ok((dest_exe, version));
     }
 
     let _ = tokio::fs::remove_file(&zip_part).await;

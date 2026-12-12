@@ -409,7 +409,7 @@ impl KuwoAdapter {
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
             let probe = self
                 .helper
@@ -468,7 +468,7 @@ impl KuwoAdapter {
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
             let probe = self
                 .helper
@@ -694,7 +694,7 @@ impl KuwoAdapter {
                 {
                     Ok(r) => r,
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                    Err(_) => break,
+                    Err(_) => continue,
                 };
                 let resp_text = resp.text().await?;
                 let Some(dl_url) = RE_HTTP_URL
@@ -837,13 +837,11 @@ impl KuwoAdapter {
             return None;
         }
 
-        for qp_url in [Some(&parsed), frag_parsed.as_ref()] {
-            if let Some(u) = qp_url {
-                for key in ["pid", "id"] {
-                    for (k, v) in u.query_pairs() {
-                        if k == key && !v.trim().is_empty() {
-                            return Some(v.trim().to_string());
-                        }
+        for u in [Some(&parsed), frag_parsed.as_ref()].into_iter().flatten() {
+            for key in ["pid", "id"] {
+                for (k, v) in u.query_pairs() {
+                    if k == key && !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
                     }
                 }
             }

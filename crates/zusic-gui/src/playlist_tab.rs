@@ -20,7 +20,7 @@ pub enum BannerKind {
 #[derive(Debug, Clone)]
 pub enum PlaylistTabAction {
     None,
-    OpenTrackDetail(SongInfo),
+    OpenTrackDetail(Box<SongInfo>),
     TasksEnqueued(Vec<DownloadTask>),
     Status(String),
 }
@@ -416,7 +416,6 @@ impl PlaylistTab {
                 BannerKind::Success => Palette::SUCCESS,
                 BannerKind::Error => Palette::DANGER,
             };
-            ui.colored_label(banner_color, &self.status_text);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("全部下载").clicked() {
@@ -457,6 +456,14 @@ impl PlaylistTab {
                         }
                     }
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&self.status_text).color(banner_color),
+                        )
+                        .truncate(),
+                    );
+                });
             });
         });
 
@@ -476,16 +483,16 @@ impl PlaylistTab {
                     .sense(egui::Sense::click())
                     .max_scroll_height(avail_h - 24.0)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(40.0).at_least(32.0)) // Pick
-                    .column(Column::initial(40.0).at_least(30.0)) // #
-                    .column(Column::initial(220.0).at_least(120.0).resizable(true)) // Title
-                    .column(Column::initial(150.0).at_least(80.0).resizable(true)) // Artists
-                    .column(Column::initial(150.0).at_least(80.0).resizable(true)) // Album
-                    .column(Column::initial(74.0).at_least(54.0)) // Duration
-                    .column(Column::initial(78.0).at_least(56.0)) // Size
-                    .column(Column::initial(60.0).at_least(46.0)) // Format
-                    .column(Column::initial(115.0).at_least(80.0)) // Source
-                    .column(Column::remainder().at_least(70.0)) // Episodes
+                    .column(Column::initial(36.0).at_least(30.0).clip(true)) // Pick
+                    .column(Column::initial(36.0).at_least(28.0).clip(true)) // #
+                    .column(Column::initial(190.0).at_least(100.0).resizable(true).clip(true)) // Title
+                    .column(Column::initial(125.0).at_least(70.0).resizable(true).clip(true)) // Artists
+                    .column(Column::initial(125.0).at_least(70.0).resizable(true).clip(true)) // Album
+                    .column(Column::initial(64.0).at_least(50.0).clip(true)) // Duration
+                    .column(Column::initial(70.0).at_least(54.0).clip(true)) // Size
+                    .column(Column::initial(54.0).at_least(42.0).clip(true)) // Format
+                    .column(Column::initial(92.0).at_least(68.0).clip(true)) // Source
+                    .column(Column::remainder().at_least(60.0).clip(true)) // Episodes
                     .header(24.0, |mut header| {
                         for title in [
                             "选", "#", "歌曲名", "歌手", "专辑", "时长", "大小",
@@ -520,33 +527,50 @@ impl PlaylistTab {
                                 ui.label((idx + 1).to_string());
                             });
                             row.col(|ui| {
-                                ui.label(song.song_name.as_deref().unwrap_or("未知"));
-                            });
-                            row.col(|ui| {
-                                ui.label(song.singers.as_deref().unwrap_or(""));
-                            });
-                            row.col(|ui| {
-                                ui.label(song.album.as_deref().unwrap_or(""));
-                            });
-                            row.col(|ui| {
-                                ui.label(song.duration.as_deref().unwrap_or("-:-:-"));
-                            });
-                            row.col(|ui| {
-                                ui.label(size_disp);
-                            });
-                            row.col(|ui| {
-                                ui.label(
-                                    song.ext
-                                        .as_deref()
-                                        .unwrap_or("")
-                                        .to_ascii_uppercase(),
+                                ui.add(
+                                    egui::Label::new(
+                                        song.song_name.as_deref().unwrap_or("未知"),
+                                    )
+                                    .truncate(),
                                 );
                             });
                             row.col(|ui| {
-                                ui.label(src_disp);
+                                ui.add(
+                                    egui::Label::new(song.singers.as_deref().unwrap_or(""))
+                                        .truncate(),
+                                );
                             });
                             row.col(|ui| {
-                                ui.label(ep_info);
+                                ui.add(
+                                    egui::Label::new(song.album.as_deref().unwrap_or(""))
+                                        .truncate(),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(song.duration.as_deref().unwrap_or("-:-:-"))
+                                        .truncate(),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(size_disp).truncate());
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        song.ext
+                                            .as_deref()
+                                            .unwrap_or("")
+                                            .to_ascii_uppercase(),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(src_disp).truncate());
+                            });
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(ep_info).truncate());
                             });
 
                             let resp = row.response();
@@ -563,7 +587,7 @@ impl PlaylistTab {
 
         if let Some(idx) = double_clicked_row {
             if let Some(song) = self.tracks.get(idx).cloned() {
-                action = PlaylistTabAction::OpenTrackDetail(song);
+                action = PlaylistTabAction::OpenTrackDetail(Box::new(song));
             }
         }
 

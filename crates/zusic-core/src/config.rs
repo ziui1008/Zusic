@@ -262,6 +262,14 @@ impl AppConfig {
         }
         self.default_threads = self.default_threads.max(1);
         self.max_retries = self.max_retries.max(1);
+        if !self.timeout_connect_s.is_finite() || self.timeout_connect_s <= 0.0 {
+            self.timeout_connect_s = 10.0;
+        }
+        self.timeout_connect_s = self.timeout_connect_s.clamp(0.5, 300.0);
+        if !self.timeout_read_s.is_finite() || self.timeout_read_s <= 0.0 {
+            self.timeout_read_s = 20.0;
+        }
+        self.timeout_read_s = self.timeout_read_s.clamp(0.5, 300.0);
         if !self.source_search_timeout_s.is_finite() {
             self.source_search_timeout_s = default_source_search_timeout_s();
         }
@@ -280,12 +288,14 @@ impl AppConfig {
         }
         let payload = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
         let tmp_name = format!(
-            "{}.tmp",
+            "{}.{}.tmp",
             target
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("config.json")
+                .unwrap_or("config.json"),
+            &nonce[..8]
         );
         let tmp_path = target.with_file_name(tmp_name);
         {
@@ -293,7 +303,10 @@ impl AppConfig {
             f.write_all(payload.as_bytes())?;
             f.sync_all()?;
         }
-        fs::rename(&tmp_path, &target)?;
+        if let Err(err) = fs::rename(&tmp_path, &target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         Ok(target)
     }
 
@@ -308,10 +321,20 @@ impl AppConfig {
             Ok(raw) => match serde_json::from_str::<Self>(&raw) {
                 Ok(cfg) => cfg.normalized(),
                 Err(exc) => {
+                    let backup_name = format!(
+                        "{}.corrupt",
+                        target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("config.json")
+                    );
+                    let backup_path = target.with_file_name(backup_name);
+                    let _ = fs::copy(&target, &backup_path);
                     tracing::warn!(
-                        "Failed to parse config from {} ({}); using defaults.",
+                        "Failed to parse config from {} ({}); backed up to {} and using defaults.",
                         target.display(),
-                        exc
+                        exc,
+                        backup_path.display()
                     );
                     Self::default()
                 }

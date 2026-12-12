@@ -33,20 +33,13 @@ pub fn is_help_or_version_requested(args: &[OsString]) -> bool {
     })
 }
 
-/// Under `#![windows_subsystem = "windows"]`, interactive console invocations (`Zusic.exe --help`)
-/// start with a null `STD_OUTPUT_HANDLE`, whereas piped test invocations (`Command::output()`) already
-/// have a valid pipe handle. Attach to the parent console ONLY when `GetStdHandle(STD_OUTPUT_HANDLE)`
-/// is null or `INVALID_HANDLE_VALUE` so piped stdout in tests is never clobbered.
+/// Attach parent console unconditionally when stdout/stderr handles are null (used for CLI parse errors).
 #[cfg(windows)]
-pub fn attach_console_if_needed_for_help(args: &[OsString]) -> bool {
+pub fn attach_parent_console_if_needed() -> bool {
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
     };
-
-    if !is_help_or_version_requested(args) {
-        return false;
-    }
 
     let handle: HANDLE = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -54,6 +47,23 @@ pub fn attach_console_if_needed_for_help(args: &[OsString]) -> bool {
     } else {
         false
     }
+}
+
+#[cfg(not(windows))]
+pub fn attach_parent_console_if_needed() -> bool {
+    false
+}
+
+/// Under `#![windows_subsystem = "windows"]`, interactive console invocations (`Zusic.exe --help`)
+/// start with a null `STD_OUTPUT_HANDLE`, whereas piped test invocations (`Command::output()`) already
+/// have a valid pipe handle. Attach to the parent console ONLY when `GetStdHandle(STD_OUTPUT_HANDLE)`
+/// is null or `INVALID_HANDLE_VALUE` so piped stdout in tests is never clobbered.
+#[cfg(windows)]
+pub fn attach_console_if_needed_for_help(args: &[OsString]) -> bool {
+    if !is_help_or_version_requested(args) {
+        return false;
+    }
+    attach_parent_console_if_needed()
 }
 
 #[cfg(not(windows))]

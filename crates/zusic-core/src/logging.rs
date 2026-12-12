@@ -180,34 +180,71 @@ where
     }
 }
 
-/// Immediate-flush synchronous file writer wrapped in a `Mutex` so logs are durable immediately.
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Immediate-flush synchronous file writer wrapped in a `Mutex` with simple size-based rotation.
 #[derive(Clone)]
 pub struct SyncFileMakeWriter {
-    file: Arc<Mutex<fs::File>>,
+    inner: Arc<Mutex<RotatingLogFile>>,
+}
+
+struct RotatingLogFile {
+    path: PathBuf,
+    file: fs::File,
+    bytes_written: u64,
 }
 
 impl SyncFileMakeWriter {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let f = OpenOptions::new().create(true).append(true).open(path)?;
+        let initial_len = f.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
-            file: Arc::new(Mutex::new(f)),
+            inner: Arc::new(Mutex::new(RotatingLogFile {
+                path: path.to_path_buf(),
+                file: f,
+                bytes_written: initial_len,
+            })),
         })
     }
 }
 
 pub struct SyncFileWriterGuard {
-    file: Arc<Mutex<fs::File>>,
+    inner: Arc<Mutex<RotatingLogFile>>,
 }
 
 impl Write for SyncFileWriterGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        guard.write(buf)
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.bytes_written.saturating_add(buf.len() as u64) > MAX_LOG_FILE_BYTES {
+            let _ = guard.file.flush();
+            let rotated = guard.path.with_file_name(format!(
+                "{}.1",
+                guard
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("zusic.log")
+            ));
+            let _ = fs::remove_file(&rotated);
+            if fs::rename(&guard.path, &rotated).is_ok() {
+                if let Ok(fresh) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&guard.path)
+                {
+                    guard.file = fresh;
+                    guard.bytes_written = 0;
+                }
+            }
+        }
+        let n = guard.file.write(buf)?;
+        guard.bytes_written = guard.bytes_written.saturating_add(n as u64);
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        guard.flush()
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.file.flush()
     }
 }
 
@@ -216,7 +253,7 @@ impl<'a> MakeWriter<'a> for SyncFileMakeWriter {
 
     fn make_writer(&'a self) -> Self::Writer {
         SyncFileWriterGuard {
-            file: Arc::clone(&self.file),
+            inner: Arc::clone(&self.inner),
         }
     }
 }

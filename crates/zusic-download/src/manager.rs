@@ -47,10 +47,15 @@ impl ConcurrencyController {
             self.semaphore.add_permits(add);
             self.allocated = self.desired;
         } else if self.desired < self.allocated {
-            let excess = self.allocated - self.desired;
-            if let Ok(permit) = self.semaphore.try_acquire_many(excess as u32) {
-                permit.forget();
-                self.allocated -= excess;
+            let mut excess = self.allocated - self.desired;
+            while excess > 0 {
+                if let Ok(permit) = self.semaphore.try_acquire() {
+                    permit.forget();
+                    self.allocated -= 1;
+                    excess -= 1;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -85,10 +90,17 @@ pub struct DownloadManager {
     http_client: Arc<HttpClient>,
     hls_downloader: Option<Arc<HlsDownloader>>,
     tag_writer: Arc<TagWriter>,
+    tools_dir: Option<PathBuf>,
     queue_tx: mpsc::UnboundedSender<String>,
     shutdown_notify: Arc<Notify>,
     runtime_handle: Option<tokio::runtime::Handle>,
     fallback_runtime: OnceLock<tokio::runtime::Runtime>,
+}
+
+fn event_song_snapshot(song: &SongInfo) -> Option<Box<SongInfo>> {
+    let mut snap = song.clone();
+    snap.downloaded_contents = None;
+    Some(Box::new(snap))
 }
 
 impl DownloadManager {
@@ -118,6 +130,7 @@ impl DownloadManager {
             http_client,
             hls_downloader: None,
             tag_writer,
+            tools_dir: None,
             queue_tx,
             shutdown_notify: Arc::new(Notify::new()),
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -132,6 +145,11 @@ impl DownloadManager {
 
     pub fn with_tag_writer(mut self, tag_writer: Arc<TagWriter>) -> Self {
         self.tag_writer = tag_writer;
+        self
+    }
+
+    pub fn with_tools_dir(mut self, tools_dir: PathBuf) -> Self {
+        self.tools_dir = Some(tools_dir);
         self
     }
 
@@ -317,10 +335,8 @@ impl DownloadManager {
             let raw_candidate = sanitize_filepath_windows(&sanitized_dir.join(format!("{cur_stem}.{norm_ext}")));
             let raw_candidate_str = raw_candidate.to_string_lossy().into_owned();
 
-            let mut use_hash = false;
             let mut legalized = SongInfo::legalize_path_length(&raw_candidate_str, 240, true, false)?;
             if prev_legalized.as_deref() == Some(legalized.as_str()) {
-                use_hash = true;
                 legalized = SongInfo::legalize_path_length(&raw_candidate_str, 240, true, true)?;
             }
             prev_legalized = Some(legalized.clone());
@@ -346,7 +362,7 @@ impl DownloadManager {
             }
 
             idx += 1;
-            if use_hash && idx > 10_000 {
+            if idx > 10_000 {
                 let uuid_short = &Uuid::new_v4().simple().to_string()[..12];
                 let fallback = sanitized_dir
                     .join(format!("{uuid_short}.{norm_ext}"))
@@ -454,7 +470,7 @@ impl DownloadManager {
                         output_path: reserved_path,
                         error_message: Some(reason.to_string()),
                         warning_message: None,
-                        song_info: Some(song),
+                        song_info: event_song_snapshot(&song),
                     });
                     continue;
                 }
@@ -481,7 +497,7 @@ impl DownloadManager {
                     output_path: reserved_path,
                     error_message: None,
                     warning_message: None,
-                    song_info: Some(song),
+                    song_info: event_song_snapshot(&song),
                 });
                 to_spawn.push((task_id, cancel_token));
             }
@@ -513,6 +529,7 @@ impl DownloadManager {
         let http_client = Arc::clone(&self.http_client);
         let hls_downloader = self.hls_downloader.clone();
         let tag_writer = Arc::clone(&self.tag_writer);
+        let tools_dir = self.tools_dir.clone();
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         let spawn_handle = handle.clone();
 
@@ -527,6 +544,7 @@ impl DownloadManager {
                 http_client,
                 hls_downloader,
                 tag_writer,
+                tools_dir,
             )
             .await;
         });
@@ -562,7 +580,7 @@ impl DownloadManager {
                     output_path: out_path,
                     error_message: Some("Cancelled".to_string()),
                     warning_message: None,
-                    song_info: Some(song_info),
+                    song_info: event_song_snapshot(&song_info),
                 });
             }
         }
@@ -653,7 +671,7 @@ impl DownloadManager {
                     output_path: Some(reserved_path),
                     error_message: None,
                     warning_message: None,
-                    song_info: Some(song),
+                    song_info: event_song_snapshot(&song),
                 });
             }
         }
@@ -703,11 +721,52 @@ impl DownloadManager {
     }
 
     pub fn shutdown(&self, cancel_active: bool) {
+        let mut queued_events = Vec::new();
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
+            if !cancel_active {
+                let queued_ids: Vec<String> = state
+                    .task_order
+                    .iter()
+                    .filter(|tid| {
+                        state
+                            .tasks
+                            .get(*tid)
+                            .is_some_and(|t| t.status == TaskStatus::Queued)
+                    })
+                    .cloned()
+                    .collect();
+                for tid in queued_ids {
+                    if let Some(tok) = state.cancel_tokens.get(&tid) {
+                        tok.cancel();
+                    }
+                    let (out_path, song_snap) = {
+                        let Some(task) = state.tasks.get_mut(&tid) else {
+                            continue;
+                        };
+                        task.status = TaskStatus::Cancelled;
+                        task.error_message = Some("Cancelled".to_string());
+                        task.updated_at = now_epoch_seconds();
+                        (task.output_path.clone(), event_song_snapshot(&task.song_info))
+                    };
+                    Self::release_reserved_path_locked(&mut state, out_path.as_deref(), Some(&tid));
+                    queued_events.push(AppEvent::DownloadStateChanged {
+                        timestamp: now_epoch_seconds(),
+                        task_id: tid,
+                        status: TaskStatus::Cancelled,
+                        output_path: out_path,
+                        error_message: Some("Cancelled".to_string()),
+                        warning_message: None,
+                        song_info: song_snap,
+                    });
+                }
+            }
         }
         self.shutdown_notify.notify_waiters();
+        for ev in queued_events {
+            self.event_bus.publish(ev);
+        }
         if cancel_active {
             self.cancel_all();
         }
@@ -761,6 +820,7 @@ impl Drop for PermitGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_loop(
     mut rx: mpsc::UnboundedReceiver<String>,
     shutdown_notify: Arc<Notify>,
@@ -771,6 +831,7 @@ async fn dispatch_loop(
     http_client: Arc<HttpClient>,
     hls_downloader: Option<Arc<HlsDownloader>>,
     tag_writer: Arc<TagWriter>,
+    tools_dir: Option<PathBuf>,
 ) {
     loop {
         let task_id = tokio::select! {
@@ -827,10 +888,11 @@ async fn dispatch_loop(
                 let hc = Arc::clone(&http_client);
                 let hls = hls_downloader.clone();
                 let tw = Arc::clone(&tag_writer);
+                let td = tools_dir.clone();
                 let tid = task_id.clone();
                 let tok = cancel_token.clone();
                 let jh = spawn_handle.spawn(async move {
-                    run_download_task(tid, tok, permit, st, cc, eb, hc, hls, tw).await;
+                    run_download_task(tid, tok, permit, st, cc, eb, hc, hls, tw, td).await;
                 });
                 guard.handles.insert(task_id, jh);
                 continue;
@@ -847,6 +909,7 @@ async fn dispatch_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_download_task(
     task_id: String,
     cancel_token: CancellationToken,
@@ -857,6 +920,7 @@ async fn run_download_task(
     http_client: Arc<HttpClient>,
     hls_downloader: Option<Arc<HlsDownloader>>,
     tag_writer: Arc<TagWriter>,
+    tools_dir: Option<PathBuf>,
 ) {
     let _permit_guard = PermitGuard {
         controller: Arc::clone(&concurrency),
@@ -896,7 +960,7 @@ async fn run_download_task(
                     output_path: out_path,
                     error_message: Some("Cancelled".to_string()),
                     warning_message: None,
-                    song_info: Some(song),
+                    song_info: event_song_snapshot(&song),
                 }),
             )
         } else if out_path.as_deref().is_none_or(str::is_empty) {
@@ -916,7 +980,7 @@ async fn run_download_task(
                     output_path: None,
                     error_message: Some("No output path reserved.".to_string()),
                     warning_message: None,
-                    song_info: Some(song),
+                    song_info: event_song_snapshot(&song),
                 }),
             )
         } else {
@@ -945,7 +1009,7 @@ async fn run_download_task(
         output_path: Some(reserved_path.clone()),
         error_message: None,
         warning_message: None,
-        song_info: Some(song.clone()),
+        song_info: event_song_snapshot(&song),
     });
 
     let part_path = format!("{reserved_path}.part");
@@ -989,7 +1053,7 @@ async fn run_download_task(
             let should_emit = {
                 let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
                 if force
-                    || last.map_or(true, |prev| now.duration_since(prev) >= PROGRESS_INTERVAL)
+                    || last.is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL)
                 {
                     *last = Some(now);
                     true
@@ -1043,11 +1107,17 @@ async fn run_download_task(
                     let parent = Path::new(&part_path)
                         .parent()
                         .unwrap_or_else(|| Path::new("."));
-                    HlsDownloader::new(Arc::clone(&http_client), parent)
+                    let mut created = HlsDownloader::new(Arc::clone(&http_client), parent)
                         .with_source_id(song.source.clone())
                         .with_headers(song.default_download_headers.clone())
                         .with_cookies(song.default_download_cookies.clone())
-                        .with_concurrency(cfg.default_threads.clamp(1, 8))
+                        .with_concurrency(cfg.default_threads.clamp(1, 8));
+                    if let Some(ref td) = tools_dir {
+                        created = created.with_ffmpeg_path(crate::env_manager::resolve_ffmpeg_path(
+                            Some(td.as_path()),
+                        ));
+                    }
+                    created
                 }
             };
 
@@ -1099,6 +1169,13 @@ async fn run_download_task(
                 &emit_progress,
             )
             .await?;
+            song.downloaded_contents = None;
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = guard.tasks.get_mut(&task_id) {
+                    t.song_info.downloaded_contents = None;
+                }
+            }
         } else {
             download_http_stream(
                 &http_client,
@@ -1153,12 +1230,12 @@ async fn run_download_task(
             output_path: Some(reserved_path),
             error_message: Some(err_msg),
             warning_message: None,
-            song_info: Some(song),
+            song_info: event_song_snapshot(&song),
         });
         return;
     }
 
-    // 3. Tagging phase (non-fatal)
+    // 3. Tagging phase (cancellable, otherwise non-fatal)
     {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = guard.tasks.get_mut(&task_id) {
@@ -1173,7 +1250,7 @@ async fn run_download_task(
         output_path: Some(reserved_path.clone()),
         error_message: None,
         warning_message: None,
-        song_info: Some(song.clone()),
+        song_info: event_song_snapshot(&song),
     });
 
     let tag_res = tag_writer
@@ -1185,6 +1262,29 @@ async fn run_download_task(
             &cancel_token,
         )
         .await;
+
+    if cancel_token.is_cancelled() {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = guard.tasks.get_mut(&task_id) {
+                t.status = TaskStatus::Cancelled;
+                t.error_message = Some("Cancelled".to_string());
+                t.speed_bps = 0.0;
+                t.updated_at = now_epoch_seconds();
+            }
+        }
+        event_bus.publish(AppEvent::DownloadStateChanged {
+            timestamp: now_epoch_seconds(),
+            task_id,
+            status: TaskStatus::Cancelled,
+            output_path: Some(reserved_path),
+            error_message: Some("Cancelled".to_string()),
+            warning_message: None,
+            song_info: event_song_snapshot(&song),
+        });
+        return;
+    }
+
     let warning_message = tag_res.warning_message();
 
     let final_size = tokio::fs::metadata(&reserved_path)
@@ -1200,6 +1300,7 @@ async fn run_download_task(
                 .unwrap_or(0)
         });
 
+    song.downloaded_contents = None;
     let snap_total = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = guard.tasks.get_mut(&task_id) {
@@ -1235,7 +1336,7 @@ async fn run_download_task(
         output_path: Some(reserved_path),
         error_message: None,
         warning_message,
-        song_info: Some(song),
+        song_info: event_song_snapshot(&song),
     });
 }
 
@@ -1319,10 +1420,10 @@ where
     };
 
     let mut resp = http_client.get_stream(url, opts, cancel.clone()).await?;
-    let total_bytes = resp
+    let header_content_length = resp
         .header("content-length")
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .map(|n| n as u64)
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let total_bytes = header_content_length
         .unwrap_or_else(|| song.file_size_bytes.unwrap_or(0));
 
     let mut file = tokio::fs::File::create(part_path).await.map_err(|e| {
@@ -1388,6 +1489,18 @@ where
             e,
         )
     })?;
+
+    if let Some(expected_len) = header_content_length {
+        if expected_len > 0 && downloaded != expected_len {
+            return Err(AppError::with_source(
+                ErrorCode::DownloadFailed,
+                format!(
+                    "Download truncated: expected {expected_len} bytes, received {downloaded} bytes."
+                ),
+                song.source.as_deref(),
+            ));
+        }
+    }
 
     let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
     let final_total = if total_bytes > 0 {

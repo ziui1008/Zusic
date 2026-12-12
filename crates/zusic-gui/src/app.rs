@@ -219,7 +219,7 @@ impl GuiApp {
         for (sid, ov) in &mut cfg.source_overrides {
             ov.enabled = selected_set.contains(sid.as_str());
         }
-        if let Ok(updated) = self.service.update_config(cfg, false) {
+        if let Ok(updated) = self.service.update_config(cfg, true) {
             self.settings_tab.sync_enabled_sources(&updated);
         }
     }
@@ -873,24 +873,7 @@ impl eframe::App for GuiApp {
                 ui.add_space(6.0);
 
                 // Row 2: Source checkboxes + All + Mainstream 5
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(Palette::TEXT_SECONDARY, "音源：");
-                    let mut changed_id: Option<(String, bool)> = None;
-                    for meta in &self.source_metadata {
-                        let mut val = self
-                            .source_checks
-                            .get(&meta.source_id)
-                            .copied()
-                            .unwrap_or(false);
-                        let label = source_display_name_zh(&meta.source_id, &meta.display_name);
-                        if ui.checkbox(&mut val, label).changed() {
-                            changed_id = Some((meta.source_id.clone(), val));
-                        }
-                    }
-                    if let Some((sid, val)) = changed_id {
-                        self.set_source_checked(&sid, val);
-                    }
-
+                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("主流 5 源").clicked() {
                             self.select_mainstream_five();
@@ -898,6 +881,27 @@ impl eframe::App for GuiApp {
                         if ui.button("全选").clicked() {
                             self.select_all_sources();
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(Palette::TEXT_SECONDARY, "音源：");
+                                let mut changed_id: Option<(String, bool)> = None;
+                                for meta in &self.source_metadata {
+                                    let mut val = self
+                                        .source_checks
+                                        .get(&meta.source_id)
+                                        .copied()
+                                        .unwrap_or(false);
+                                    let label =
+                                        source_display_name_zh(&meta.source_id, &meta.display_name);
+                                    if ui.checkbox(&mut val, label).changed() {
+                                        changed_id = Some((meta.source_id.clone(), val));
+                                    }
+                                }
+                                if let Some((sid, val)) = changed_id {
+                                    self.set_source_checked(&sid, val);
+                                }
+                            });
+                        });
                     });
                 });
 
@@ -965,19 +969,25 @@ impl eframe::App for GuiApp {
                         .show(ui, |ui| {
                             ui.colored_label(Palette::LOG_FG, "应用运行日志");
                             ui.add_space(2.0);
+                            let row_h = 16.0_f32;
                             egui::ScrollArea::vertical()
                                 .id_salt("app_log_drawer_scroll")
                                 .max_height(140.0)
                                 .stick_to_bottom(true)
-                                .show(ui, |ui| {
+                                .show_rows(ui, row_h, self.log_lines.len(), |ui, row_range| {
                                     ui.set_width(ui.available_width());
-                                    for line in &self.log_lines {
-                                        ui.label(
-                                            egui::RichText::new(line)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(Palette::LOG_FG),
-                                        );
+                                    for idx in row_range {
+                                        if let Some(line) = self.log_lines.get(idx) {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(Palette::LOG_FG),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
                                     }
                                 });
                         });
@@ -985,41 +995,6 @@ impl eframe::App for GuiApp {
                 }
 
                 ui.horizontal(|ui| {
-                    ui.colored_label(Palette::TEXT_SECONDARY, &self.status_text);
-
-                    if self.startup_prep.checking || self.env_install_state.installing {
-                        ui.add_space(8.0);
-                        let (frac, bar_label) = if self.env_install_state.installing {
-                            let f = (self.env_install_state.progress_pct / 100.0).clamp(0.0, 1.0);
-                            let stage_zh = env_stage_zh(&self.env_install_state.stage);
-                            let txt = if self.env_install_state.total_bytes > 0 {
-                                format!(
-                                    "FFmpeg {stage_zh}: {:.1}%",
-                                    self.env_install_state.progress_pct
-                                )
-                            } else {
-                                format!("FFmpeg {stage_zh}...")
-                            };
-                            (f, txt)
-                        } else {
-                            let f = if self.startup_prep.total > 0 {
-                                (self.startup_prep.completed as f32
-                                    / self.startup_prep.total as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                let t = ui.input(|i| i.time) as f32;
-                                0.25 + 0.15 * (t * 4.0).sin()
-                            };
-                            let msg = if self.startup_prep.message.trim().is_empty() {
-                                "正在检测环境..."
-                            } else {
-                                self.startup_prep.message.as_str()
-                            };
-                            (f, format!("启动准备: {msg}"))
-                        };
-                        glass_progress_bar(ui, frac, &bar_label, 190.0, 16.0);
-                    }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let toggle_text = if self.logs_visible {
                             "收起日志"
@@ -1044,8 +1019,56 @@ impl eframe::App for GuiApp {
                             "运行环境"
                         };
                         if ui.button(env_label).clicked() {
-                            self.trigger_env_check(true);
+                            if self.env_install_state.installing {
+                                self.env_dialog_open = true;
+                            } else {
+                                self.trigger_env_check(true);
+                            }
                         }
+
+                        if self.startup_prep.checking || self.env_install_state.installing {
+                            ui.add_space(6.0);
+                            let (frac, bar_label) = if self.env_install_state.installing {
+                                let f =
+                                    (self.env_install_state.progress_pct / 100.0).clamp(0.0, 1.0);
+                                let stage_zh = env_stage_zh(&self.env_install_state.stage);
+                                let txt = if self.env_install_state.total_bytes > 0 {
+                                    format!(
+                                        "FFmpeg {stage_zh}: {:.1}%",
+                                        self.env_install_state.progress_pct
+                                    )
+                                } else {
+                                    format!("FFmpeg {stage_zh}...")
+                                };
+                                (f, txt)
+                            } else {
+                                let f = if self.startup_prep.total > 0 {
+                                    (self.startup_prep.completed as f32
+                                        / self.startup_prep.total as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    let t = ui.input(|i| i.time) as f32;
+                                    0.25 + 0.15 * (t * 4.0).sin()
+                                };
+                                let msg = if self.startup_prep.message.trim().is_empty() {
+                                    "正在检测环境..."
+                                } else {
+                                    self.startup_prep.message.as_str()
+                                };
+                                (f, format!("启动准备: {msg}"))
+                            };
+                            glass_progress_bar(ui, frac, &bar_label, 190.0, 16.0);
+                        }
+
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.status_text)
+                                        .color(Palette::TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
                 });
             });
@@ -1079,7 +1102,7 @@ impl eframe::App for GuiApp {
                     match self.playlist_tab.ui(ui, &self.service) {
                         PlaylistTabAction::None => {}
                         PlaylistTabAction::OpenTrackDetail(song) => {
-                            self.track_detail = Some(TrackDetailDialog::new(song));
+                            self.track_detail = Some(TrackDetailDialog::new(*song));
                         }
                         PlaylistTabAction::TasksEnqueued(tasks) => {
                             self.on_tasks_enqueued(&tasks);

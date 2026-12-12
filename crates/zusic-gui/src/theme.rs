@@ -66,16 +66,30 @@ pub fn load_app_icon() -> Option<egui::IconData> {
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let font_candidates: [(&str, &str); 2] = [
-        ("msyh", r"C:\Windows\Fonts\msyh.ttc"),
-        ("seguisym", r"C:\Windows\Fonts\seguisym.ttf"),
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let fonts_dir = Path::new(&windir).join("Fonts");
+    let cjk_candidates = [
+        ("msyh", fonts_dir.join("msyh.ttc")),
+        ("msyh_ttf", fonts_dir.join("msyh.ttf")),
+        ("simhei", fonts_dir.join("simhei.ttf")),
     ];
+    let symbol_candidates = [("seguisym", fonts_dir.join("seguisym.ttf"))];
 
     let mut loaded_names: Vec<String> = Vec::new();
-    for (name, path_str) in font_candidates {
-        let path = Path::new(path_str);
+    for (name, path) in cjk_candidates {
         if path.exists() {
-            if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                fonts
+                    .font_data
+                    .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+                loaded_names.push(name.to_string());
+                break;
+            }
+        }
+    }
+    for (name, path) in symbol_candidates {
+        if path.exists() {
+            if let Ok(bytes) = std::fs::read(&path) {
                 fonts
                     .font_data
                     .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
@@ -261,6 +275,7 @@ pub fn glass_progress_bar_colored(
             0.0
         };
 
+        let base_clip = painter.clip_rect();
         let fill_rect = if clamped > 0.001 {
             let fill_w = (rect.width() * clamped).max(h.min(rect.width()) * 0.55).min(rect.width());
             let fr = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
@@ -273,11 +288,14 @@ pub fn glass_progress_bar_colored(
                 egui::vec2((fr.width() - 2.0).max(0.0), spec_h),
             );
             if spec_rect.width() > 2.0 {
-                painter.with_clip_rect(fr).rect_filled(
-                    spec_rect,
-                    corner,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-                );
+                let clip = base_clip.intersect(fr);
+                if clip.is_positive() {
+                    painter.with_clip_rect(clip).rect_filled(
+                        spec_rect,
+                        corner,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                    );
+                }
             }
             Some(fr)
         } else {
@@ -302,25 +320,34 @@ pub fn glass_progress_bar_colored(
             match fill_rect {
                 Some(fr) => {
                     // Draw light text clipped to filled region, dark text clipped to unfilled region
-                    painter.with_clip_rect(fr).galley(
-                        text_pos,
-                        painter.layout_no_wrap(text.to_string(), font_id, Palette::ACCENT_TEXT),
-                        Palette::ACCENT_TEXT,
-                    );
+                    let filled_clip = base_clip.intersect(fr);
+                    if filled_clip.is_positive() {
+                        painter.with_clip_rect(filled_clip).galley(
+                            text_pos,
+                            painter.layout_no_wrap(text.to_string(), font_id, Palette::ACCENT_TEXT),
+                            Palette::ACCENT_TEXT,
+                        );
+                    }
                     let unfilled = egui::Rect::from_min_max(
                         egui::pos2(fr.right(), rect.top()),
                         rect.max,
                     );
                     if unfilled.width() > 0.5 {
-                        painter
-                            .with_clip_rect(unfilled)
-                            .galley(text_pos, text_dark, Palette::TEXT_PRIMARY);
+                        let unfilled_clip = base_clip.intersect(unfilled);
+                        if unfilled_clip.is_positive() {
+                            painter
+                                .with_clip_rect(unfilled_clip)
+                                .galley(text_pos, text_dark, Palette::TEXT_PRIMARY);
+                        }
                     }
                 }
                 None => {
-                    painter
-                        .with_clip_rect(rect)
-                        .galley(text_pos, text_dark, Palette::TEXT_PRIMARY);
+                    let rect_clip = base_clip.intersect(rect);
+                    if rect_clip.is_positive() {
+                        painter
+                            .with_clip_rect(rect_clip)
+                            .galley(text_pos, text_dark, Palette::TEXT_PRIMARY);
+                    }
                 }
             }
         }
@@ -391,18 +418,22 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Unable to open folder {}: {e}", path.display()))
 }
 
-/// Reveal a specific file in Windows Explorer (`explorer.exe /select,<path>` with `CREATE_NO_WINDOW`).
+/// Reveal a specific file in Windows Explorer (`explorer.exe /select,"<path>"` with `CREATE_NO_WINDOW`).
 #[cfg(windows)]
 pub fn reveal_file_in_explorer(path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+    if !path.exists() {
+        return Err(format!("文件不存在：{}", path.display()));
+    }
+    let escaped = path.to_string_lossy().replace('"', "");
     std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
+        .raw_arg(format!("/select,\"{escaped}\""))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Failed to reveal {}: {e}", path.display()))
+        .map_err(|e| format!("无法在资源管理器中定位 {}: {e}", path.display()))
 }
 
 #[cfg(not(windows))]

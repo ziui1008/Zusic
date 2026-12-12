@@ -62,34 +62,77 @@ fn frac_to_seconds(frac: Option<&str>) -> f64 {
     num / 10f64.powi(f.len() as i32)
 }
 
-/// Extract maximum timestamp in seconds from LRC lyrics.
+fn is_instrumental_or_credit_lrc_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "instrumental" | "pure music" | "纯音乐")
+        || trimmed.contains("纯音乐，请欣赏")
+        || trimmed.contains("纯音乐,请欣赏")
+        || trimmed.contains("纯音乐，请您欣赏")
+        || trimmed.contains("纯音乐,请您欣赏")
+        || trimmed.contains("没有填词")
+        || trimmed.contains("暂无歌词")
+        || trimmed.contains("无歌词")
+        || (trimmed.contains("纯音乐") && trimmed.contains("欣赏"))
+    {
+        return true;
+    }
+    const CREDIT_PREFIXES: &[&str] = &[
+        "作词", "作曲", "编曲", "制作人", "制作", "歌词", "演唱", "歌手", "原唱", "混音",
+        "母带", "录音", "企划", "监制", "统筹", "出品", "发行", "和声", "吉他", "钢琴",
+        "弦乐", "词", "曲", "op", "sp",
+    ];
+    if let Some(colon_idx) = trimmed.find([':', '：']) {
+        let key = trimmed[..colon_idx].trim().to_ascii_lowercase();
+        if CREDIT_PREFIXES.iter().any(|&p| p == key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract maximum timestamp in seconds from LRC lyrics, ignoring instrumental
+/// placeholders (e.g. `[00:05.00]纯音乐，请欣赏`), credit-only headers, and
+/// `[99:xx.xx]` sentinel timestamps.
 pub fn extract_duration_seconds_from_lrc(lrc: Option<&str>) -> Option<f64> {
     let text = lrc?;
     if text.is_empty() || matches!(text, "NULL" | "None" | "none") {
         return None;
     }
     let mut max_t: Option<f64> = None;
-    for caps in RE_LRC_TIMESTAMP.captures_iter(text) {
-        let hh: f64 = caps
-            .get(1)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0.0);
-        let mm: f64 = caps
-            .get(2)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0.0);
-        let ss: f64 = caps
-            .get(3)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0.0);
-        let frac = frac_to_seconds(caps.get(4).map(|m| m.as_str()));
-        let t = hh * 3600.0 + mm * 60.0 + ss + frac;
-        max_t = Some(match max_t {
-            Some(prev) if prev > t => prev,
-            _ => t,
-        });
+    for raw_line in RE_CRLF.replace_all(text, "\n").split('\n') {
+        let body = RE_LRC_TIMESTAMP.replace_all(raw_line, "");
+        if is_instrumental_or_credit_lrc_text(&body) {
+            continue;
+        }
+        for caps in RE_LRC_TIMESTAMP.captures_iter(raw_line) {
+            let hh: f64 = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0.0);
+            let mm: f64 = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0.0);
+            let ss: f64 = caps
+                .get(3)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0.0);
+            if hh == 0.0 && mm >= 99.0 {
+                continue;
+            }
+            let frac = frac_to_seconds(caps.get(4).map(|m| m.as_str()));
+            let t = hh * 3600.0 + mm * 60.0 + ss + frac;
+            max_t = Some(match max_t {
+                Some(prev) if prev > t => prev,
+                _ => t,
+            });
+        }
     }
-    max_t
+    max_t.filter(|&t| t > 0.0)
 }
 
 /// Format seconds as `HH:MM:SS` or `"-:-:-"` if `<= 0`.

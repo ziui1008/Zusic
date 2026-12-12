@@ -44,10 +44,10 @@ pub fn parse_cookie_input_text(text: &str) -> Result<CookieInput, String> {
     }
     if cleaned.starts_with('{') {
         let val: serde_json::Value =
-            serde_json::from_str(cleaned).map_err(|e| format!("Invalid cookie JSON: {e}"))?;
+            serde_json::from_str(cleaned).map_err(|e| format!("Cookie JSON 格式无效：{e}"))?;
         let obj = val
             .as_object()
-            .ok_or_else(|| "Cookie JSON must be a JSON object.".to_string())?;
+            .ok_or_else(|| "Cookie JSON 必须为 JSON 对象。".to_string())?;
         let mut map = BTreeMap::new();
         for (k, v) in obj {
             let s = match v {
@@ -70,7 +70,7 @@ pub fn parse_headers_json(raw: &str) -> Result<BTreeMap<String, String>, String>
     let val: serde_json::Value =
         serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
     let obj = val.as_object().ok_or_else(|| {
-        "Custom Headers JSON must be an object (e.g. {\"Referer\": \"...\"}).".to_string()
+        "自定义请求头必须是 JSON 对象（例如 {\"Referer\": \"...\"}）。".to_string()
     })?;
     let mut map = BTreeMap::new();
     for (k, v) in obj {
@@ -91,9 +91,9 @@ fn parse_optional_positive_usize(raw: &str, label: &str) -> Result<Option<usize>
     }
     let val: usize = text
         .parse()
-        .map_err(|_| format!("{label} must be a positive integer."))?;
+        .map_err(|_| format!("{label} 必须是正整数。"))?;
     if val == 0 {
-        return Err(format!("{label} must be a positive integer."));
+        return Err(format!("{label} 必须是正整数。"));
     }
     Ok(Some(val))
 }
@@ -348,44 +348,52 @@ impl SettingsTab {
             Ok(h) => h,
             Err(err) => {
                 self.validation_message =
-                    format!("Invalid Custom Headers JSON ({target_key}): {err}");
+                    format!("自定义请求头 JSON 无效（{target_key}）：{err}");
                 self.validation_kind = ValidationKind::Error;
                 return false;
             }
         };
 
         if target_key == GLOBAL_OVERRIDE_KEY {
-            let raw_global = self.ov_search_cookies.trim().to_string();
+            let prev_global = cookies_to_text(&self.working_config.global_cookies);
+            let shared_trimmed = self.ov_shared_cookies.trim();
+            let search_trimmed = self.ov_search_cookies.trim();
+            let raw_global = if shared_trimmed != prev_global && search_trimmed == prev_global {
+                shared_trimmed.to_string()
+            } else {
+                search_trimmed.to_string()
+            };
             let cookie_val = match parse_cookie_input_text(&raw_global) {
                 Ok(c) => c,
                 Err(err) => {
                     self.validation_message =
-                        format!("Invalid override value ({target_key}): {err}");
+                        format!("覆盖配置项无效（{target_key}）：{err}");
                     self.validation_kind = ValidationKind::Error;
                     return false;
                 }
             };
-            self.ov_shared_cookies = raw_global;
+            self.ov_shared_cookies = raw_global.clone();
+            self.ov_search_cookies = raw_global;
             self.working_config.global_headers = headers_dict;
             self.working_config.global_cookies = cookie_val;
             self.working_config.proxy.http = self.http_proxy.trim().to_string();
             self.working_config.proxy.https = self.https_proxy.trim().to_string();
         } else {
-            let search_size = match parse_optional_positive_usize(&self.ov_search_size, "Search Size")
+            let search_size = match parse_optional_positive_usize(&self.ov_search_size, "每源搜索条数")
             {
                 Ok(v) => v,
                 Err(err) => {
                     self.validation_message =
-                        format!("Invalid override value ({target_key}): {err}");
+                        format!("覆盖配置项无效（{target_key}）：{err}");
                     self.validation_kind = ValidationKind::Error;
                     return false;
                 }
             };
-            let thread_count = match parse_optional_positive_usize(&self.ov_threads, "Threads") {
+            let thread_count = match parse_optional_positive_usize(&self.ov_threads, "并发线程数") {
                 Ok(v) => v,
                 Err(err) => {
                     self.validation_message =
-                        format!("Invalid override value ({target_key}): {err}");
+                        format!("覆盖配置项无效（{target_key}）：{err}");
                     self.validation_kind = ValidationKind::Error;
                     return false;
                 }
@@ -659,14 +667,14 @@ impl SettingsTab {
                                 }
                             });
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut self.verify_tls, "校验 TLS 证书");
                                 ui.checkbox(&mut self.random_update_ua, "随机 UA");
                                 ui.checkbox(&mut self.maintain_session, "保持会话");
                             });
 
-                            ui.horizontal(|ui| {
-                                ui.label("TLS 指纹伪装（curl_cffi）：");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("TLS 指纹伪装（预留选项，当前默认使用 rustls）：");
                                 ui.checkbox(&mut self.enable_search_curl_cffi, "搜索");
                                 ui.checkbox(&mut self.enable_parse_curl_cffi, "解析");
                                 ui.checkbox(&mut self.enable_download_curl_cffi, "下载");
@@ -674,7 +682,7 @@ impl SettingsTab {
 
                             ui.add_space(4.0);
                             ui.strong("运行环境与依赖");
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(
                                     &mut self.auto_check_env_on_startup,
                                     "启动时自动检测依赖环境",
@@ -790,10 +798,13 @@ impl SettingsTab {
                         ui.horizontal(|ui| {
                             ui.label("通用 Cookie：");
                             let w = (ui.available_width() - 220.0).max(160.0);
-                            ui.add(
+                            let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.ov_shared_cookies)
                                     .desired_width(w),
                             );
+                            if r.changed() && is_global_now {
+                                self.ov_search_cookies = self.ov_shared_cookies.clone();
+                            }
                             if ui.button("同步到 搜索 / 解析 / 下载").clicked() {
                                 self.sync_shared_cookies();
                             }
@@ -802,10 +813,13 @@ impl SettingsTab {
                         ui.columns(2, |cols| {
                             cols[0].horizontal(|ui| {
                                 ui.label("搜索 Cookie：");
-                                ui.add(
+                                let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.ov_search_cookies)
                                         .desired_width(f32::INFINITY),
                                 );
+                                if r.changed() && is_global_now {
+                                    self.ov_shared_cookies = self.ov_search_cookies.clone();
+                                }
                             });
                             cols[1].horizontal(|ui| {
                                 ui.label("解析 Cookie：");
@@ -841,15 +855,6 @@ impl SettingsTab {
                 // Footer: inline validation banner + action buttons
                 glass_toolbar_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if !self.validation_message.is_empty() {
-                            let color = match self.validation_kind {
-                                ValidationKind::None | ValidationKind::Muted => Palette::TEXT_SECONDARY,
-                                ValidationKind::Success => Palette::SUCCESS,
-                                ValidationKind::Error => Palette::DANGER,
-                            };
-                            ui.colored_label(color, &self.validation_message);
-                        }
-
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("恢复默认").clicked() && self.reset_defaults(service).is_ok()
                             {
@@ -864,6 +869,28 @@ impl SettingsTab {
                             }
                             if ui.button("应用当前覆盖").clicked() {
                                 self.apply_current_override();
+                            }
+
+                            if !self.validation_message.is_empty() {
+                                let color = match self.validation_kind {
+                                    ValidationKind::None | ValidationKind::Muted => {
+                                        Palette::TEXT_SECONDARY
+                                    }
+                                    ValidationKind::Success => Palette::SUCCESS,
+                                    ValidationKind::Error => Palette::DANGER,
+                                };
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&self.validation_message)
+                                                    .color(color),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
                             }
                         });
                     });

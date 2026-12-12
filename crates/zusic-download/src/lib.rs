@@ -11,9 +11,10 @@ pub use asf_fallback::{
     AsfTagUpdate, ASF_HEADER_GUID,
 };
 pub use env_manager::{
-    check_environment, check_environment_with_options, install_ffmpeg,
-    install_ffmpeg_with_options, probe_ffmpeg_version, resolve_ffmpeg_path,
-    resolve_ffmpeg_path_with_search, EnvProgressCallback, DEFAULT_FFMPEG_MIRRORS,
+    check_environment, check_environment_with_options, check_environment_with_verify,
+    install_ffmpeg, install_ffmpeg_with_options, pinned_sha256_for_url, probe_ffmpeg_version,
+    resolve_ffmpeg_path, resolve_ffmpeg_path_with_search, EnvProgressCallback,
+    DEFAULT_FFMPEG_MIRRORS,
 };
 pub use hls::{
     find_ffmpeg_in_path, parse_m3u8_text, run_cancellable_command, DownloadReport, HlsDownloader,

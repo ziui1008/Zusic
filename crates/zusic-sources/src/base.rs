@@ -315,6 +315,7 @@ impl BaseAdapterHelper {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn get(
         &self,
         ctx: &AdapterContext,
@@ -410,6 +411,34 @@ impl BaseAdapterHelper {
         }
     }
 
+    fn is_first_party_probe_host(url: &str) -> bool {
+        let Some(host) = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        const FIRST_PARTY_SUFFIXES: &[&str] = &[
+            "163.com",
+            "126.net",
+            "qq.com",
+            "kugou.com",
+            "kuwo.cn",
+            "migu.cn",
+            "91q.com",
+            "bilibili.com",
+            "bilivideo.com",
+            "bilivideo.cn",
+            "ximalaya.com",
+            "xmcdn.com",
+            "127.0.0.1",
+            "localhost",
+        ];
+        FIRST_PARTY_SUFFIXES
+            .iter()
+            .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+    }
+
     pub async fn probe_audio(
         &self,
         ctx: &AdapterContext,
@@ -419,13 +448,20 @@ impl BaseAdapterHelper {
         cancel: &CancellationToken,
     ) -> Result<AudioProbeResult, AppError> {
         self.check_cancelled(cancel)?;
+        let probe_cookies = if !self.default_download_cookies.is_empty()
+            && Self::is_first_party_probe_host(url)
+        {
+            Some(&self.default_download_cookies)
+        } else {
+            None
+        };
         ctx.audio_probe
             .probe(
                 url,
                 Some(&self.source_id),
                 phase,
                 Some(&self.default_download_headers),
-                Some(&self.default_download_cookies),
+                probe_cookies,
                 request_overrides,
                 cancel.clone(),
             )
@@ -472,9 +508,11 @@ impl BaseAdapterHelper {
     }
 
     /// Guarded lossless bitrate heuristic:
-    /// only evaluate `file_size_bytes * 8 < 320000 * duration_s` when `duration_s > 0.0`.
+    /// only evaluate `file_size_bytes * 8 < 320000 * duration_s` when both
+    /// `file_size_bytes > 0` and `duration_s > 0.0` (chunked / HEAD-less CDNs with
+    /// unknown size must not discard valid lossless tracks).
     pub fn is_below_320kbps(file_size_bytes: u64, duration_s: f64) -> bool {
-        if !duration_s.is_finite() || duration_s <= 0.0 {
+        if file_size_bytes == 0 || !duration_s.is_finite() || duration_s <= 0.0 {
             return false;
         }
         (file_size_bytes as f64) * 8.0 < 320_000.0 * duration_s
@@ -699,6 +737,7 @@ impl BaseAdapterHelper {
         Ok(slots.into_iter().flatten().collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_paginated_search<P, F, Fut>(
         &self,
         ctx: &AdapterContext,

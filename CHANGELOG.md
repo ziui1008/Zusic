@@ -5,6 +5,17 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-13
+
+### Fixed
+- **Security & Cookie Isolation**: Added `HttpRequestOptions::isolate_cookies` and host-scoped session `cookie_jars` so platform/VIP cookies are never sent to third-party APIs or foreign audio probe CDNs.
+- **FFmpeg Auto-Installer Hardening**: Disabled `tls_fallback` on FFmpeg binary downloads, added pinned SHA-256 verification for `npmmirror` `b6.0`, Content-Length EOF truncation detection, real write-probe checks for directories, bounded 5s `-version` probing on a staging binary before atomic swap with `.bak` rollback, corrupted-binary auto-repair detection, and a single-flight install guard.
+- **Source Decompression & Quality Downgrade Fixes**: Removed manual `Accept-Encoding` headers breaking `reqwest` decompression in `Qianqian` and `Bilibili`; fixed `else { break; }` / `Err(_) => break` aborts across quality-downgrade loops in `Kugou`, `QQ`, `Kuwo`, `Netease`, `Migu`, and `Qianqian`; guarded `is_below_320kbps` against zero-byte chunked CDNs; fixed `AudioProbe` `206 Content-Range` sizing and `Range: bytes=0-8191` GET fallback; fixed `Kugou` `timeLength`/`AlbumID`/`dfid`, `Migu` MB/KB size parsing & 128k fallback, `Netease` `xiaoqin` level check, and `EndpointHealthTracker` probe-failure accounting.
+- **Instrumental & Playlist Duration Fix (`00:00:05` Bug)**: Fixed `Netease` (`bugpk`/`znnu`) and `QQ` (`xcvts`) third-party parsers overwriting authoritative track durations (`dt`/`interval`) with LRC timestamps (which turned instrumental tracks containing `[00:05.00]纯音乐，请欣赏` into `00:00:05`); hardened `extract_duration_seconds_from_lrc` to ignore pure-music notices, credit-only lines, and `[99:xx.xx]` sentinels; added batch `/api/v3/song/detail` metadata enrichment in `NeteaseAdapter::parse_playlist` so unauthenticated playlists beyond the first 20 tracks retain exact durations.
+- **Download, HLS & Single-Pass Tagging**: Consolidated `TagWriter::write_tags_and_assets` into a single `safe_edit_audio` pass (3x fewer full-file copies), fixed `ID3v2.3` `APIC` UTF-16 encoding and ASF bitrate overflow, propagated `tools_dir` into `HlsDownloader`, honored cancellation during `Tagging`, fixed `ConcurrencyController::resize` partial drain, verified HTTP `206`/truncated downloads, and stripped `downloaded_contents` from `EventBus` snapshots.
+- **Liquid Glass GUI & Frame Performance**: Intersected `glass_progress_bar_colored` clip rects with parent `ScrollArea` clip rects; fixed global Cookie save and top-bar source persistence; fixed `"环境：安装中..."` click re-entry; added table column `.clip(true)`/`.truncate()`, `Ctrl` multi-select in Downloads, properly quoted `explorer.exe /select,"<path>"`, zero-copy read-only `TextEdit` fields, fixed modal window IDs, virtualized log drawer rows, O(1) Chinese source display lookup, zero per-frame cover byte cloning, and localized remaining validation strings.
+- **Engineering & Binary Hygiene**: Cleared all 52 `cargo clippy --workspace --all-targets` warnings (boxed large `AppEvent`/`PlaylistTabAction` variants, removed unused `tracing-appender` & `egui_extras/image`), added 10 MiB log file rotation and atomic config backups, and enabled `lto = "fat"` + `codegen-units = 1` + `panic = "abort"` release optimization.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed

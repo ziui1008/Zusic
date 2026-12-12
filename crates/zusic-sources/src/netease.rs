@@ -196,6 +196,88 @@ impl NeteaseAdapter {
         pages
     }
 
+    fn extract_duration_seconds(search_result: &Value) -> u64 {
+        if let Some(ms) = json_as_f64(search_result.get("dt")) {
+            if ms.is_finite() && ms > 0.0 {
+                return (ms / 1000.0).round() as u64;
+            }
+        }
+        if let Some(d) = json_as_f64(search_result.get("duration")) {
+            if d.is_finite() && d > 0.0 {
+                return if d >= 10_000.0 {
+                    (d / 1000.0).round() as u64
+                } else {
+                    d.round() as u64
+                };
+            }
+        }
+        0
+    }
+
+    async fn fetch_songs_meta_batch(
+        &self,
+        ctx: &AdapterContext,
+        song_ids: &[String],
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<HashMap<String, Value>, AppError> {
+        let mut fetched = HashMap::new();
+        if song_ids.is_empty() {
+            return Ok(fetched);
+        }
+        let mut extra_headers = BTreeMap::new();
+        extra_headers.insert(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        );
+        for chunk in song_ids.chunks(200) {
+            self.helper.check_cancelled(cancel)?;
+            let items: Vec<Value> = chunk
+                .iter()
+                .map(|id| {
+                    let id_val = id
+                        .parse::<i64>()
+                        .map(Value::from)
+                        .unwrap_or_else(|_| Value::String(id.clone()));
+                    json!({"id": id_val, "v": 0})
+                })
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let c_val = serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string());
+            let body = encode_form_pairs([("c", c_val.as_str())]).into_bytes();
+            match self
+                .helper
+                .post(
+                    ctx,
+                    "https://interface3.music.163.com/api/v3/song/detail",
+                    RequestPhase::Parse,
+                    Some(&extra_headers),
+                    None,
+                    request_overrides,
+                    Some(body),
+                    cancel,
+                )
+                .await
+            {
+                Ok(resp) => {
+                    let json_val = resp2json(&resp.bytes().await?);
+                    if let Some(songs) = json_val.get("songs").and_then(|v| v.as_array()) {
+                        for song in songs {
+                            if let Some(sid) = json_as_string(song.get("id")) {
+                                fetched.insert(sid, song.clone());
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+                Err(_) => {}
+            }
+        }
+        Ok(fetched)
+    }
+
     async fn get_song_meta_info(
         &self,
         ctx: &AdapterContext,
@@ -286,11 +368,9 @@ impl NeteaseAdapter {
         cover_url_override: Option<String>,
         downloaded_contents: Option<Vec<u8>>,
     ) -> SongInfo {
-        let duration_s = duration_s_override.unwrap_or_else(|| {
-            json_as_f64(search_result.get("dt"))
-                .map(|ms| (ms / 1000.0) as u64)
-                .unwrap_or(0)
-        });
+        let duration_s = duration_s_override
+            .filter(|&d| d > 0)
+            .unwrap_or_else(|| Self::extract_duration_seconds(search_result));
         let song_name = song_name_override
             .or_else(|| json_as_string(search_result.get("name")));
         let singers = singers_override.or_else(|| {
@@ -418,10 +498,12 @@ impl NeteaseAdapter {
 
             let matched_level = json_as_string(safe_extract_from_dict(
                 &download_result,
-                &["data", "url"],
+                &["data", "level"],
             ))
             .as_deref()
-                == Some(music_quality);
+                == Some(music_quality)
+                && json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
+                    .is_some_and(|u| u.starts_with("http"));
             if !matched_level {
                 let mut m_opts = third_party_request_options(
                     &self.metadata.source_id,
@@ -445,7 +527,7 @@ impl NeteaseAdapter {
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
 
             let info_body = serde_json::to_vec(&json!({
@@ -585,7 +667,7 @@ impl NeteaseAdapter {
                 &["data", "song", "url"],
             ))
             .filter(|u| u.starts_with("http")) else {
-                break;
+                continue;
             };
 
             let detail_url = format!(
@@ -780,42 +862,49 @@ impl NeteaseAdapter {
                 .await?;
             let resp_json = parse_json_payload(&resp.bytes().await?)?;
             let Some(enc_data) = safe_extract_from_dict(&resp_json, &["data"]) else {
-                break;
+                continue;
             };
             let (Some(iv_b64), Some(ct_b64), Some(tag_b64)) = (
                 json_as_string(enc_data.get("iv")),
                 json_as_string(enc_data.get("ciphertext")),
                 json_as_string(enc_data.get("tag")),
             ) else {
-                break;
+                continue;
             };
             let (Ok(iv), Ok(ct), Ok(tag)) = (
                 BASE64_STANDARD.decode(iv_b64.trim()),
                 BASE64_STANDARD.decode(ct_b64.trim()),
                 BASE64_STANDARD.decode(tag_b64.trim()),
             ) else {
-                break;
+                continue;
             };
             let decrypted = znnu_aes_gcm_decrypt(&aes_key, &iv, &ct, &tag)?;
             let download_result = resp2json(&decrypted);
             let Some(dl_url) = json_as_string(download_result.get("url"))
                 .filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
             let probe = self
                 .helper
                 .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
                 .await?;
             let lyric = clean_lrc(json_as_string(download_result.get("lrc")).as_deref());
-            let dur_s = extract_duration_seconds_from_lrc(Some(&lyric)).unwrap_or(0.0) as u64;
+            let meta_dur_s = Self::extract_duration_seconds(search_result);
+            let dur_override = if meta_dur_s > 0 {
+                Some(meta_dur_s)
+            } else {
+                extract_duration_seconds_from_lrc(Some(&lyric))
+                    .map(|d| d as u64)
+                    .filter(|&d| d > 0)
+            };
             song_info = self.build_song_from_meta(
                 search_result,
                 download_result.clone(),
                 probe,
                 &song_id,
                 music_quality,
-                Some(dur_s),
+                dur_override,
                 if lyric.is_empty() { None } else { Some(lyric) },
                 json_as_string(download_result.get("name")),
                 json_as_string(download_result.get("artist"))
@@ -865,21 +954,28 @@ impl NeteaseAdapter {
             let Some(dl_url) = json_as_string(download_result.get("url"))
                 .filter(|u| u.starts_with("http") && !RE_OUTER_URL.is_match(u))
             else {
-                break;
+                continue;
             };
             let probe = self
                 .helper
                 .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
                 .await?;
             let lyric = clean_lrc(json_as_string(download_result.get("lyric")).as_deref());
-            let dur_s = extract_duration_seconds_from_lrc(Some(&lyric)).unwrap_or(0.0) as u64;
+            let meta_dur_s = Self::extract_duration_seconds(search_result);
+            let dur_override = if meta_dur_s > 0 {
+                Some(meta_dur_s)
+            } else {
+                extract_duration_seconds_from_lrc(Some(&lyric))
+                    .map(|d| d as u64)
+                    .filter(|&d| d > 0)
+            };
             song_info = self.build_song_from_meta(
                 search_result,
                 download_result.clone(),
                 probe,
                 &song_id,
                 music_quality,
-                Some(dur_s),
+                dur_override,
                 if lyric.is_empty() { None } else { Some(lyric) },
                 json_as_string(download_result.get("name")),
                 json_as_string(download_result.get("ar_name"))
@@ -931,7 +1027,7 @@ impl NeteaseAdapter {
                 &["data", "audioUrl"],
             ))
             .filter(|u| u.starts_with("http")) else {
-                break;
+                continue;
             };
             let probe = self
                 .helper
@@ -1431,7 +1527,7 @@ impl NeteaseAdapter {
                 {
                     Ok(r) => r,
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                    Err(_) => break,
+                    Err(_) => continue,
                 };
 
                 let download_result = resp2json(&resp.bytes().await?);
@@ -1530,13 +1626,25 @@ impl NeteaseAdapter {
             Err(_) => {}
         }
 
-        if chosen
-            .duration
-            .as_deref()
-            .is_none_or(|d| d.is_empty() || d == "-:-:-")
+        if chosen.duration_s.unwrap_or(0) == 0
+            || chosen
+                .duration
+                .as_deref()
+                .is_none_or(|d| d.is_empty() || d == "-:-:-")
         {
-            if let Some(dur) = extract_duration_seconds_from_lrc(chosen.lyric.as_deref()) {
-                let dur_u = dur as u64;
+            let mut dur_u = Self::extract_duration_seconds(search_result);
+            if dur_u == 0 {
+                let meta = self
+                    .get_song_meta_info(ctx, &song_id, request_overrides, cancel)
+                    .await?;
+                dur_u = Self::extract_duration_seconds(&meta);
+            }
+            if dur_u == 0 {
+                if let Some(dur) = extract_duration_seconds_from_lrc(chosen.lyric.as_deref()) {
+                    dur_u = dur as u64;
+                }
+            }
+            if dur_u > 0 {
                 chosen.duration_s = Some(dur_u);
                 chosen.duration = Some(zusic_net::seconds_to_hms(dur_u as f64));
             }
@@ -1904,6 +2012,27 @@ impl SourceAdapter for NeteaseAdapter {
         for t in raw_tracks {
             if let Some(tid) = json_as_string(t.get("id")) {
                 tracks_by_id.insert(tid, t);
+            }
+        }
+
+        // NetEase `/api/v6/playlist/detail` only embeds full track metadata (`dt`, `name`,
+        // `ar`, `al`) for a leading subset of tracks when unauthenticated; batch-fetch
+        // missing track details so every track has authoritative duration & metadata.
+        let missing_ids: Vec<String> = raw_track_ids
+            .iter()
+            .filter_map(|entry| json_as_string(entry.get("id")))
+            .filter(|tid| {
+                tracks_by_id.get(tid).is_none_or(|v| {
+                    json_as_string(v.get("name")).is_none() || Self::extract_duration_seconds(v) == 0
+                })
+            })
+            .collect();
+        if !missing_ids.is_empty() {
+            let batch_meta = self
+                .fetch_songs_meta_batch(ctx, &missing_ids, Some(&opts), &cancel)
+                .await?;
+            for (tid, meta) in batch_meta {
+                tracks_by_id.insert(tid, meta);
             }
         }
 

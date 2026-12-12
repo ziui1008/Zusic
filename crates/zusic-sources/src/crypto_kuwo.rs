@@ -103,8 +103,7 @@ impl KuwoCryptoUtils {
     #[inline]
     pub fn bit_transform(arr: &[i8], n: usize, val: u64) -> u64 {
         let mut out = 0u64;
-        for i in 0..n {
-            let idx = arr[i];
+        for (i, &idx) in arr.iter().take(n).enumerate() {
             if idx >= 0 && ((val & (1u64 << (idx as u32))) != 0) {
                 out |= 1u64 << i;
             }

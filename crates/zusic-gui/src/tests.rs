@@ -465,7 +465,7 @@ fn test_gui_app_full_e2e_workflow_headless() {
     assert!(app
         .settings_tab
         .validation_message
-        .contains("Invalid Custom Headers JSON"));
+        .contains("自定义请求头 JSON 无效"));
 
     app.settings_tab.ov_search_size = "1".to_string();
     app.settings_tab.ov_threads = "3".to_string();
@@ -578,6 +578,19 @@ fn test_settings_override_enable_global_cookie_clear_and_cover_lru_eviction() {
     app.settings_tab.ov_search_cookies.clear();
     app.save_settings().expect("save after clearing global cookies");
     assert!(service.config().global_cookies.is_empty());
+
+    // 1b. Typing into ov_shared_cookies ("通用 Cookie") directly without clicking Sync also saves
+    app.settings_tab.ov_shared_cookies = "MUSIC_U=typed_in_shared".to_string();
+    app.save_settings().expect("save after typing shared global cookie");
+    assert_eq!(
+        service.config().global_cookies.to_map().get("MUSIC_U").map(String::as_str),
+        Some("typed_in_shared")
+    );
+    assert!(
+        std::mem::size_of::<AppEvent>() <= 300,
+        "AppEvent must remain compact after boxing SongInfo, got {} bytes",
+        std::mem::size_of::<AppEvent>()
+    );
 
     // 2. Disabling QQMusicClient via SettingsTab unchecks top bar & updates enabled_sources
     assert_eq!(app.source_checks.get("QQMusicClient"), Some(&true));
@@ -912,7 +925,7 @@ fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
         output_path: None,
         error_message: None,
         warning_message: None,
-        song_info: Some(dl_song.clone()),
+        song_info: Some(Box::new(dl_song.clone())),
     });
     assert!(app.downloads_tab.has_active_tasks());
     app.handle_event(AppEvent::DownloadProgress {
@@ -932,7 +945,7 @@ fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
         output_path: Some("C:\\tmp\\dl.mp3".to_string()),
         error_message: None,
         warning_message: None,
-        song_info: Some(dl_song),
+        song_info: Some(Box::new(dl_song)),
     });
     assert!(!app.downloads_tab.has_active_tasks());
     assert_eq!(app.downloads_tab.summary(), (0, 1, 100.0));
@@ -1032,8 +1045,10 @@ fn test_r3_repaint_control_idle_vs_active_and_headless_egui_context() {
     apply_theme(&ctx);
 
     let run_frame = |app: &mut GuiApp, time_s: f64| -> Duration {
-        let mut raw = egui::RawInput::default();
-        raw.time = Some(time_s);
+        let raw = egui::RawInput {
+            time: Some(time_s),
+            ..Default::default()
+        };
         let out = ctx.run(raw, |ctx| {
             paint_liquid_backdrop(ctx);
             egui::CentralPanel::default()

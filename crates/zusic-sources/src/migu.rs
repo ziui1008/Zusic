@@ -109,8 +109,30 @@ impl MiguAdapter {
             .iter()
             .find_map(|k| json_as_string(obj.get(*k)))
             .unwrap_or_else(|| "0".to_string());
-        let cleaned = raw.trim_end_matches("MB").trim();
-        cleaned.parse::<f64>().map(|v| v as u64).unwrap_or(0)
+        let trimmed = raw.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(num) = upper.strip_suffix("GB") {
+            return num
+                .trim()
+                .parse::<f64>()
+                .map(|v| (v * 1024.0 * 1024.0 * 1024.0) as u64)
+                .unwrap_or(0);
+        }
+        if let Some(num) = upper.strip_suffix("MB") {
+            return num
+                .trim()
+                .parse::<f64>()
+                .map(|v| (v * 1024.0 * 1024.0) as u64)
+                .unwrap_or(0);
+        }
+        if let Some(num) = upper.strip_suffix("KB") {
+            return num
+                .trim()
+                .parse::<f64>()
+                .map(|v| (v * 1024.0) as u64)
+                .unwrap_or(0);
+        }
+        trimmed.parse::<f64>().map(|v| v as u64).unwrap_or(0)
     }
 
     fn construct_search_urls(
@@ -244,7 +266,7 @@ impl MiguAdapter {
                     Self::decrypt_resp_bytes(&raw, &resp_headers).unwrap_or_else(|_| json!({}))
                 }
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => break,
+                Err(_) => continue,
             };
 
             let raw_dl_url =
@@ -264,10 +286,22 @@ impl MiguAdapter {
                 &["data", "song", "duration"],
             ))
             .unwrap_or(0.0) as u64;
-            let probe: AudioProbeResult = self
+            let mut probe: AudioProbeResult = self
                 .helper
                 .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
                 .await?;
+            if !probe.ok && dl_url != raw_dl_url && raw_dl_url.starts_with("http") {
+                probe = self
+                    .helper
+                    .probe_audio(
+                        ctx,
+                        &raw_dl_url,
+                        RequestPhase::Parse,
+                        request_overrides,
+                        cancel,
+                    )
+                    .await?;
+            }
 
             let singers = search_result
                 .get("singers")
@@ -428,13 +462,11 @@ impl MiguAdapter {
             return None;
         }
 
-        for qp_url in [Some(&parsed), frag_parsed.as_ref()] {
-            if let Some(u) = qp_url {
-                for key in ["playlistId", "id"] {
-                    for (k, v) in u.query_pairs() {
-                        if k == key && !v.trim().is_empty() {
-                            return Some(v.trim().to_string());
-                        }
+        for u in [Some(&parsed), frag_parsed.as_ref()].into_iter().flatten() {
+            for key in ["playlistId", "id"] {
+                for (k, v) in u.query_pairs() {
+                    if k == key && !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
                     }
                 }
             }

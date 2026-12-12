@@ -42,6 +42,9 @@ pub struct HttpRequestOptions {
     pub use_impersonate: Option<bool>,
     pub timeout_connect_s: Option<f64>,
     pub timeout_read_s: Option<f64>,
+    /// When `true`, suppresses global/source config cookies and session cookie jars so
+    /// platform credentials are never leaked to third-party APIs or foreign CDNs.
+    pub isolate_cookies: bool,
 }
 
 impl Default for HttpRequestOptions {
@@ -62,16 +65,20 @@ impl Default for HttpRequestOptions {
             use_impersonate: None,
             timeout_connect_s: None,
             timeout_read_s: None,
+            isolate_cookies: false,
         }
     }
 }
+
+type CookieJarKey = (String, bool, String);
+type CookieJarMap = HashMap<CookieJarKey, BTreeMap<String, String>>;
 
 pub struct HttpClient {
     config: RwLock<AppConfig>,
     transport: Arc<dyn HttpTransport>,
     #[cfg(feature = "tls-impersonate")]
     impersonate_transport: Option<Arc<dyn HttpTransport>>,
-    cookie_jars: Mutex<HashMap<(String, bool), BTreeMap<String, String>>>,
+    cookie_jars: Mutex<CookieJarMap>,
     warned_missing_impersonate: AtomicBool,
     health_tracker: EndpointHealthTracker,
 }
@@ -119,7 +126,7 @@ impl HttpClient {
         match source_id {
             Some(sid) => {
                 let scope = if sid.is_empty() { "_global" } else { sid };
-                jars.retain(|(s, _), _| s != scope);
+                jars.retain(|(s, _, _), _| s != scope);
             }
             None => {
                 jars.clear();
@@ -171,6 +178,7 @@ impl HttpClient {
         let mut default_headers = BTreeMap::new();
         default_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         for (k, v) in &opts.base_headers {
+            default_headers.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
             default_headers.insert(k.clone(), v.clone());
         }
 
@@ -183,6 +191,35 @@ impl HttpClient {
             Some(&opts.base_proxies),
             opts.request_overrides.as_ref(),
         );
+
+        // Deduplicate headers case-insensitively so lowercase keys (e.g. `user-agent`)
+        // never emit duplicate headers alongside canonical keys.
+        let mut deduped_headers = BTreeMap::new();
+        for (k, v) in merged.headers {
+            if let Some(existing_key) = deduped_headers
+                .keys()
+                .find(|existing: &&String| existing.eq_ignore_ascii_case(&k))
+                .cloned()
+            {
+                deduped_headers.remove(&existing_key);
+            }
+            deduped_headers.insert(k, v);
+        }
+        merged.headers = deduped_headers;
+
+        if opts.isolate_cookies {
+            merged.headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+            merged.cookies = merge_request_overrides(
+                None,
+                None,
+                opts.phase,
+                None,
+                opts.base_cookies.as_ref(),
+                None,
+                opts.request_overrides.as_ref(),
+            )
+            .cookies;
+        }
 
         let has_explicit_ua = opts.request_overrides.as_ref().is_some_and(|ro| {
             ro.headers
@@ -209,12 +246,29 @@ impl HttpClient {
             || msg.contains("handshake")
     }
 
-    fn scope_key(source_id: Option<&str>, use_impersonate: bool) -> (String, bool) {
+    fn scope_key(source_id: Option<&str>, use_impersonate: bool, url: &str) -> (String, bool, String) {
         let scope = source_id
             .filter(|s| !s.is_empty())
             .unwrap_or("_global")
             .to_string();
-        (scope, use_impersonate)
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        (scope, use_impersonate, host)
+    }
+
+    fn is_non_retryable_status(status: u16) -> bool {
+        matches!(status, 400 | 401 | 403 | 404 | 405 | 410 | 451)
+    }
+
+    fn retry_delay_ms(attempt: usize, retry_after_header: Option<&str>) -> u64 {
+        if let Some(ra) = retry_after_header.and_then(|s| s.trim().parse::<u64>().ok()) {
+            return (ra.saturating_mul(1000)).clamp(100, 3000);
+        }
+        let base = 120u64.saturating_mul(1u64 << attempt.min(3));
+        let jitter = fastrand::u64(0..=50);
+        (base + jitter).min(1500)
     }
 
     fn select_transport(&self, use_impersonate: bool) -> Arc<dyn HttpTransport> {
@@ -244,7 +298,7 @@ impl HttpClient {
         let attempts = opts.max_retries.unwrap_or(cfg.max_retries).max(1);
         let use_imp = self.should_use_impersonate(&cfg, opts.phase, opts.use_impersonate);
         let transport = self.select_transport(use_imp);
-        let jar_key = Self::scope_key(source_ref, use_imp);
+        let jar_key = Self::scope_key(source_ref, use_imp, url);
 
         let mut last_err: Option<AppError> = None;
 
@@ -282,7 +336,7 @@ impl HttpClient {
                 merged.timeout_read_s
             };
 
-            let mut effective_cookies = if current_cfg.maintain_session {
+            let mut effective_cookies = if current_cfg.maintain_session && !opts.isolate_cookies {
                 let jars = self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
                 jars.get(&jar_key).cloned().unwrap_or_default()
             } else {
@@ -306,10 +360,25 @@ impl HttpClient {
                 stream: opts.stream,
             };
 
-            let res = transport.send(req.clone(), cancel.clone()).await;
+            #[allow(unused_mut)]
+            let mut res = transport.send(req.clone(), cancel.clone()).await;
+            #[cfg(feature = "tls-impersonate")]
+            if use_imp {
+                if let Err(ref err) = res {
+                    if err.message.contains("requires wreq runtime configuration") {
+                        res = self.transport.send(req.clone(), cancel.clone()).await;
+                    }
+                }
+            }
+
+            let mut retry_after: Option<String> = None;
+            let mut non_retryable = false;
             match res {
                 Ok(resp) => {
-                    if current_cfg.maintain_session && !resp.set_cookies.is_empty() {
+                    if current_cfg.maintain_session
+                        && !opts.isolate_cookies
+                        && !resp.set_cookies.is_empty()
+                    {
                         let mut jars = self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
                         let entry = jars.entry(jar_key.clone()).or_default();
                         for (k, v) in &resp.set_cookies {
@@ -317,6 +386,8 @@ impl HttpClient {
                         }
                     }
                     if opts.raise_for_status && resp.status_code >= 400 {
+                        retry_after = resp.header("retry-after").map(str::to_string);
+                        non_retryable = Self::is_non_retryable_status(resp.status_code);
                         let err = AppError::with_source(
                             ErrorCode::NetworkError,
                             format!("HTTP {} for {}", resp.status_code, resp.url),
@@ -339,7 +410,10 @@ impl HttpClient {
                         insecure_req.verify_tls = false;
                         match transport.send(insecure_req, cancel.clone()).await {
                             Ok(resp) => {
-                                if current_cfg.maintain_session && !resp.set_cookies.is_empty() {
+                                if current_cfg.maintain_session
+                                    && !opts.isolate_cookies
+                                    && !resp.set_cookies.is_empty()
+                                {
                                     let mut jars =
                                         self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
                                     let entry = jars.entry(jar_key.clone()).or_default();
@@ -348,6 +422,9 @@ impl HttpClient {
                                     }
                                 }
                                 if opts.raise_for_status && resp.status_code >= 400 {
+                                    retry_after = resp.header("retry-after").map(str::to_string);
+                                    non_retryable =
+                                        Self::is_non_retryable_status(resp.status_code);
                                     last_err = Some(AppError::with_source(
                                         ErrorCode::NetworkError,
                                         format!("HTTP {} for {}", resp.status_code, resp.url),
@@ -380,6 +457,21 @@ impl HttpClient {
                 attempts,
                 url
             );
+            if non_retryable {
+                break;
+            }
+            if attempt + 1 < attempts {
+                let delay = std::time::Duration::from_millis(Self::retry_delay_ms(
+                    attempt,
+                    retry_after.as_deref(),
+                ));
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(AppError::cancelled("HTTP request cancelled.", source_ref));
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
         }
 
         let msg = last_err

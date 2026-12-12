@@ -58,10 +58,6 @@ impl QianqianAdapter {
         let mut h = BTreeMap::new();
         h.insert("accept".to_string(), "*/*".to_string());
         h.insert(
-            "accept-encoding".to_string(),
-            "gzip, deflate, br, zstd".to_string(),
-        );
-        h.insert(
             "accept-language".to_string(),
             "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7".to_string(),
         );
@@ -79,7 +75,7 @@ impl QianqianAdapter {
         h.insert("sec-fetch-dest".to_string(), "empty".to_string());
         h.insert("sec-ch-ua-mobile".to_string(), "?0".to_string());
         h.insert("priority".to_string(), "u=1, i".to_string());
-        h.insert("user-agent".to_string(), DEFAULT_USER_AGENT.to_string());
+        h.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         h.insert("from".to_string(), "web".to_string());
         h.insert("sec-fetch-mode".to_string(), "cors".to_string());
         helper.default_search_headers = h.clone();
@@ -87,7 +83,7 @@ impl QianqianAdapter {
         helper.default_download_headers.clear();
         helper
             .default_download_headers
-            .insert("user-agent".to_string(), DEFAULT_USER_AGENT.to_string());
+            .insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         Self { metadata, helper }
     }
 
@@ -228,7 +224,7 @@ impl QianqianAdapter {
             {
                 Ok(r) => r,
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                Err(_) => break,
+                Err(_) => continue,
             };
 
             let download_result = resp2json(&resp.bytes().await?);
@@ -371,12 +367,10 @@ impl QianqianAdapter {
             return None;
         }
 
-        for qp_url in [Some(&parsed), frag_parsed.as_ref()] {
-            if let Some(u) = qp_url {
-                for (k, v) in u.query_pairs() {
-                    if k == "id" && !v.trim().is_empty() {
-                        return Some(v.trim().to_string());
-                    }
+        for u in [Some(&parsed), frag_parsed.as_ref()].into_iter().flatten() {
+            for (k, v) in u.query_pairs() {
+                if k == "id" && !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
                 }
             }
         }

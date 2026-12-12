@@ -104,7 +104,7 @@ pub enum AppEvent {
         output_path: Option<String>,
         error_message: Option<String>,
         warning_message: Option<String>,
-        song_info: Option<SongInfo>,
+        song_info: Option<Box<SongInfo>>,
     },
     CoverFetched {
         timestamp: f64,
@@ -200,12 +200,19 @@ impl AppEvent {
 pub type EventListener = Arc<dyn Fn(&AppEvent) + Send + Sync>;
 pub type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Default)]
+pub const DEFAULT_EVENT_BUS_MAX_SIZE: usize = 4096;
+
 pub struct EventBus {
     queue: Mutex<VecDeque<AppEvent>>,
     maxsize: usize,
     listeners: Mutex<Vec<EventListener>>,
     wakeup: Mutex<Option<WakeupCallback>>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::with_max_size(DEFAULT_EVENT_BUS_MAX_SIZE)
+    }
 }
 
 impl EventBus {
@@ -225,8 +232,27 @@ impl EventBus {
     pub fn publish(&self, event: AppEvent) {
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let AppEvent::DownloadProgress { ref task_id, .. } = event {
+                if let Some(pos) = q.iter().rposition(|existing| {
+                    matches!(
+                        existing,
+                        AppEvent::DownloadProgress { task_id: ref tid, .. } if tid == task_id
+                    )
+                }) {
+                    q.remove(pos);
+                }
+            }
             if self.maxsize > 0 && q.len() >= self.maxsize {
-                q.pop_front();
+                if let Some(pos) = q.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        AppEvent::DownloadProgress { .. } | AppEvent::Log { .. }
+                    )
+                }) {
+                    q.remove(pos);
+                } else {
+                    q.pop_front();
+                }
             }
             q.push_back(event.clone());
         }

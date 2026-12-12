@@ -35,7 +35,6 @@ fn default_bilibili_headers() -> BTreeMap<String, String> {
     h.insert("Sec-Fetch-Mode".to_string(), "navigate".to_string());
     h.insert("Sec-Fetch-Site".to_string(), "none".to_string());
     h.insert("Sec-Fetch-User".to_string(), "?1".to_string());
-    h.insert("Accept-Encoding".to_string(), "gzip, deflate".to_string());
     h.insert(
         "Accept".to_string(),
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7".to_string(),
@@ -261,7 +260,7 @@ impl BilibiliAdapter {
                 .unwrap_or_default();
 
         let cand_limit = if ctx.config.strict_limit_search_size_per_page {
-            (page_size * 2).max(4).min(12)
+            (page_size * 2).clamp(4, 12)
         } else {
             10
         };

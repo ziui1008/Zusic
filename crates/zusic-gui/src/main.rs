@@ -6,7 +6,9 @@ use std::sync::Arc;
 use clap::Parser;
 use zusic_app::ZusicAppService;
 use zusic_core::{default_config_path, setup_logging, EventBus, LoggingConfig};
-use zusic_gui::cli::{attach_console_if_needed_for_help, CliArgs};
+use zusic_gui::cli::{
+    attach_console_if_needed_for_help, attach_parent_console_if_needed, CliArgs,
+};
 use zusic_gui::theme::{apply_theme, configure_fonts, load_app_icon, set_app_user_model_id};
 use zusic_gui::GuiApp;
 
@@ -17,6 +19,7 @@ fn main() -> std::process::ExitCode {
     let cli = match CliArgs::try_parse_from(&raw_args) {
         Ok(args) => args,
         Err(err) => {
+            attach_parent_console_if_needed();
             let is_info = matches!(
                 err.kind(),
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion

@@ -66,6 +66,17 @@ impl CoverLruCache {
         self.order.clear();
     }
 
+    pub fn remove(&mut self, key: &str) -> bool {
+        if self.map.remove(key).is_some() {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn get(&mut self, key: &str) -> Option<&[u8]> {
         if self.map.contains_key(key) {
             self.touch(key);
@@ -105,12 +116,16 @@ pub fn source_display_name(service: &ZusicAppService, source_id: Option<&str>) -
     let Some(sid) = source_id else {
         return String::new();
     };
+    let zh = source_display_name_zh(sid, "");
+    if !zh.is_empty() {
+        return zh.to_string();
+    }
     for meta in service.list_source_metadata() {
         if meta.source_id == sid {
             return source_display_name_zh(sid, &meta.display_name).to_string();
         }
     }
-    source_display_name_zh(sid, sid).to_string()
+    sid.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,14 +346,14 @@ impl SearchTab {
         self.cover_display = CoverDisplayState::Empty;
     }
 
-    pub fn cover_identifier_for(idx: usize, song: &SongInfo) -> String {
+    pub fn cover_identifier_for(_idx: usize, song: &SongInfo) -> String {
+        let src = song.source.as_deref().unwrap_or("src");
         let base = song.identifier.as_deref().map(str::trim).unwrap_or("");
         if !base.is_empty() {
-            let src = song.source.as_deref().unwrap_or("src");
             format!("{src}:{base}")
         } else {
-            let url = song.cover_url.as_deref().unwrap_or("");
-            format!("row:{idx}:{url}")
+            let url = song.cover_url.as_deref().map(str::trim).unwrap_or("");
+            format!("{src}:url:{url}")
         }
     }
 
@@ -663,16 +678,16 @@ impl SearchTab {
                                 .sense(egui::Sense::click())
                                 .max_scroll_height(content_h - 24.0)
                                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                                .column(Column::initial(40.0).at_least(32.0)) // Pick
-                                .column(Column::initial(36.0).at_least(28.0)) // #
-                                .column(Column::initial(180.0).at_least(100.0).resizable(true)) // Title
-                                .column(Column::initial(120.0).at_least(70.0).resizable(true)) // Artists
-                                .column(Column::initial(120.0).at_least(70.0).resizable(true)) // Album
-                                .column(Column::initial(68.0).at_least(50.0)) // Duration
-                                .column(Column::initial(72.0).at_least(54.0)) // Size
-                                .column(Column::initial(56.0).at_least(44.0)) // Format
-                                .column(Column::initial(100.0).at_least(70.0)) // Source
-                                .column(Column::remainder().at_least(64.0)) // Episodes
+                                .column(Column::initial(34.0).at_least(28.0).clip(true)) // Pick
+                                .column(Column::initial(32.0).at_least(26.0).clip(true)) // #
+                                .column(Column::initial(150.0).at_least(80.0).resizable(true).clip(true)) // Title
+                                .column(Column::initial(96.0).at_least(60.0).resizable(true).clip(true)) // Artists
+                                .column(Column::initial(96.0).at_least(60.0).resizable(true).clip(true)) // Album
+                                .column(Column::initial(56.0).at_least(46.0).clip(true)) // Duration
+                                .column(Column::initial(64.0).at_least(50.0).clip(true)) // Size
+                                .column(Column::initial(48.0).at_least(40.0).clip(true)) // Format
+                                .column(Column::initial(74.0).at_least(56.0).clip(true)) // Source
+                                .column(Column::remainder().at_least(50.0).clip(true)) // Episodes
                                 .header(24.0, |mut header| {
                                     for title in [
                                         "选", " #", "歌曲名", "歌手", "专辑", "时长",
@@ -721,28 +736,48 @@ impl SearchTab {
                                             ui.label((idx + 1).to_string());
                                         });
                                         row.col(|ui| {
-                                            ui.label(song.song_name.as_deref().unwrap_or("未知"));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    song.song_name.as_deref().unwrap_or("未知"),
+                                                )
+                                                .truncate(),
+                                            );
                                         });
                                         row.col(|ui| {
-                                            ui.label(song.singers.as_deref().unwrap_or(""));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    song.singers.as_deref().unwrap_or(""),
+                                                )
+                                                .truncate(),
+                                            );
                                         });
                                         row.col(|ui| {
-                                            ui.label(song.album.as_deref().unwrap_or(""));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    song.album.as_deref().unwrap_or(""),
+                                                )
+                                                .truncate(),
+                                            );
                                         });
                                         row.col(|ui| {
-                                            ui.label(song.duration.as_deref().unwrap_or("-:-:-"));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    song.duration.as_deref().unwrap_or("-:-:-"),
+                                                )
+                                                .truncate(),
+                                            );
                                         });
                                         row.col(|ui| {
-                                            ui.label(size_disp);
+                                            ui.add(egui::Label::new(size_disp).truncate());
                                         });
                                         row.col(|ui| {
-                                            ui.label(ext_display);
+                                            ui.add(egui::Label::new(ext_display).truncate());
                                         });
                                         row.col(|ui| {
-                                            ui.label(src_disp);
+                                            ui.add(egui::Label::new(src_disp).truncate());
                                         });
                                         row.col(|ui| {
-                                            ui.label(ep_info);
+                                            ui.add(egui::Label::new(ep_info).truncate());
                                         });
 
                                         let resp = row.response();
@@ -788,24 +823,47 @@ impl SearchTab {
                                             COVER_BOX_SIZE[0],
                                             COVER_BOX_SIZE[1],
                                         ));
-                                        match self.cover_display.clone() {
-                                            CoverDisplayState::Empty => {
+                                        let loaded_id = match &self.cover_display {
+                                            CoverDisplayState::Loaded { identifier, .. } => {
+                                                Some(identifier.clone())
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(identifier) = loaded_id {
+                                            let tex_opt = if let Some(existing) =
+                                                self.cover_textures.get(&identifier)
+                                            {
+                                                Some(existing.clone())
+                                            } else {
+                                                let bytes_opt = match &self.cover_display {
+                                                    CoverDisplayState::Loaded { bytes, .. } => {
+                                                        Some(bytes.clone())
+                                                    }
+                                                    _ => None,
+                                                };
+                                                bytes_opt.and_then(|bytes| {
+                                                    self.get_or_decode_texture(
+                                                        ui.ctx(),
+                                                        &identifier,
+                                                        &bytes,
+                                                    )
+                                                })
+                                            };
+                                            if let Some(tex) = tex_opt {
                                                 ui.centered_and_justified(|ui| {
-                                                    ui.colored_label(
-                                                        Palette::TEXT_SECONDARY,
-                                                        "暂无封面",
+                                                    ui.add(
+                                                        egui::Image::new(&tex).max_size(
+                                                            egui::vec2(
+                                                                COVER_BOX_SIZE[0],
+                                                                COVER_BOX_SIZE[1],
+                                                            ),
+                                                        ),
                                                     );
                                                 });
-                                            }
-                                            CoverDisplayState::Loading => {
-                                                ui.centered_and_justified(|ui| {
-                                                    ui.colored_label(
-                                                        Palette::TEXT_SECONDARY,
-                                                        "封面加载中...",
-                                                    );
-                                                });
-                                            }
-                                            CoverDisplayState::Invalid => {
+                                            } else {
+                                                self.cover_cache.remove(&identifier);
+                                                self.cover_textures.remove(&identifier);
+                                                self.cover_display = CoverDisplayState::Invalid;
                                                 ui.centered_and_justified(|ui| {
                                                     ui.colored_label(
                                                         Palette::DANGER,
@@ -813,24 +871,25 @@ impl SearchTab {
                                                     );
                                                 });
                                             }
-                                            CoverDisplayState::Loaded { identifier, bytes } => {
-                                                if let Some(tex) = self.get_or_decode_texture(
-                                                    ui.ctx(),
-                                                    &identifier,
-                                                    &bytes,
-                                                ) {
+                                        } else {
+                                            match &self.cover_display {
+                                                CoverDisplayState::Empty => {
                                                     ui.centered_and_justified(|ui| {
-                                                        ui.add(
-                                                            egui::Image::new(&tex).max_size(
-                                                                egui::vec2(
-                                                                    COVER_BOX_SIZE[0],
-                                                                    COVER_BOX_SIZE[1],
-                                                                ),
-                                                            ),
+                                                        ui.colored_label(
+                                                            Palette::TEXT_SECONDARY,
+                                                            "暂无封面",
                                                         );
                                                     });
-                                                } else {
-                                                    self.cover_display = CoverDisplayState::Invalid;
+                                                }
+                                                CoverDisplayState::Loading => {
+                                                    ui.centered_and_justified(|ui| {
+                                                        ui.colored_label(
+                                                            Palette::TEXT_SECONDARY,
+                                                            "封面加载中...",
+                                                        );
+                                                    });
+                                                }
+                                                CoverDisplayState::Invalid => {
                                                     ui.centered_and_justified(|ui| {
                                                         ui.colored_label(
                                                             Palette::DANGER,
@@ -838,6 +897,7 @@ impl SearchTab {
                                                         );
                                                     });
                                                 }
+                                                CoverDisplayState::Loaded { .. } => {}
                                             }
                                         }
                                     });
@@ -880,20 +940,18 @@ impl SearchTab {
                             ui.add_space(6.0);
                             ui.colored_label(Palette::TEXT_SECONDARY, "歌词预览");
                             let lyric_h = (ui.available_height() - 8.0).max(80.0);
-                            let mut lyric_str = self
+                            let mut lyric_str: &str = self
                                 .focused_song()
                                 .and_then(|s| s.lyric.as_deref())
                                 .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("（暂无歌词）")
-                                .to_string();
+                                .unwrap_or("（暂无歌词）");
                             egui::ScrollArea::vertical()
                                 .id_salt("search_inspector_lyrics")
                                 .max_height(lyric_h)
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::TextEdit::multiline(&mut lyric_str)
-                                            .desired_width(f32::INFINITY)
-                                            .interactive(true),
+                                            .desired_width(f32::INFINITY),
                                     );
                                 });
                         });

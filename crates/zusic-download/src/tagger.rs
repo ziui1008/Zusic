@@ -376,6 +376,9 @@ impl TagWriter {
         cancel: &CancellationToken,
         result: &mut TagWriteResult,
     ) {
+        if cancel.is_cancelled() {
+            return;
+        }
         let lyrics_text = Self::normalize_text(song_info.lyric.as_deref());
         let title = Self::normalize_text(song_info.song_name.as_deref());
         let album = Self::normalize_text(song_info.album.as_deref());
@@ -408,70 +411,14 @@ impl TagWriter {
                     result.warnings.push(msg);
                 }
             }
-
-            let p = audio_path.to_path_buf();
-            let lrc_clone = lrc.clone();
-            match tokio::task::spawn_blocking(move || {
-                safe_edit_audio(&p, |tmp| Self::embed_lyrics(tmp, overwrite, &lrc_clone))
-            })
-            .await
-            {
-                Ok(Ok(ok)) => result.lyrics_embedded = ok,
-                Ok(Err(e)) => {
-                    let msg = format!(
-                        "[{}] Embedding lyrics failed for {}: {}",
-                        ErrorCode::TaggingFailed.as_str(),
-                        audio_path.display(),
-                        e.message
-                    );
-                    tracing::warn!("{msg}");
-                    result.warnings.push(msg);
-                }
-                Err(e) => {
-                    let msg = format!(
-                        "[{}] Embedding lyrics task failed: {e}",
-                        ErrorCode::TaggingFailed.as_str()
-                    );
-                    tracing::warn!("{msg}");
-                    result.warnings.push(msg);
-                }
-            }
         }
 
-        if title.is_some() || album.is_some() || artists.is_some() {
-            let p = audio_path.to_path_buf();
-            let t = title.clone();
-            let al = album.clone();
-            let ar = artists.clone().map(|a| vec![a]);
-            match tokio::task::spawn_blocking(move || {
-                safe_edit_audio(&p, |tmp| {
-                    Self::embed_basic_tags(tmp, overwrite, t.as_deref(), al.as_deref(), ar.as_deref())
-                })
-            })
-            .await
-            {
-                Ok(Ok(ok)) => result.basic_tags_embedded = ok,
-                Ok(Err(e)) => {
-                    let msg = format!(
-                        "[{}] Embedding basic tags failed for {}: {}",
-                        ErrorCode::TaggingFailed.as_str(),
-                        audio_path.display(),
-                        e.message
-                    );
-                    tracing::warn!("{msg}");
-                    result.warnings.push(msg);
-                }
-                Err(e) => {
-                    let msg = format!(
-                        "[{}] Embedding basic tags task failed: {e}",
-                        ErrorCode::TaggingFailed.as_str()
-                    );
-                    tracing::warn!("{msg}");
-                    result.warnings.push(msg);
-                }
-            }
+        if cancel.is_cancelled() {
+            return;
         }
 
+        // Fetch cover art asynchronously before performing a single atomic safe_edit_audio pass.
+        let mut cover_payload: Option<(Vec<u8>, String)> = None;
         if let Some(ref src) = cover_source {
             if Self::looks_like_cover_source(src) {
                 match self
@@ -479,34 +426,10 @@ impl TagWriter {
                     .await
                 {
                     Ok((cover_bytes, mime)) => {
-                        let p = audio_path.to_path_buf();
-                        match tokio::task::spawn_blocking(move || {
-                            safe_edit_audio(&p, |tmp| {
-                                Self::embed_cover(tmp, overwrite, &cover_bytes, &mime)
-                            })
-                        })
-                        .await
-                        {
-                            Ok(Ok(ok)) => result.cover_embedded = ok,
-                            Ok(Err(e)) => {
-                                let msg = format!(
-                                    "[{}] Embedding cover failed for {}: {}",
-                                    ErrorCode::TaggingFailed.as_str(),
-                                    audio_path.display(),
-                                    e.message
-                                );
-                                tracing::warn!("{msg}");
-                                result.warnings.push(msg);
-                            }
-                            Err(e) => {
-                                let msg = format!(
-                                    "[{}] Embedding cover task failed: {e}",
-                                    ErrorCode::TaggingFailed.as_str()
-                                );
-                                tracing::warn!("{msg}");
-                                result.warnings.push(msg);
-                            }
-                        }
+                        cover_payload = Some((cover_bytes, mime));
+                    }
+                    Err(e) if e.code == ErrorCode::Cancelled || cancel.is_cancelled() => {
+                        return;
                     }
                     Err(e) => {
                         let msg = format!(
@@ -519,6 +442,99 @@ impl TagWriter {
                         result.warnings.push(msg);
                     }
                 }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        let has_lyrics = lyrics_text.is_some();
+        let has_basic = title.is_some() || album.is_some() || artists.is_some();
+        let has_cover = cover_payload.is_some();
+        if !has_lyrics && !has_basic && !has_cover {
+            return;
+        }
+
+        let p = audio_path.to_path_buf();
+        let lrc_opt = lyrics_text.clone();
+        let t = title.clone();
+        let al = album.clone();
+        let ar = artists.clone().map(|a| vec![a]);
+        let cov = cover_payload;
+
+        match tokio::task::spawn_blocking(move || {
+            let mut lrc_ok = false;
+            let mut basic_ok = false;
+            let mut cover_ok = false;
+            let mut step_warnings: Vec<String> = Vec::new();
+            let edit_res = safe_edit_audio(&p, |tmp| {
+                if let Some(ref lrc) = lrc_opt {
+                    match Self::embed_lyrics(tmp, overwrite, lrc) {
+                        Ok(ok) => lrc_ok = ok,
+                        Err(e) => step_warnings.push(format!(
+                            "[{}] Embedding lyrics failed: {}",
+                            ErrorCode::TaggingFailed.as_str(),
+                            e.message
+                        )),
+                    }
+                }
+                if t.is_some() || al.is_some() || ar.is_some() {
+                    match Self::embed_basic_tags(tmp, overwrite, t.as_deref(), al.as_deref(), ar.as_deref()) {
+                        Ok(ok) => basic_ok = ok,
+                        Err(e) => step_warnings.push(format!(
+                            "[{}] Embedding basic tags failed: {}",
+                            ErrorCode::TaggingFailed.as_str(),
+                            e.message
+                        )),
+                    }
+                }
+                if let Some((ref bytes, ref mime)) = cov {
+                    match Self::embed_cover(tmp, overwrite, bytes, mime) {
+                        Ok(ok) => cover_ok = ok,
+                        Err(e) => step_warnings.push(format!(
+                            "[{}] Embedding cover failed: {}",
+                            ErrorCode::TaggingFailed.as_str(),
+                            e.message
+                        )),
+                    }
+                }
+                Ok(lrc_ok || basic_ok || cover_ok)
+            });
+            (edit_res, lrc_ok, basic_ok, cover_ok, step_warnings)
+        })
+        .await
+        {
+            Ok((Ok(_), lrc_ok, basic_ok, cover_ok, step_warnings)) => {
+                result.lyrics_embedded = lrc_ok;
+                result.basic_tags_embedded = basic_ok;
+                result.cover_embedded = cover_ok;
+                for w in step_warnings {
+                    tracing::warn!("{w}");
+                    result.warnings.push(w);
+                }
+            }
+            Ok((Err(e), _, _, _, step_warnings)) => {
+                for w in step_warnings {
+                    tracing::warn!("{w}");
+                    result.warnings.push(w);
+                }
+                let msg = format!(
+                    "[{}] Atomic tag write failed for {}: {}",
+                    ErrorCode::TaggingFailed.as_str(),
+                    audio_path.display(),
+                    e.message
+                );
+                tracing::warn!("{msg}");
+                result.warnings.push(msg);
+            }
+            Err(e) => {
+                let msg = format!(
+                    "[{}] Atomic tag write task failed: {e}",
+                    ErrorCode::TaggingFailed.as_str()
+                );
+                tracing::warn!("{msg}");
+                result.warnings.push(msg);
             }
         }
     }
@@ -869,7 +885,7 @@ impl TagWriter {
                     cover_bytes.to_vec(),
                 );
                 tag.insert(Frame::Picture(AttachedPictureFrame::new(
-                    TextEncoding::UTF8,
+                    TextEncoding::UTF16,
                     pic,
                 )));
                 tag.save_to_path(audio_path, WriteOptions::new().use_id3v23(true))
@@ -878,6 +894,10 @@ impl TagWriter {
             }
             FileType::Mp4 => {
                 if mime != "image/jpeg" && mime != "image/png" {
+                    tracing::warn!(
+                        "Skipping unsupported MP4 cover MIME `{mime}` for {}",
+                        audio_path.display()
+                    );
                     return Ok(false);
                 }
                 let mut ilst = load_or_create_ilst(audio_path)?;

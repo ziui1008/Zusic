@@ -75,14 +75,6 @@ impl AudioProbe {
     }
 
     pub fn parse_size_from_headers(headers: &BTreeMap<String, String>) -> Option<u64> {
-        if let Some((_, cl)) = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        {
-            if let Ok(n) = cl.trim().parse::<u64>() {
-                return Some(n);
-            }
-        }
         if let Some((_, cr)) = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
@@ -91,6 +83,14 @@ impl AudioProbe {
                 if let Ok(n) = total.trim().parse::<u64>() {
                     return Some(n);
                 }
+            }
+        }
+        if let Some((_, cl)) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        {
+            if let Ok(n) = cl.trim().parse::<u64>() {
+                return Some(n);
             }
         }
         None
@@ -224,8 +224,17 @@ impl AudioProbe {
 
         if let Some(kind) = infer::get(sample_bytes) {
             let mut ext = normalize_ext(Some(kind.extension()));
-            if ext.as_deref() == Some("mp4") && Self::is_audio_mime(content_type) {
-                ext = Some("m4a".to_string());
+            if ext.as_deref() == Some("mp4") {
+                let norm_ct = Self::normalize_ctype(content_type);
+                let is_generic_or_audio = norm_ct.is_none()
+                    || Self::is_audio_mime(content_type)
+                    || matches!(
+                        norm_ct.as_deref(),
+                        Some("application/octet-stream" | "binary/octet-stream")
+                    );
+                if is_generic_or_audio {
+                    ext = Some("m4a".to_string());
+                }
             }
             if is_valid_audio_ext(ext.as_deref()) {
                 return ext.map(|e| (e, "infer::get(bytes)"));
@@ -287,16 +296,22 @@ impl AudioProbe {
             source_id: source_id.map(str::to_string),
             phase,
             base_headers: eff_headers.clone(),
-            base_cookies: Some(CookieInput::Map(eff_cookies.clone())),
+            base_cookies: if eff_cookies.is_empty() {
+                None
+            } else {
+                Some(CookieInput::Map(eff_cookies.clone()))
+            },
             request_overrides: request_overrides.cloned(),
             allow_redirects: true,
             raise_for_status: false,
             max_retries: Some(1),
             timeout_connect_s: probe_connect_cap,
             timeout_read_s: probe_read_cap,
+            isolate_cookies: true,
             ..Default::default()
         };
 
+        let mut head_not_found = false;
         match self.http_client.head(url, head_opts, cancel.clone()).await {
             Ok(resp) => {
                 let status_code = resp.status_code;
@@ -318,6 +333,9 @@ impl AudioProbe {
                 if !(200..300).contains(&status_code) {
                     reason.push(format!("HEAD returned non-2xx status: {status_code}"));
                     result.method = "reqwest.head".to_string();
+                    if matches!(status_code, 404 | 410) {
+                        head_not_found = true;
+                    }
                 } else {
                     reason.push(format!(
                         "HEAD success: status={status_code}, ctype={:?}, final_url={:?}",
@@ -347,16 +365,31 @@ impl AudioProbe {
             Err(err) => reason.push(format!("HEAD error: {err}")),
         }
 
+        if head_not_found {
+            result.reason = reason;
+            return Ok(result);
+        }
+
         if cancel.is_cancelled() {
             return Err(AppError::cancelled("AudioProbe cancelled.", source_id));
         }
 
-        // 2) GET stream fallback (read up to 8192 bytes)
+        // 2) GET stream fallback (read up to 8192 bytes using Range to preserve keep-alive)
+        if !eff_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("range"))
+        {
+            eff_headers.insert("Range".to_string(), "bytes=0-8191".to_string());
+        }
         let get_opts = HttpRequestOptions {
             source_id: source_id.map(str::to_string),
             phase,
             base_headers: eff_headers,
-            base_cookies: Some(CookieInput::Map(eff_cookies)),
+            base_cookies: if eff_cookies.is_empty() {
+                None
+            } else {
+                Some(CookieInput::Map(eff_cookies))
+            },
             request_overrides: request_overrides.cloned(),
             allow_redirects: true,
             stream: true,
@@ -364,6 +397,7 @@ impl AudioProbe {
             max_retries: Some(1),
             timeout_connect_s: probe_connect_cap,
             timeout_read_s: probe_read_cap,
+            isolate_cookies: true,
             ..Default::default()
         };
 

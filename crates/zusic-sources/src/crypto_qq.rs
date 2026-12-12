@@ -9,7 +9,6 @@ use base64::Engine;
 use chrono::{Duration as ChronoDuration, Local};
 use md5::{Digest as Md5Digest, Md5};
 use num_bigint::BigUint;
-use regex::Regex;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
 use rsa::RsaPublicKey;
@@ -201,8 +200,7 @@ fn safe_int(val: Option<&str>, default: i64, strip_non_digits: bool) -> i64 {
         return default;
     }
     if strip_non_digits {
-        let re = Regex::new(r"\D+").unwrap();
-        text = re.replace_all(&text, "").into_owned();
+        text = text.chars().filter(char::is_ascii_digit).collect();
         if text.is_empty() {
             return default;
         }
@@ -273,9 +271,11 @@ impl Credential {
     }
 }
 
+type CachedQimei = Option<(QimeiResult, Option<std::time::Instant>)>;
+
 struct QimeiCacheEntry {
     client: Weak<HttpClient>,
-    lock: Arc<AsyncMutex<Option<QimeiResult>>>,
+    lock: Arc<AsyncMutex<CachedQimei>>,
 }
 
 static QIMEI_CACHE: OnceLock<Mutex<Vec<(usize, QimeiCacheEntry)>>> = OnceLock::new();
@@ -491,8 +491,11 @@ impl QQCryptoUtils {
             ));
         }
         if !force_refresh {
-            if let Some(ref cached) = *cached_guard {
-                return Ok(cached.clone());
+            if let Some((ref cached, expires_at)) = *cached_guard {
+                let expired = expires_at.is_some_and(|exp| std::time::Instant::now() >= exp);
+                if !expired {
+                    return Ok(cached.clone());
+                }
             }
         }
 
@@ -505,7 +508,7 @@ impl QQCryptoUtils {
             5.0
         };
 
-        let result = match Self::fetch_qimei_inner(
+        let (result, expires_at) = match Self::fetch_qimei_inner(
             client,
             ver,
             dev,
@@ -515,12 +518,15 @@ impl QQCryptoUtils {
         )
         .await
         {
-            Ok(res) => res,
+            Ok(res) => (res, None),
             Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(_) => QimeiResult::default(),
+            Err(_) => (
+                QimeiResult::default(),
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            ),
         };
 
-        *cached_guard = Some(result.clone());
+        *cached_guard = Some((result.clone(), expires_at));
         Ok(result)
     }
 
@@ -572,7 +578,7 @@ impl QQCryptoUtils {
         );
         headers.insert("appid".to_string(), "qimei_qq_android".to_string());
         headers.insert("sign".to_string(), header_sign);
-        headers.insert("user-agent".to_string(), "QQMusic".to_string());
+        headers.insert("User-Agent".to_string(), "QQMusic".to_string());
         headers.insert("timestamp".to_string(), ts_str.clone());
         headers.insert("Content-Type".to_string(), "application/json".to_string());
 

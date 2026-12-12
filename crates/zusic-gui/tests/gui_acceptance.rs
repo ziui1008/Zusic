@@ -923,8 +923,10 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
 
     for (idx, tab) in ActiveTab::ALL.iter().enumerate() {
         app.active_tab = *tab;
-        let mut raw = egui::RawInput::default();
-        raw.time = Some(idx as f64 * 0.25);
+        let raw = egui::RawInput {
+            time: Some(idx as f64 * 0.25),
+            ..Default::default()
+        };
         let out = ctx.run(raw, |ctx| {
             zusic_gui::theme::paint_liquid_backdrop(ctx);
             egui::CentralPanel::default()
@@ -961,8 +963,10 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
     app.playlist_tab.active_request_id = None;
     app.downloads_tab.tasks.clear();
     for i in 0..3 {
-        let mut raw = egui::RawInput::default();
-        raw.time = Some(2.0 + i as f64 * 0.2);
+        let raw = egui::RawInput {
+            time: Some(2.0 + i as f64 * 0.2),
+            ..Default::default()
+        };
         let _ = ctx.run(raw, |ctx| {
             zusic_gui::theme::paint_liquid_backdrop(ctx);
             egui::CentralPanel::default()
@@ -972,8 +976,10 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
                 });
         });
     }
-    let mut raw_idle = egui::RawInput::default();
-    raw_idle.time = Some(3.0);
+    let raw_idle = egui::RawInput {
+        time: Some(3.0),
+        ..Default::default()
+    };
     let idle_out = ctx.run(raw_idle, |ctx| {
         zusic_gui::theme::paint_liquid_backdrop(ctx);
         egui::CentralPanel::default()

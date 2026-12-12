@@ -536,9 +536,7 @@ impl SongInfo {
             let max_stem_len = max_path.saturating_sub(overhead).max(1);
             let was_truncated = stem.chars().count() > max_stem_len;
             let mut safe_stem: String = stem.chars().take(max_stem_len).collect();
-            safe_stem = safe_stem
-                .trim_end_matches(|c| c == ' ' || c == '.')
-                .to_string();
+            safe_stem = safe_stem.trim_end_matches([' ', '.']).to_string();
             if safe_stem.is_empty() {
                 safe_stem = digest[..8].to_string();
             }
@@ -553,9 +551,7 @@ impl SongInfo {
             let overhead = dir_len + 1 + hash_suffix.chars().count() + ext_len;
             let max_stem_len = max_path.saturating_sub(overhead).max(1);
             let mut safe_stem: String = stem.chars().take(max_stem_len).collect();
-            safe_stem = safe_stem
-                .trim_end_matches(|c| c == ' ' || c == '.')
-                .to_string();
+            safe_stem = safe_stem.trim_end_matches([' ', '.']).to_string();
             if safe_stem.is_empty() {
                 safe_stem = digest[..hash_len].to_string();
             }
@@ -571,9 +567,7 @@ impl SongInfo {
         let overhead = dir_len + 1 + hash_suffix.chars().count() + ext_len;
         let max_stem_len = max_path.saturating_sub(overhead).max(1);
         let mut safe_stem: String = stem.chars().take(max_stem_len).collect();
-        safe_stem = safe_stem
-            .trim_end_matches(|c| c == ' ' || c == '.')
-            .to_string();
+        safe_stem = safe_stem.trim_end_matches([' ', '.']).to_string();
         if safe_stem.is_empty() {
             safe_stem = fallback_hash.to_string();
         }
@@ -687,24 +681,13 @@ impl SongInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchRequest {
     pub keyword: String,
     pub sources: Vec<String>,
     pub search_size_per_source: Option<usize>,
     pub search_rules: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
-}
-
-impl Default for SearchRequest {
-    fn default() -> Self {
-        Self {
-            keyword: String::new(),
-            sources: Vec::new(),
-            search_size_per_source: None,
-            search_rules: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

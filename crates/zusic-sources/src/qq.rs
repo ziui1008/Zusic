@@ -89,6 +89,7 @@ impl QQAdapter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn construct_search_pages(
         &self,
         ctx: &AdapterContext,
@@ -255,6 +256,7 @@ impl QQAdapter {
         ekey: Option<String>,
     ) -> SongInfo {
         let duration_s = duration_s_override
+            .filter(|&d| d > 0)
             .unwrap_or_else(|| json_as_f64(search_result.get("interval")).unwrap_or(0.0) as u64);
         let song_name = song_name_override
             .or_else(|| json_as_string(search_result.get("title")))
@@ -361,7 +363,7 @@ impl QQAdapter {
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
                     .filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
             let probe = self
                 .helper
@@ -455,20 +457,24 @@ impl QQAdapter {
                 headers.clone(),
                 request_overrides,
             );
+            let xcvts_url = crate::build_url_with_query(
+                "https://api.xcvts.cn/api/music/qq",
+                [
+                    ("apiKey", api_key.as_str()),
+                    ("mid", song_id.as_str()),
+                    ("type", q),
+                ],
+            );
             let resp = ctx
                 .http_client
-                .get(
-                    &format!("https://api.xcvts.cn/api/music/qq?apiKey={api_key}&mid={song_id}&type={q}"),
-                    opts,
-                    cancel.clone(),
-                )
+                .get(&xcvts_url, opts, cancel.clone())
                 .await?;
             download_result = parse_json_payload(&resp.bytes().await?)?;
             let Some(dl_url) =
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "music"]))
                     .filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
             let lyric = clean_lrc(
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "lyric"]))
@@ -478,13 +484,23 @@ impl QQAdapter {
                 .helper
                 .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
                 .await?;
-            let dur_s = extract_duration_seconds_from_lrc(Some(&lyric)).unwrap_or(0.0) as u64;
+            let meta_dur_s = json_as_f64(search_result.get("interval"))
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| d.round() as u64)
+                .unwrap_or(0);
+            let dur_override = if meta_dur_s > 0 {
+                Some(meta_dur_s)
+            } else {
+                extract_duration_seconds_from_lrc(Some(&lyric))
+                    .map(|d| d as u64)
+                    .filter(|&d| d > 0)
+            };
             song_info = self.build_song_from_meta(
                 &search_result,
                 download_result.clone(),
                 probe,
                 &song_id,
-                Some(dur_s),
+                dur_override,
                 if lyric.is_empty() { None } else { Some(lyric) },
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "title"])),
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "singer"]))
@@ -653,11 +669,11 @@ impl QQAdapter {
             let Some(dl_url) =
                 json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
             let msg = json_as_string(download_result.get("msg")).unwrap_or_default();
             if msg.contains("无法获取") || dl_url.contains("http://panspace.kuwo.cn/") {
-                break;
+                continue;
             }
             let probe = self
                 .helper
@@ -968,7 +984,7 @@ impl QQAdapter {
                 {
                     Ok(r) => r,
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                    Err(_) => break,
+                    Err(_) => continue,
                 };
 
                 let download_result = resp2json(&resp.bytes().await?);
@@ -1159,13 +1175,11 @@ impl QQAdapter {
             return None;
         }
 
-        for qp_url in [Some(&parsed), frag_parsed.as_ref()] {
-            if let Some(u) = qp_url {
-                for key in ["id", "disstid", "tid"] {
-                    for (k, v) in u.query_pairs() {
-                        if k == key && !v.trim().is_empty() {
-                            return Some(v.trim().to_string());
-                        }
+        for u in [Some(&parsed), frag_parsed.as_ref()].into_iter().flatten() {
+            for key in ["id", "disstid", "tid"] {
+                for (k, v) in u.query_pairs() {
+                    if k == key && !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
                     }
                 }
             }

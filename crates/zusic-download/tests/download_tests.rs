@@ -1968,3 +1968,64 @@ async fn test_install_ffmpeg_direct_pe_binary_payload() {
         .flatten()
         .all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p0_env_verify_corrupted_ffmpeg_and_truncated_download_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work_dir = tmp.path().join("work");
+    let tools_dir = tmp.path().join("tools");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&tools_dir).unwrap();
+
+    // 1. Corrupted / non-executable ffmpeg.exe must be reported as Missing when verify_exec = true
+    let bin_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    std::fs::write(tools_dir.join(bin_name), b"not-a-valid-executable").unwrap();
+    let report = zusic_download::check_environment_with_verify(
+        &work_dir,
+        None,
+        Some(&tools_dir),
+        false,
+        false,
+        true,
+    );
+    assert!(!report.all_ready);
+    assert_eq!(report.missing_installable_ids, vec!["ffmpeg".to_string()]);
+
+    // 2. Truncated FFmpeg download (Content-Length mismatch) is rejected and leaves existing binary intact
+    let existing_bytes = b"MZ_EXISTING_GOOD_BINARY".to_vec();
+    std::fs::write(tools_dir.join(bin_name), &existing_bytes).unwrap();
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("content-length".to_string(), "1000".to_string());
+    let transport = Arc::new(MockTransport::from_responses(vec![Ok(
+        TransportResponse::from_bytes(
+            200,
+            "https://mirror.test/truncated-ffmpeg",
+            hdrs,
+            b"MZ_SHORT".to_vec(),
+        ),
+    )]));
+    let client = Arc::new(HttpClient::with_transport(AppConfig::default(), transport));
+    let res = install_ffmpeg_with_options(
+        client,
+        tools_dir.clone(),
+        &["https://mirror.test/truncated-ffmpeg".to_string()],
+        CancellationToken::new(),
+        false,
+        None,
+    )
+    .await;
+    assert!(res.is_err(), "truncated payload must be rejected");
+    assert_eq!(
+        std::fs::read(tools_dir.join(bin_name)).unwrap(),
+        existing_bytes,
+        "existing binary must not be destroyed on failed install"
+    );
+
+    // 3. Pinned SHA-256 digest exists for immutable npmmirror b6.0 URL
+    assert!(
+        zusic_download::pinned_sha256_for_url(
+            "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64"
+        )
+        .is_some()
+    );
+}

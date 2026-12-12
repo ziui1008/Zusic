@@ -45,8 +45,10 @@ fn format_sample_track(song: &SongInfo) -> String {
         .download_url
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty());
+    let dur = song.duration.as_deref().unwrap_or("<none>");
+    let dur_s = song.duration_s.unwrap_or(0);
     format!(
-        "title={title:?} artist={artist:?} bitrate={bitrate} ext={ext:?} url={url_present} probe_ok={probe_ok}"
+        "title={title:?} artist={artist:?} dur={dur}({dur_s}s) bitrate={bitrate} ext={ext:?} url={url_present} probe_ok={probe_ok}"
     )
 }
 
@@ -58,10 +60,12 @@ fn live_benchmark_all_8_sources() {
     println!("--- Part A: Individual search_sync (45s per-source guard) ---");
 
     for &(short_name, source_id) in SOURCES {
-        let mut cfg = AppConfig::default();
-        cfg.enabled_sources = vec![source_id.to_string()];
-        cfg.search_size_per_source = SEARCH_SIZE_PER_SOURCE;
-        cfg.auto_check_env_on_startup = false;
+        let cfg = AppConfig {
+            enabled_sources: vec![source_id.to_string()],
+            search_size_per_source: SEARCH_SIZE_PER_SOURCE,
+            auto_check_env_on_startup: false,
+            ..Default::default()
+        };
 
         let service = Arc::new(ZusicAppService::builder().config(cfg).build());
         let svc_clone = Arc::clone(&service);
@@ -120,10 +124,12 @@ fn live_benchmark_all_8_sources() {
     println!("--- Part B: Concurrent all-8-source start_search (60s guard) ---");
 
     let all_ids: Vec<String> = SOURCES.iter().map(|(_, id)| (*id).to_string()).collect();
-    let mut cfg = AppConfig::default();
-    cfg.enabled_sources = all_ids.clone();
-    cfg.search_size_per_source = SEARCH_SIZE_PER_SOURCE;
-    cfg.auto_check_env_on_startup = false;
+    let cfg = AppConfig {
+        enabled_sources: all_ids.clone(),
+        search_size_per_source: SEARCH_SIZE_PER_SOURCE,
+        auto_check_env_on_startup: false,
+        ..Default::default()
+    };
     println!(
         "Config: default_threads={}, timeout_connect_s={}, timeout_read_s={}, max_retries={}",
         cfg.default_threads, cfg.timeout_connect_s, cfg.timeout_read_s, cfg.max_retries
@@ -246,5 +252,41 @@ fn live_benchmark_all_8_sources() {
         println!("  {short_name} ({source_id}): count={cnt}, error={err}");
     }
 
+    service.shutdown(true);
+}
+
+#[test]
+#[ignore = "live network check for NetEase instrumental track durations"]
+fn live_netease_instrumental_durations() {
+    let cfg = AppConfig {
+        enabled_sources: vec!["NeteaseMusicClient".to_string()],
+        search_size_per_source: 5,
+        auto_check_env_on_startup: false,
+        ..Default::default()
+    };
+    let service = ZusicAppService::builder().config(cfg).build();
+    let req = SearchRequest {
+        keyword: "Richard Clayderman".to_string(),
+        sources: vec!["NeteaseMusicClient".to_string()],
+        search_size_per_source: Some(5),
+        ..Default::default()
+    };
+    let songs = service.search_sync(req).expect("live netease search");
+    assert!(!songs.is_empty(), "expected at least one NetEase result");
+    for s in &songs {
+        println!("LIVE INSTRUMENTAL: {}", format_sample_track(s));
+        assert_ne!(
+            s.duration_s,
+            Some(5),
+            "instrumental track {:?} regressed to 5s duration",
+            s.song_name
+        );
+        assert!(
+            s.duration_s.unwrap_or(0) >= 60,
+            "expected full duration >= 60s for {:?}, got {:?}",
+            s.song_name,
+            s.duration
+        );
+    }
     service.shutdown(true);
 }

@@ -144,15 +144,20 @@ impl KugouAdapter {
             return Ok(json!({}));
         }
 
-        let duration = json_as_f64(song_detail.get("timeLength"))
-            .or_else(|| {
-                json_as_f64(safe_extract_from_dict(
-                    &song_detail,
-                    &["extra", "128timelength"],
-                ))
-            })
+        let duration = if let Some(sec) = json_as_f64(song_detail.get("timeLength")) {
+            if sec > 86_400.0 {
+                sec / 1000.0
+            } else {
+                sec
+            }
+        } else {
+            json_as_f64(safe_extract_from_dict(
+                &song_detail,
+                &["extra", "128timelength"],
+            ))
             .unwrap_or(0.0)
-            / 1000.0;
+                / 1000.0
+        };
 
         let mut album_info = json!({});
         if let Some(album_id) = json_as_string(song_detail.get("albumid")) {
@@ -332,8 +337,9 @@ impl KugouAdapter {
         cover_url_override: Option<String>,
     ) -> SongInfo {
         let (def_name, def_singers, def_album, def_cover) = Self::extract_song_fields(search_result);
-        let dur_s =
-            duration_s_override.unwrap_or_else(|| Self::extract_duration_seconds(search_result));
+        let dur_s = duration_s_override
+            .filter(|&d| d > 0)
+            .unwrap_or_else(|| Self::extract_duration_seconds(search_result));
         let cover_url = cover_url_override
             .or(def_cover)
             .map(|u| u.replace("{size}", "300"));
@@ -604,7 +610,7 @@ impl KugouAdapter {
             let Some((dr, probe)) =
                 fetch_haitangw_json(&self.helper, ctx, &urls, request_overrides, cancel).await?
             else {
-                break;
+                continue;
             };
             download_result = dr;
             song_info = self.build_song_from_meta(
@@ -823,7 +829,7 @@ impl KugouAdapter {
             let Some(dl_url) =
                 json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
             else {
-                break;
+                continue;
             };
             let probe = self
                 .helper
@@ -1003,13 +1009,22 @@ impl KugouAdapter {
                 .helper
                 .effective_cookies(ctx, RequestPhase::Parse, request_overrides);
 
+            let album_id = json_as_string(search_result.get("AlbumID"))
+                .or_else(|| json_as_string(search_result.get("album_id")))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let album_audio_id = json_as_string(search_result.get("MixSongID"))
+                .or_else(|| json_as_string(search_result.get("album_audio_id")))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+
             for &music_quality in MUSIC_QUALITIES {
                 self.helper.check_cancelled(cancel)?;
                 let mut download_result = match KugouCryptoUtils::get_song_url(
                     &ctx.http_client,
                     &song_id,
-                    0,
-                    0,
+                    album_id,
+                    album_audio_id,
                     music_quality,
                     false,
                     Some(&cookies),
@@ -1069,7 +1084,7 @@ impl KugouAdapter {
                     {
                         Ok(r) => download_result = resp2json(&r.bytes().await?),
                         Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-                        Err(_) => break,
+                        Err(_) => continue,
                     }
                 }
 
@@ -1080,7 +1095,7 @@ impl KugouAdapter {
                     )
                 });
                 let Some(dl_url) = final_url else {
-                    break;
+                    continue;
                 };
 
                 let probe = self
@@ -1259,12 +1274,10 @@ impl KugouAdapter {
             };
             Url::parse(&fake).ok()
         });
-        for qp_url in [Some(&parsed), frag_parsed.as_ref()] {
-            if let Some(u) = qp_url {
-                for (k, v) in u.query_pairs() {
-                    if (k == "id" || k == "specialid") && !v.trim().is_empty() {
-                        return Some(v.trim().to_string());
-                    }
+        for u in [Some(&parsed), frag_parsed.as_ref()].into_iter().flatten() {
+            for (k, v) in u.query_pairs() {
+                if (k == "id" || k == "specialid") && !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
                 }
             }
         }

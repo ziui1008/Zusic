@@ -117,7 +117,7 @@ fn encode_utf16le_null(text: &str) -> Vec<u8> {
 fn decode_utf16le(bytes: &[u8]) -> String {
     let even_len = bytes.len() & !1;
     let mut units = Vec::with_capacity(even_len / 2);
-    for chunk in bytes[..even_len].chunks_exact(2) {
+    for chunk in bytes[..even_len].as_chunks::<2>().0 {
         let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
         if unit == 0 {
             break;
@@ -242,10 +242,8 @@ pub fn validate_asf_file(path: &Path) -> bool {
     }
     // If there is data after the header, verify the Data Object GUID starts at header_end
     if let Some(min_data_end) = parsed.header_end.checked_add(24) {
-        if data.len() >= min_data_end {
-            if data[parsed.header_end..parsed.header_end + 16] != ASF_DATA_GUID {
-                return false;
-            }
+        if data.len() >= min_data_end && data[parsed.header_end..parsed.header_end + 16] != ASF_DATA_GUID {
+            return false;
         }
     }
     true
@@ -494,7 +492,7 @@ pub fn read_asf_info(path: &Path) -> Result<AsfAudioInfo, AppError> {
                         info.samplerate = Some(sample_rate);
                     }
                     if info.bitrate_kbps.is_none() && avg_bytes_per_sec > 0 {
-                        info.bitrate_kbps = Some((avg_bytes_per_sec * 8) / 1000);
+                        info.bitrate_kbps = Some(((u64::from(avg_bytes_per_sec) * 8) / 1000) as u32);
                     }
                     info.codec = Some(match format_tag {
                         0x0160..=0x0163 => "wma".to_string(),

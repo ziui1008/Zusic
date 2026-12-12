@@ -261,8 +261,11 @@ impl ReqwestTransport {
         let mut builder = reqwest::Client::builder()
             .cookie_store(false)
             .danger_accept_invalid_certs(!key.verify_tls)
-            .connect_timeout(Duration::from_millis(key.connect_ms.max(100)))
-            .read_timeout(Duration::from_millis(key.read_ms.max(100)))
+            .connect_timeout(Duration::from_millis(key.connect_ms.clamp(100, 300_000)))
+            .read_timeout(Duration::from_millis(key.read_ms.clamp(100, 300_000)))
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(45))
+            .tcp_nodelay(true)
             .redirect(if key.allow_redirects {
                 Policy::limited(10)
             } else {
@@ -303,13 +306,23 @@ impl ReqwestTransport {
     }
 
     fn get_or_build_client(&self, req: &TransportRequest) -> Result<reqwest::Client, AppError> {
+        let connect_s = if req.timeout_connect_s.is_finite() {
+            req.timeout_connect_s.clamp(0.1, 300.0)
+        } else {
+            10.0
+        };
+        let read_s = if req.timeout_read_s.is_finite() {
+            req.timeout_read_s.clamp(0.1, 300.0)
+        } else {
+            20.0
+        };
         let key = ClientPoolKey {
             verify_tls: req.verify_tls,
             allow_redirects: req.allow_redirects,
             http_proxy: req.proxies.get("http").cloned().unwrap_or_default(),
             https_proxy: req.proxies.get("https").cloned().unwrap_or_default(),
-            connect_ms: (req.timeout_connect_s.max(0.1) * 1000.0) as u64,
-            read_ms: (req.timeout_read_s.max(0.1) * 1000.0) as u64,
+            connect_ms: (connect_s * 1000.0).round() as u64,
+            read_ms: (read_s * 1000.0).round() as u64,
         };
         {
             let guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,7 +334,16 @@ impl ReqwestTransport {
         {
             let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= 32 {
-                guard.retain(|k, _| k.http_proxy.is_empty() && k.https_proxy.is_empty());
+                guard.retain(|k, _| {
+                    k.http_proxy.is_empty()
+                        && k.https_proxy.is_empty()
+                        && k.allow_redirects
+                        && k.connect_ms == 10_000
+                        && k.read_ms == 20_000
+                });
+                if guard.len() >= 32 {
+                    guard.clear();
+                }
             }
             guard.insert(key, built.clone());
         }
@@ -375,18 +397,37 @@ impl HttpTransport for ReqwestTransport {
         let client = self.get_or_build_client(&req)?;
         let mut rb = client.request(req.method.clone(), &req.url);
 
-        let mut has_cookie_header = false;
+        let mut explicit_cookie_header: Option<String> = None;
         for (k, v) in &req.headers {
             if k.eq_ignore_ascii_case("cookie") {
-                has_cookie_header = true;
+                explicit_cookie_header = Some(v.clone());
+            } else {
+                rb = rb.header(k.as_str(), v.as_str());
             }
-            rb = rb.header(k.as_str(), v.as_str());
         }
-        if !has_cookie_header && !req.cookies.is_empty() {
-            let cookie_str = cookies_map_to_string(&req.cookies);
-            if !cookie_str.is_empty() {
-                rb = rb.header(reqwest::header::COOKIE, cookie_str);
+        match (explicit_cookie_header, req.cookies.is_empty()) {
+            (Some(header_cookie), true) => {
+                if !header_cookie.trim().is_empty() {
+                    rb = rb.header(reqwest::header::COOKIE, header_cookie);
+                }
             }
+            (Some(header_cookie), false) => {
+                let mut merged_map = crate::cookies::cookies_str_to_dict(&header_cookie);
+                for (k, v) in &req.cookies {
+                    merged_map.insert(k.clone(), v.clone());
+                }
+                let cookie_str = cookies_map_to_string(&merged_map);
+                if !cookie_str.is_empty() {
+                    rb = rb.header(reqwest::header::COOKIE, cookie_str);
+                }
+            }
+            (None, false) => {
+                let cookie_str = cookies_map_to_string(&req.cookies);
+                if !cookie_str.is_empty() {
+                    rb = rb.header(reqwest::header::COOKIE, cookie_str);
+                }
+            }
+            (None, true) => {}
         }
         if let Some(body) = req.body {
             rb = rb.body(body);

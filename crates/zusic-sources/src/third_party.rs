@@ -130,6 +130,7 @@ pub fn third_party_request_options(
         max_retries: Some(1),
         timeout_connect_s: Some(3.0),
         timeout_read_s: Some(5.0),
+        isolate_cookies: true,
         ..Default::default()
     }
 }
@@ -280,7 +281,9 @@ pub async fn fetch_lzmhhh(
         ctx,
         "third_party:lzmhhh",
         false,
-        Option::is_some,
+        |opt: &Option<(serde_json::Value, AudioProbeResult)>| {
+            opt.as_ref().is_some_and(|(_, probe)| probe.ok)
+        },
         || fetch_lzmhhh_raw(helper, ctx, song_id, provider_type, request_overrides, cancel),
     )
     .await?
@@ -376,7 +379,9 @@ pub async fn fetch_qqovo(
         ctx,
         "third_party:qqovo",
         false,
-        Option::is_some,
+        |opt: &Option<(serde_json::Value, AudioProbeResult)>| {
+            opt.as_ref().is_some_and(|(_, probe)| probe.ok)
+        },
         || fetch_qqovo_raw(helper, ctx, song_id, server, request_overrides, cancel),
     )
     .await?
@@ -430,7 +435,9 @@ pub async fn fetch_chksz(
         ctx,
         "third_party:chksz",
         false,
-        Option::is_some,
+        |opt: &Option<(serde_json::Value, AudioProbeResult)>| {
+            opt.as_ref().is_some_and(|(_, probe)| probe.ok)
+        },
         || fetch_chksz_raw(helper, ctx, endpoint_url, request_overrides, cancel),
     )
     .await?

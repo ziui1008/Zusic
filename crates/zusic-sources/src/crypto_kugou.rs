@@ -469,7 +469,12 @@ impl KugouCryptoUtils {
         extra_headers.insert("x-router".to_string(), "trackercdn.kugou.com".to_string());
 
         let mut cookies_ov = BTreeMap::new();
-        cookies_ov.insert("dfid".to_string(), Self::random_string(24));
+        let has_user_dfid = cookies
+            .and_then(|m| m.get("dfid"))
+            .is_some_and(|v| !v.trim().is_empty());
+        if !has_user_dfid {
+            cookies_ov.insert("dfid".to_string(), Self::random_string(24));
+        }
 
         let bytes = Self::send_request_bytes(
             http_client,

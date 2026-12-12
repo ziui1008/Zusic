@@ -107,6 +107,7 @@ impl EpisodePickerDialog {
         let title_name = self.parent_song.song_name.as_deref().unwrap_or("剧集列表");
 
         egui::Window::new(format!("剧集选择 - {title_name}"))
+            .id(egui::Id::new("zusic_episode_picker_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -155,12 +156,12 @@ impl EpisodePickerDialog {
                             .resizable(true)
                             .max_scroll_height(avail_h - 16.0)
                             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                            .column(Column::initial(46.0).at_least(36.0))
-                            .column(Column::initial(44.0).at_least(36.0))
-                            .column(Column::remainder().at_least(200.0))
-                            .column(Column::initial(85.0).at_least(60.0))
-                            .column(Column::initial(85.0).at_least(60.0))
-                            .column(Column::initial(65.0).at_least(50.0))
+                            .column(Column::initial(42.0).at_least(34.0).clip(true))
+                            .column(Column::initial(40.0).at_least(32.0).clip(true))
+                            .column(Column::remainder().at_least(180.0).clip(true))
+                            .column(Column::initial(80.0).at_least(56.0).clip(true))
+                            .column(Column::initial(80.0).at_least(56.0).clip(true))
+                            .column(Column::initial(60.0).at_least(46.0).clip(true))
                             .header(24.0, |mut header| {
                                 for h in ["选", "#", "剧集标题", "时长", "大小", "格式"] {
                                     header.col(|ui| {
@@ -183,18 +184,34 @@ impl EpisodePickerDialog {
                                     });
                                     row.col(|ui| {
                                         let fallback = format!("第 {} 集", idx + 1);
-                                        ui.label(ep.song_name.as_deref().unwrap_or(&fallback));
+                                        ui.add(
+                                            egui::Label::new(
+                                                ep.song_name.as_deref().unwrap_or(&fallback),
+                                            )
+                                            .truncate(),
+                                        );
                                     });
                                     row.col(|ui| {
-                                        ui.label(ep.duration.as_deref().unwrap_or("-:-:-"));
+                                        ui.add(
+                                            egui::Label::new(
+                                                ep.duration.as_deref().unwrap_or("-:-:-"),
+                                            )
+                                            .truncate(),
+                                        );
                                     });
                                     row.col(|ui| {
                                         let size_str = format_song_size(ep);
-                                        ui.label(size_str);
+                                        ui.add(egui::Label::new(size_str).truncate());
                                     });
                                     row.col(|ui| {
-                                        ui.label(
-                                            ep.ext.as_deref().unwrap_or("").to_ascii_uppercase(),
+                                        ui.add(
+                                            egui::Label::new(
+                                                ep.ext
+                                                    .as_deref()
+                                                    .unwrap_or("")
+                                                    .to_ascii_uppercase(),
+                                            )
+                                            .truncate(),
                                         );
                                     });
                                 });
@@ -240,23 +257,18 @@ impl TrackDetailDialog {
     }
 
     pub fn metadata_rows(&self) -> Vec<(&'static str, String)> {
-        let size_str = self
+        let size_str = format_song_size(&self.song);
+        let source_str = self
             .song
-            .file_size
-            .clone()
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("NULL"))
-            .unwrap_or_else(|| {
-                self.song
-                    .file_size_bytes
-                    .filter(|&b| b > 0)
-                    .map(|b| format!("{b} B"))
-                    .unwrap_or_default()
-            });
+            .source
+            .as_deref()
+            .map(|sid| crate::theme::source_display_name_zh(sid, sid).to_string())
+            .unwrap_or_default();
         vec![
             ("歌曲名", self.song.song_name.clone().unwrap_or_default()),
             ("歌手", self.song.singers.clone().unwrap_or_default()),
             ("专辑", self.song.album.clone().unwrap_or_default()),
-            ("音源", self.song.source.clone().unwrap_or_default()),
+            ("音源", source_str),
             ("标识 ID", self.song.identifier.clone().unwrap_or_default()),
             (
                 "格式",
@@ -320,6 +332,7 @@ impl TrackDetailDialog {
         let rows = self.metadata_rows();
 
         egui::Window::new(format!("曲目详情 - {title_name}"))
+            .id(egui::Id::new("zusic_track_detail_dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -328,48 +341,52 @@ impl TrackDetailDialog {
             .min_size([520.0, 420.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                let meta_max_h = (ui.available_height() * 0.52).clamp(140.0, 280.0);
                 glass_card_frame()
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.strong("音频元数据");
                         ui.add_space(4.0);
-                        egui::Grid::new("track_detail_meta_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 4.0])
+                        egui::ScrollArea::vertical()
+                            .id_salt("track_detail_meta_scroll")
+                            .max_height(meta_max_h)
                             .show(ui, |ui| {
-                                for (label, val) in &rows {
-                                    ui.label(format!("{label}："));
-                                    let mut readonly_val = val.clone();
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut readonly_val)
-                                            .desired_width(f32::INFINITY)
-                                            .interactive(true),
-                                    );
-                                    ui.end_row();
-                                }
+                                egui::Grid::new("track_detail_meta_grid")
+                                    .num_columns(2)
+                                    .spacing([12.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for (label, val) in &rows {
+                                            ui.label(format!("{label}："));
+                                            let mut readonly_val: &str = val.as_str();
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut readonly_val)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
                             });
                     });
 
                 ui.add_space(6.0);
                 ui.strong("歌词内容");
-                let lyric_h = (ui.available_height() - 38.0).max(100.0);
+                let lyric_h = (ui.available_height() - 38.0).max(80.0);
                 glass_card_frame()
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
+                            .id_salt("track_detail_lyric_scroll")
                             .max_height(lyric_h)
                             .show(ui, |ui| {
-                                let mut lyric_buf = self
+                                let mut lyric_buf: &str = self
                                     .song
                                     .lyric
                                     .as_deref()
                                     .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("（暂无歌词）")
-                                    .to_string();
+                                    .unwrap_or("（暂无歌词）");
                                 ui.add(
                                     egui::TextEdit::multiline(&mut lyric_buf)
-                                        .desired_width(f32::INFINITY)
-                                        .interactive(true),
+                                        .desired_width(f32::INFINITY),
                                 );
                             });
                     });
@@ -435,12 +452,11 @@ impl CookieHelpDialog {
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
-                            let mut text = Self::HELP_TEXT.to_string();
+                            let mut text: &str = Self::HELP_TEXT;
                             ui.add(
                                 egui::TextEdit::multiline(&mut text)
                                     .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(true),
+                                    .desired_width(f32::INFINITY),
                             );
                         });
                     });

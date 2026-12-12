@@ -179,6 +179,7 @@ impl HlsDownloader {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn download(
         &self,
         m3u8_url: &str,
@@ -409,6 +410,7 @@ impl HlsDownloader {
         let mut current_key: Option<KeySpec> = None;
         let mut current_map: Option<MapSpec> = None;
         let mut range_cursors: HashMap<String, u64> = HashMap::new();
+        let mut map_range_cursors: HashMap<String, u64> = HashMap::new();
         let mut segments = Vec::with_capacity(playlist.segments.len());
 
         for (i, seg) in playlist.segments.iter().enumerate() {
@@ -433,7 +435,7 @@ impl HlsDownloader {
                 let map_range = m
                     .byte_range
                     .as_ref()
-                    .map(|br| Self::resolve_byterange(&map_uri, br, &mut range_cursors));
+                    .map(|br| Self::resolve_byterange(&map_uri, br, &mut map_range_cursors));
                 current_map = Some(MapSpec {
                     uri: map_uri,
                     byterange: map_range,
@@ -625,7 +627,7 @@ impl HlsDownloader {
         };
         let block = 16u64;
         let aligned_start = (offset / block) * block;
-        let aligned_end = ((offset + length + block - 1) / block) * block;
+        let aligned_end = (offset + length).div_ceil(block) * block;
         if mode == "CTR" {
             return self
                 .fetch_bytes(
@@ -831,6 +833,7 @@ impl HlsDownloader {
         })?
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn finalize_output(
         &self,
         merged_path: &Path,
@@ -955,6 +958,7 @@ impl HlsDownloader {
         let args = Self::build_ffmpeg_args(input_path, output_path);
         let mut cmd = tokio::process::Command::new(executable);
         cmd.args(&args)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -1133,6 +1137,7 @@ impl HlsDownloader {
         });
         let opts = self.make_http_options(extra);
         let mut resp = self.http_client.get_stream(url, opts, cancel.clone()).await?;
+        let resp_status = resp.status_code;
         let mut out = Vec::new();
         loop {
             self.check_cancelled(cancel)?;
@@ -1162,6 +1167,14 @@ impl HlsDownloader {
                 break;
             };
             out.extend_from_slice(&bytes);
+        }
+        // If server ignored the Range header and returned 200 OK with full body, slice requested range.
+        if let Some((length, offset)) = byterange {
+            if resp_status == 200 {
+                let start = (offset as usize).min(out.len());
+                let end = start.saturating_add(length as usize).min(out.len());
+                return Ok(out[start..end].to_vec());
+            }
         }
         Ok(out)
     }
@@ -1270,7 +1283,7 @@ impl HlsDownloader {
             }
         }
         if !trimmed.is_empty()
-            && trimmed.len() % 4 == 0
+            && trimmed.len().is_multiple_of(4)
             && trimmed
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n'))
@@ -1366,7 +1379,7 @@ impl HlsDownloader {
         key: &[u8],
         iv: &[u8; 16],
     ) -> Result<Vec<u8>, AppError> {
-        if ciphertext.len() % 16 != 0 {
+        if !ciphertext.len().is_multiple_of(16) {
             return Err(AppError::new(
                 ErrorCode::DownloadFailed,
                 format!(
@@ -1438,7 +1451,7 @@ impl HlsDownloader {
             return Vec::new();
         }
         let pad_len = *plaintext.last().unwrap() as usize;
-        if pad_len < 1 || pad_len > 16 || pad_len > plaintext.len() {
+        if !(1..=16).contains(&pad_len) || pad_len > plaintext.len() {
             return plaintext.to_vec();
         }
         if plaintext[plaintext.len() - pad_len..]
@@ -1495,6 +1508,16 @@ pub async fn run_cancellable_command(
             let _ = child.wait().await;
             stderr_task.abort();
             return Err(AppError::cancelled("ffmpeg remux cancelled.", source_id));
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(AppError::with_source(
+                ErrorCode::DownloadFailed,
+                "ffmpeg remux timed out after 120s.",
+                source_id,
+            ));
         }
         res = child.wait() => {
             res.map_err(|e| {
