@@ -1424,9 +1424,10 @@ fn test_gui_paused_task_is_idle_and_history_cache_syncs() {
 fn test_gui_preview_player_bar_lrc_sync_quality_pref_and_zero_hz_on_pause() {
     use zusic_core::{PlaybackStatus, QualityPreference};
 
-    // Build a valid 3-second PCM WAV payload so real rodio/symphonia decoding runs in CI.
+    // Build a valid 30-second PCM WAV payload so real rodio/symphonia decoding runs in CI
+    // without ever finishing playback prematurely on busy 2-core VMs.
     let sample_rate: u32 = 8000;
-    let num_samples: u32 = sample_rate * 3;
+    let num_samples: u32 = sample_rate * 30;
     let data_size: u32 = num_samples * 2;
     let mut wav = Vec::with_capacity(44 + data_size as usize);
     wav.extend_from_slice(b"RIFF");
@@ -1498,7 +1499,7 @@ fn test_gui_preview_player_bar_lrc_sync_quality_pref_and_zero_hz_on_pause() {
     );
     song.ext = Some("wav".to_string());
     song.lyric =
-        Some("[00:00.20]First lyric\n[00:01.20]Second lyric\n[00:02.20]Third lyric".into());
+        Some("[00:02.00]First lyric\n[00:12.00]Second lyric\n[00:25.00]Third lyric".into());
     app.search_tab
         .set_results(vec![song.clone()], "demo".to_string());
     app.search_tab.select_row(0, &app.service);
@@ -1507,17 +1508,17 @@ fn test_gui_preview_player_bar_lrc_sync_quality_pref_and_zero_hz_on_pause() {
     let reached_playing = pump_until(
         &mut app,
         |a| a.player_bar.snapshot.status == PlaybackStatus::Playing,
-        Duration::from_secs(5),
+        Duration::from_secs(10),
     );
     assert!(reached_playing, "Preview player should enter Playing state");
     // Drain any leftover queued events before inspecting steady-state repaint hint.
-    let _ = app.pump_events();
+    while app.pump_events() > 0 {}
     assert!(app.has_active_async_work());
     assert_eq!(app.next_repaint_hint(), Some(Duration::from_millis(150)));
 
-    // Seek moves active synchronized LRC line accurately.
-    app.seek_preview(1_500);
-    let _ = app.pump_events();
+    // Seek moves active synchronized LRC line accurately with plenty of headroom before next line.
+    app.seek_preview(13_000);
+    while app.pump_events() > 0 {}
     let active_line = app.player_bar.active_lrc_line().expect("active lrc line");
     assert_eq!(active_line.0, 1);
     assert_eq!(active_line.1.text, "Second lyric");
@@ -1537,7 +1538,7 @@ fn test_gui_preview_player_bar_lrc_sync_quality_pref_and_zero_hz_on_pause() {
 
     // Pausing preview immediately drops GUI back to strict 0 Hz idle repaint.
     app.toggle_preview_pause();
-    let _ = app.pump_events();
+    while app.pump_events() > 0 {}
     assert_eq!(app.player_bar.snapshot.status, PlaybackStatus::Paused);
     assert!(!app.has_active_async_work());
     assert_eq!(app.next_repaint_hint(), None);

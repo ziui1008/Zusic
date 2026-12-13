@@ -3639,7 +3639,8 @@ mod tests {
             }
         }
 
-        let wav_bytes = make_valid_pcm_wav_bytes(8000, 2000);
+        // Use a 30-second PCM WAV so slow CI VMs never finish playback mid-assertion.
+        let wav_bytes = make_valid_pcm_wav_bytes(8000, 30_000);
         let wav_clone = wav_bytes.clone();
         let transport = Arc::new(MockTransport::new(move |req| {
             if req.url.contains("expired.wav") {
@@ -3704,7 +3705,7 @@ mod tests {
 
         svc.start_preview_play(song).unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             if svc.playback_snapshot().status == PlaybackStatus::Playing {
                 break;
@@ -3716,10 +3717,10 @@ mod tests {
         assert_eq!(playing.status, PlaybackStatus::Playing);
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert!(playing.can_seek);
-        assert!(playing.duration_ms.unwrap_or(0) >= 1900);
+        assert!(playing.duration_ms.unwrap_or(0) >= 29_500);
 
-        let sought = svc.preview_seek(900);
-        assert_eq!(sought.position_ms, 900);
+        let sought = svc.preview_seek(5_000);
+        assert_eq!(sought.position_ms, 5_000);
 
         let paused = svc.preview_pause();
         assert_eq!(paused.status, PlaybackStatus::Paused);
@@ -3742,7 +3743,7 @@ mod tests {
             ..Default::default()
         };
         svc.start_preview_file(local_song, local_wav).unwrap();
-        let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline2 {
             let snap = svc.playback_snapshot();
             if snap.status == PlaybackStatus::Playing
@@ -3807,7 +3808,7 @@ mod tests {
         };
         svc.start_preview_play(hls_song).unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             if svc.playback_snapshot().status == PlaybackStatus::Error {
                 break;
