@@ -2833,3 +2833,179 @@ async fn test_phase_b_hls_aes256_odd_iv_and_weak_etag_resume_retry() {
     );
     mgr.shutdown_and_wait(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v075_download_filename_template_and_conflict_policies() {
+    use zusic_core::FilenameConflictPolicy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let make_track = |bytes: &'static [u8]| SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        song_name: Some("晴天".to_string()),
+        singers: Some("周杰伦".to_string()),
+        album: Some("叶惠美".to_string()),
+        ext: Some("mp3".to_string()),
+        identifier: Some("186016".to_string()),
+        downloaded_contents: Some(bytes.to_vec()),
+        ..SongInfo::default()
+    };
+
+    // 1. Custom template `{artist}/{title} - {album}` + Skip conflict policy
+    let cfg_skip = AppConfig {
+        work_dir: tmp.path().to_string_lossy().into_owned(),
+        organize_by_source_and_query: false,
+        auto_supplement_tags: false,
+        download_filename_template: "{artist}/{title} - {album}".to_string(),
+        filename_conflict_policy: FilenameConflictPolicy::Skip,
+        ..AppConfig::default()
+    };
+    let transport = Arc::new(MockTransport::from_responses(vec![]));
+    let client = Arc::new(HttpClient::with_transport(cfg_skip.clone(), transport));
+    let mgr = DownloadManager::new(cfg_skip, Arc::new(EventBus::new()), client);
+
+    let t1 = mgr
+        .enqueue(&[make_track(b"ORIGINAL_AUDIO_DATA")], "")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&t1.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000
+        )
+        .await
+    );
+    let p1 = PathBuf::from(mgr.get_task(&t1.task_id).unwrap().output_path.unwrap());
+    assert!(p1.ends_with(Path::new("周杰伦").join("晴天 - 叶惠美.mp3")));
+    assert_eq!(std::fs::read(&p1).unwrap(), b"ORIGINAL_AUDIO_DATA");
+
+    // Second enqueue with Skip policy preserves original bytes immediately
+    let t2 = mgr
+        .enqueue(&[make_track(b"NEW_DATA_SHOULD_BE_SKIPPED")], "")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(t2.status, TaskStatus::Completed);
+    assert!(t2.warning_message.as_deref().unwrap_or("").contains("跳过"));
+    assert_eq!(std::fs::read(&p1).unwrap(), b"ORIGINAL_AUDIO_DATA");
+
+    // 2. Switch to Overwrite policy -> replaces file safely with new bytes
+    let mut cfg_overwrite = mgr.config();
+    cfg_overwrite.filename_conflict_policy = FilenameConflictPolicy::Overwrite;
+    mgr.update_config(cfg_overwrite);
+    let t3 = mgr
+        .enqueue(&[make_track(b"OVERWRITTEN_BYTES")], "")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&t3.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000
+        )
+        .await
+    );
+    assert_eq!(std::fs::read(&p1).unwrap(), b"OVERWRITTEN_BYTES");
+
+    // 3. Switch to Rename policy -> creates `晴天 - 叶惠美 (1).mp3`
+    let mut cfg_rename = mgr.config();
+    cfg_rename.filename_conflict_policy = FilenameConflictPolicy::Rename;
+    mgr.update_config(cfg_rename);
+    let t4 = mgr
+        .enqueue(&[make_track(b"RENAMED_COPY")], "")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&t4.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000
+        )
+        .await
+    );
+    let p4 = PathBuf::from(mgr.get_task(&t4.task_id).unwrap().output_path.unwrap());
+    assert!(p4.ends_with(Path::new("周杰伦").join("晴天 - 叶惠美 (1).mp3")));
+    assert_eq!(std::fs::read(&p4).unwrap(), b"RENAMED_COPY");
+    assert_eq!(std::fs::read(&p1).unwrap(), b"OVERWRITTEN_BYTES");
+
+    mgr.shutdown_and_wait(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v080_hls_fallback_extension_and_mp4_webp_cover_transcode() {
+    // 1. HLS fallback without FFmpeg writes real `.ts` extension instead of `.m3u8`
+    let tmp = tempfile::tempdir().unwrap();
+    let m3u8_body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let seg_bytes = b"\x47FAKE_TS_PACKET_BYTES".to_vec();
+    let transport = Arc::new(MockTransport::from_responses(vec![
+        Ok(TransportResponse::from_bytes(
+            200,
+            "https://hls.test/track.m3u8",
+            BTreeMap::new(),
+            m3u8_body.as_bytes().to_vec(),
+        )),
+        Ok(TransportResponse::from_bytes(
+            200,
+            "https://hls.test/seg0.ts",
+            BTreeMap::new(),
+            seg_bytes.clone(),
+        )),
+    ]));
+    let cfg = AppConfig {
+        work_dir: tmp.path().to_string_lossy().into_owned(),
+        organize_by_source_and_query: false,
+        auto_supplement_tags: false,
+        ..AppConfig::default()
+    };
+    let client = Arc::new(HttpClient::with_transport(cfg.clone(), transport));
+    let hls = Arc::new(HlsDownloader::new(Arc::clone(&client), tmp.path()).with_ffmpeg_path(None));
+    let mgr = DownloadManager::new(cfg, Arc::new(EventBus::new()), client).with_hls_downloader(hls);
+
+    let song = SongInfo {
+        source: Some("MiguMusicClient".to_string()),
+        song_name: Some("HlsFallback".to_string()),
+        singers: Some("Tester".to_string()),
+        ext: Some("m3u8".to_string()),
+        protocol: "HLS".to_string(),
+        identifier: Some("hls1".to_string()),
+        download_url: Some("https://hls.test/track.m3u8".to_string()),
+        ..SongInfo::default()
+    };
+    let task = mgr.enqueue(&[song], "").unwrap().pop().unwrap();
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&task.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000
+        )
+        .await
+    );
+    let done = mgr.get_task(&task.task_id).unwrap();
+    let out_path = PathBuf::from(done.output_path.unwrap());
+    assert_eq!(
+        out_path.extension().and_then(|e| e.to_str()),
+        Some("ts"),
+        "HLS fallback without FFmpeg must save real `.ts` extension rather than `.m3u8`"
+    );
+    assert_eq!(std::fs::read(&out_path).unwrap(), seg_bytes);
+    mgr.shutdown_and_wait(true).await;
+
+    // 2. Verify valid WebP bytes can be transcoded to PNG cleanly for MP4 `covr` embedding
+    let mut webp_buf = std::io::Cursor::new(Vec::new());
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 64, 128, 255]));
+    img.write_to(&mut webp_buf, image::ImageFormat::WebP)
+        .unwrap();
+    let decoded = image::load_from_memory(webp_buf.get_ref()).unwrap();
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    decoded
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .unwrap();
+    assert!(png_buf.get_ref().starts_with(b"\x89PNG\r\n\x1a\n"));
+}

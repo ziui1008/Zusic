@@ -46,6 +46,10 @@ pub enum PlaylistTabAction {
         songs: Vec<SongInfo>,
         clear_selection: bool,
     },
+    SaveAsLocalPlaylist {
+        name: String,
+        songs: Vec<SongInfo>,
+    },
     TasksEnqueued(Vec<DownloadTask>),
     Status(String),
 }
@@ -621,6 +625,32 @@ impl PlaylistTab {
                     .color(t.text_primary),
             );
             ui.add_space(10.0);
+
+            if !self.tracks.is_empty()
+                && ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("收藏为本地歌单")
+                                .size(12.0)
+                                .color(t.text_primary),
+                        )
+                        .fill(t.input_bg)
+                        .corner_radius(CornerRadius::same(14)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("将当前解析结果保存为本地歌单，支持导出 JSON/M3U/.lxmc")
+                    .clicked()
+            {
+                let pl_name = if self.playlist_name.trim().is_empty() {
+                    "解析歌单".to_string()
+                } else {
+                    self.playlist_name.clone()
+                };
+                action = PlaylistTabAction::SaveAsLocalPlaylist {
+                    name: pl_name,
+                    songs: self.tracks.clone(),
+                };
+            }
 
             if !visible_indices.is_empty()
                 && ui

@@ -939,6 +939,7 @@ fn test_v070_session_sanitized_persistence_and_legacy_config_compat() {
             pos_y: Some(820.0),
             width: Some(680.0),
             height: Some(130.0),
+            ..Default::default()
         },
     };
     session.save(Some(&sess_path)).unwrap();
@@ -971,4 +972,83 @@ fn test_v070_session_sanitized_persistence_and_legacy_config_compat() {
     assert_eq!(legacy_cfg.preview_cache_max_mb, 512);
     assert!(legacy_cfg.auto_switch_source_on_fail);
     assert!(legacy_cfg.auto_skip_on_play_error);
+    assert_eq!(legacy_cfg.download_filename_template, "{title} - {artist}");
+    assert_eq!(
+        legacy_cfg.filename_conflict_policy,
+        FilenameConflictPolicy::Rename
+    );
+    assert!(legacy_cfg.show_bilingual_lyrics);
+}
+
+#[test]
+fn test_v075_bilingual_lrc_and_playlist_interchange_json_m3u_lxmc() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    // 1. Bilingual LRC matching from separate original + translation tracks
+    let orig = "[00:01.00]Hello world\n[00:05.50]Good night\n";
+    let trans = "[00:01.05]你好世界\n[00:05.45]晚安\n";
+    let bilingual = parse_bilingual_lrc(orig, Some(trans));
+    assert_eq!(bilingual.len(), 2);
+    assert!(has_bilingual_translations(&bilingual));
+    assert_eq!(bilingual[0].translation.as_deref(), Some("你好世界"));
+    assert_eq!(bilingual[1].translation.as_deref(), Some("晚安"));
+
+    // 2. Auto-fold merged bilingual LRC with identical timestamps
+    let merged = "[00:01.00]Hello\n[00:01.00]你好\n[00:04.00]World\n[00:04.00]世界\n";
+    let folded = parse_bilingual_lrc(merged, None);
+    assert_eq!(folded.len(), 2);
+    assert_eq!(folded[0].text, "Hello");
+    assert_eq!(folded[0].translation.as_deref(), Some("你好"));
+    assert_eq!(folded[1].translation.as_deref(), Some("世界"));
+
+    // 3. Playlist interchange: JSON, M3U, plain .lxmc, and zlib-compressed .lxmc
+    let song = SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        identifier: Some("186016".to_string()),
+        song_name: Some("晴天".to_string()),
+        singers: Some("周杰伦".to_string()),
+        album: Some("叶惠美".to_string()),
+        duration_s: Some(269),
+        ext: Some("flac".to_string()),
+        ..Default::default()
+    };
+    let mut store = LocalPlaylistStore::new();
+    let pl = store
+        .create_playlist_with_tracks("我的华语精选", &[song], 100.0)
+        .unwrap();
+
+    // JSON round-trip
+    let json_bytes = export_playlist_bytes(&pl, PlaylistExportFormat::Json).unwrap();
+    let imp_json = import_playlist_bytes("华语.json", &json_bytes, 200.0).unwrap();
+    assert_eq!(imp_json.name, "我的华语精选");
+    assert_eq!(imp_json.tracks.len(), 1);
+    assert_eq!(imp_json.tracks[0].identifier, "186016");
+
+    // M3U round-trip
+    let m3u_bytes = export_playlist_bytes(&pl, PlaylistExportFormat::M3u).unwrap();
+    let imp_m3u = import_playlist_bytes("华语.m3u8", &m3u_bytes, 200.0).unwrap();
+    assert_eq!(imp_m3u.name, "我的华语精选");
+    assert_eq!(imp_m3u.tracks.len(), 1);
+    assert_eq!(imp_m3u.tracks[0].source, "NeteaseMusicClient");
+    assert_eq!(imp_m3u.tracks[0].song_name, "晴天");
+    assert_eq!(imp_m3u.tracks[0].singers, "周杰伦");
+
+    // Plain .lxmc round-trip
+    let lxmc_bytes = export_playlist_bytes(&pl, PlaylistExportFormat::Lxmc).unwrap();
+    let imp_lxmc = import_playlist_bytes("lx.lxmc", &lxmc_bytes, 200.0).unwrap();
+    assert_eq!(imp_lxmc.name, "我的华语精选");
+    assert_eq!(imp_lxmc.tracks.len(), 1);
+    assert_eq!(imp_lxmc.tracks[0].source, "NeteaseMusicClient");
+    assert_eq!(imp_lxmc.tracks[0].identifier, "186016");
+    assert_eq!(imp_lxmc.tracks[0].album, "叶惠美");
+
+    // Zlib-compressed .lxmc import
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&lxmc_bytes).unwrap();
+    let compressed = enc.finish().unwrap();
+    let imp_zlib = import_playlist_bytes("compressed.lxmc", &compressed, 200.0).unwrap();
+    assert_eq!(imp_zlib.tracks.len(), 1);
+    assert_eq!(imp_zlib.tracks[0].song_name, "晴天");
 }

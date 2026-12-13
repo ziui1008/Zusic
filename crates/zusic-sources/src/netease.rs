@@ -657,11 +657,17 @@ impl NeteaseAdapter {
             let lrc_txt = clean_lrc(
                 json_as_string(safe_extract_from_dict(&lrc_json, &["data", "lrc"])).as_deref(),
             );
+            let trans_txt = clean_lrc(
+                json_as_string(safe_extract_from_dict(&lrc_json, &["data", "trans"])).as_deref(),
+            );
             if let Some(obj) = song_info.raw_data.as_object_mut() {
                 obj.insert("lyric".to_string(), lrc_json);
             }
             if !lrc_txt.is_empty() && lrc_txt != "NULL" {
                 song_info.lyric = Some(lrc_txt);
+            }
+            if !trans_txt.is_empty() && trans_txt != "NULL" {
+                song_info.lyric_translation = Some(trans_txt);
             }
         }
         Ok(song_info)
@@ -789,11 +795,17 @@ impl NeteaseAdapter {
             let lrc_txt = clean_lrc(
                 json_as_string(safe_extract_from_dict(&lrc_json, &["data", "lrc"])).as_deref(),
             );
+            let trans_txt = clean_lrc(
+                json_as_string(safe_extract_from_dict(&lrc_json, &["data", "trans"])).as_deref(),
+            );
             if let Some(obj) = song_info.raw_data.as_object_mut() {
                 obj.insert("lyric".to_string(), lrc_json);
             }
             if !lrc_txt.is_empty() && lrc_txt != "NULL" {
                 song_info.lyric = Some(lrc_txt);
+            }
+            if !trans_txt.is_empty() && trans_txt != "NULL" {
+                song_info.lyric_translation = Some(trans_txt);
             }
         }
         Ok(song_info)
@@ -1823,11 +1835,18 @@ impl NeteaseAdapter {
                             json_as_string(safe_extract_from_dict(&lrc_json, &["lrc", "lyric"]))
                                 .as_deref(),
                         );
+                        let trans_txt = clean_lrc(
+                            json_as_string(safe_extract_from_dict(&lrc_json, &["tlyric", "lyric"]))
+                                .as_deref(),
+                        );
                         if let Some(obj) = chosen.raw_data.as_object_mut() {
                             obj.insert("lyric".to_string(), lrc_json);
                         }
                         if !lrc_txt.is_empty() && lrc_txt != "NULL" {
                             chosen.lyric = Some(lrc_txt);
+                        }
+                        if !trans_txt.is_empty() && trans_txt != "NULL" {
+                            chosen.lyric_translation = Some(trans_txt);
                         }
                     }
                     Err(e) if e.code == ErrorCode::Cancelled => return Err(e),

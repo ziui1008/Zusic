@@ -862,7 +862,7 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
     // Simplified Chinese labels check
     assert_eq!(
         ActiveTab::ALL.iter().map(|t| t.title()).collect::<Vec<_>>(),
-        vec!["搜索结果", "歌单解析", "下载管理", "设置"]
+        vec!["搜索结果", "发现榜单", "歌单解析", "下载管理", "设置"]
     );
     assert_eq!(
         zusic_gui::theme::source_display_name_zh("NeteaseMusicClient", "NetEase"),
@@ -942,6 +942,15 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
                 .show(ctx, |ui| match app.active_tab {
                     ActiveTab::Search => {
                         let _ = app.search_tab.ui(ui, &app.service);
+                    }
+                    ActiveTab::Discover => {
+                        let _ = app.discover_tab.ui(
+                            ui,
+                            &app.service,
+                            &app.favorite_keys_cache,
+                            &app.search_tab.downloaded_keys,
+                            Some(&app.player_bar),
+                        );
                     }
                     ActiveTab::Playlist => {
                         let _ = app.playlist_tab.ui(ui, &app.service);

@@ -28,6 +28,7 @@ mime_guess.workspace = true
 fastrand.workspace = true
 sha2.workspace = true
 zip.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 cargo_metadata.workspace = true

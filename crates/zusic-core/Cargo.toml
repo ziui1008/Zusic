@@ -13,6 +13,7 @@ directories.workspace = true
 md-5.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console"] }

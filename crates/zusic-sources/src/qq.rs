@@ -430,11 +430,18 @@ impl QQAdapter {
                         json_as_string(safe_extract_from_dict(&lrc_json, &["data", "lrc"]))
                             .as_deref(),
                     );
+                    let trans_txt = clean_lrc(
+                        json_as_string(safe_extract_from_dict(&lrc_json, &["data", "trans"]))
+                            .as_deref(),
+                    );
                     if let Some(obj) = song_info.raw_data.as_object_mut() {
                         obj.insert("lyric".to_string(), lrc_json);
                     }
                     if !lrc_txt.is_empty() && lrc_txt != "NULL" {
                         song_info.lyric = Some(lrc_txt);
+                    }
+                    if !trans_txt.is_empty() && trans_txt != "NULL" {
+                        song_info.lyric_translation = Some(trans_txt);
                     }
                 }
             }
@@ -1197,6 +1204,10 @@ impl QQAdapter {
                 Ok(lrc_resp) => match lrc_resp.bytes().await {
                     Ok(bytes) => {
                         let lrc_json = resp2json(&bytes);
+                        let trans_txt = json_as_string(lrc_json.get("trans"))
+                            .and_then(|raw_b64| BASE64_STANDARD.decode(raw_b64.trim()).ok())
+                            .map(|decoded| clean_lrc(Some(&String::from_utf8_lossy(&decoded))))
+                            .filter(|s| !s.is_empty() && s != "NULL");
                         if let Some(raw_b64) = json_as_string(lrc_json.get("lyric")) {
                             if let Ok(decoded) = BASE64_STANDARD.decode(raw_b64.trim()) {
                                 let lrc_txt = clean_lrc(Some(&String::from_utf8_lossy(&decoded)));
@@ -1205,6 +1216,9 @@ impl QQAdapter {
                                 }
                                 if !lrc_txt.is_empty() && lrc_txt != "NULL" {
                                     chosen.lyric = Some(lrc_txt);
+                                }
+                                if let Some(t) = trans_txt {
+                                    chosen.lyric_translation = Some(t);
                                 }
                             }
                         }

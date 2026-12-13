@@ -2,18 +2,22 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::{vec2, CornerRadius, RichText, Sense, Stroke};
-use zusic_app::{PreviewCacheStats, ZusicAppService};
+use zusic_app::{
+    launch_verified_self_replace, EndpointHealthSnapshot, PreviewCacheStats, ReleaseUpdateInfo,
+    VerifiedUpdateArtifact, ZusicAppService,
+};
 use zusic_core::{
-    AccentColor, AppConfig, CookieInput, ProxyConfig, QualityPreference, SourceOverrideConfig,
-    ThemeMode,
+    AccentColor, AppConfig, CookieInput, CustomResolverConfig, FilenameConflictPolicy, ProxyConfig,
+    QualityPreference, SourceOverrideConfig, ThemeMode,
 };
 
 use crate::icons::{paint_icon, Icon};
 use crate::theme::{
     accent_color_zh, accent_swatch_color, active_theme, glass_card_frame, glass_toolbar_frame,
-    quality_preference_zh, section_card_frame, source_display_name_zh, theme_mode_zh,
+    micro_badge, quality_preference_zh, section_card_frame, source_display_name_zh, theme_mode_zh,
 };
 
 pub const GLOBAL_OVERRIDE_KEY: &str = "Global";
@@ -32,6 +36,7 @@ pub enum SettingsTabAction {
     OpenCookieHelp,
     OpenEnvDialog,
     ConfigSaved,
+    RequestQuitForUpgrade,
 }
 
 pub fn cookies_to_text(cookies: &CookieInput) -> String {
@@ -124,6 +129,9 @@ pub struct SettingsTab {
     pub strict_limit_search_size_per_page: bool,
     pub auto_supplement_tags: bool,
     pub overwrite_tags: bool,
+    pub download_filename_template: String,
+    pub filename_conflict_policy: FilenameConflictPolicy,
+    pub show_bilingual_lyrics: bool,
     pub auto_check_env_on_startup: bool,
     pub auto_install_missing_deps: bool,
 
@@ -142,6 +150,28 @@ pub struct SettingsTab {
     pub auto_switch_source_on_fail: bool,
     pub auto_skip_on_play_error: bool,
     pub preview_cache_stats: PreviewCacheStats,
+
+    // Audio output device, declarative custom resolvers, endpoint health & Fail-Closed updater (v0.8.0)
+    pub audio_output_device: Option<String>,
+    pub audio_devices_cache: Vec<String>,
+    pub custom_resolvers: Vec<CustomResolverConfig>,
+    pub new_resolver_name: String,
+    pub new_resolver_sources: String,
+    pub new_resolver_method: String,
+    pub new_resolver_url: String,
+    pub new_resolver_url_path: String,
+    pub new_resolver_ext_path: String,
+    pub new_resolver_lyric_path: String,
+    pub resolver_test_message: String,
+    resolver_test_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pub endpoint_health_cache: Vec<EndpointHealthSnapshot>,
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub latest_update_info: Option<ReleaseUpdateInfo>,
+    pub verified_update: Option<VerifiedUpdateArtifact>,
+    pub update_status_message: String,
+    update_check_rx: Option<std::sync::mpsc::Receiver<Result<ReleaseUpdateInfo, String>>>,
+    update_download_rx: Option<std::sync::mpsc::Receiver<Result<VerifiedUpdateArtifact, String>>>,
 
     // Request Overrides editor
     pub ov_enabled: bool,
@@ -184,6 +214,9 @@ impl SettingsTab {
             strict_limit_search_size_per_page: true,
             auto_supplement_tags: true,
             overwrite_tags: false,
+            download_filename_template: "{title} - {artist}".to_string(),
+            filename_conflict_policy: FilenameConflictPolicy::Rename,
+            show_bilingual_lyrics: true,
             auto_check_env_on_startup: true,
             auto_install_missing_deps: true,
             http_proxy: String::new(),
@@ -198,6 +231,26 @@ impl SettingsTab {
             auto_switch_source_on_fail: true,
             auto_skip_on_play_error: true,
             preview_cache_stats: service.preview_cache_stats(),
+            audio_output_device: None,
+            audio_devices_cache: Vec::new(),
+            custom_resolvers: Vec::new(),
+            new_resolver_name: String::new(),
+            new_resolver_sources: String::new(),
+            new_resolver_method: "GET".to_string(),
+            new_resolver_url: String::new(),
+            new_resolver_url_path: "data.url".to_string(),
+            new_resolver_ext_path: String::new(),
+            new_resolver_lyric_path: String::new(),
+            resolver_test_message: String::new(),
+            resolver_test_rx: None,
+            endpoint_health_cache: Vec::new(),
+            update_checking: false,
+            update_downloading: false,
+            latest_update_info: None,
+            verified_update: None,
+            update_status_message: String::new(),
+            update_check_rx: None,
+            update_download_rx: None,
             ov_enabled: true,
             ov_search_size: String::new(),
             ov_threads: String::new(),
@@ -261,6 +314,80 @@ impl SettingsTab {
         self.preview_cache_stats = service.preview_cache_stats();
     }
 
+    pub fn refresh_diagnostics(&mut self, service: &ZusicAppService) {
+        self.preview_cache_stats = service.preview_cache_stats();
+        self.audio_devices_cache = service.list_audio_output_devices();
+        self.endpoint_health_cache = service.endpoint_health_snapshots();
+    }
+
+    pub fn poll_background_tasks(&mut self) {
+        if let Some(ref rx) = self.resolver_test_rx {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.resolver_test_message = msg;
+                    self.resolver_test_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.resolver_test_message = format!("测试失败：{err}");
+                    self.resolver_test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.resolver_test_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(ref rx) = self.update_check_rx {
+            match rx.try_recv() {
+                Ok(Ok(info)) => {
+                    self.update_checking = false;
+                    self.update_check_rx = None;
+                    self.update_status_message = if info.has_update {
+                        format!(
+                            "发现新版本 v{}（当前 v{}）",
+                            info.latest_version, info.current_version
+                        )
+                    } else {
+                        format!("当前已是最新版本（v{}）", info.current_version)
+                    };
+                    self.latest_update_info = Some(info);
+                }
+                Ok(Err(err)) => {
+                    self.update_checking = false;
+                    self.update_check_rx = None;
+                    self.update_status_message = format!("检查更新失败：{err}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_checking = false;
+                    self.update_check_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(ref rx) = self.update_download_rx {
+            match rx.try_recv() {
+                Ok(Ok(artifact)) => {
+                    self.update_downloading = false;
+                    self.update_download_rx = None;
+                    let short_sha: String = artifact.actual_sha256.chars().take(16).collect();
+                    self.update_status_message =
+                        format!("SHA-256 强校验通过（{short_sha}...），可立即替换升级！");
+                    self.verified_update = Some(artifact);
+                }
+                Ok(Err(err)) => {
+                    self.update_downloading = false;
+                    self.update_download_rx = None;
+                    self.update_status_message = err;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_downloading = false;
+                    self.update_download_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     pub fn load_from_config(&mut self, cfg: &AppConfig) {
         self.working_config = cfg.clone();
         self.work_dir = cfg.work_dir.clone();
@@ -280,6 +407,9 @@ impl SettingsTab {
         self.strict_limit_search_size_per_page = cfg.strict_limit_search_size_per_page;
         self.auto_supplement_tags = cfg.auto_supplement_tags;
         self.overwrite_tags = cfg.overwrite_tags;
+        self.download_filename_template = cfg.download_filename_template.clone();
+        self.filename_conflict_policy = cfg.filename_conflict_policy;
+        self.show_bilingual_lyrics = cfg.show_bilingual_lyrics;
         self.auto_check_env_on_startup = cfg.auto_check_env_on_startup;
         self.auto_install_missing_deps = cfg.auto_install_missing_deps;
 
@@ -295,6 +425,8 @@ impl SettingsTab {
         self.preview_cache_max_mb = cfg.preview_cache_max_mb.min(16_384);
         self.auto_switch_source_on_fail = cfg.auto_switch_source_on_fail;
         self.auto_skip_on_play_error = cfg.auto_skip_on_play_error;
+        self.audio_output_device = cfg.audio_output_device.clone();
+        self.custom_resolvers = cfg.custom_resolvers.clone();
 
         let target = self.current_override_key.clone();
         if target != GLOBAL_OVERRIDE_KEY && !self.available_sources.contains(&target) {
@@ -571,6 +703,13 @@ impl SettingsTab {
         };
         new_cfg.auto_supplement_tags = self.auto_supplement_tags;
         new_cfg.overwrite_tags = self.overwrite_tags;
+        new_cfg.download_filename_template = if self.download_filename_template.trim().is_empty() {
+            "{title} - {artist}".to_string()
+        } else {
+            self.download_filename_template.trim().to_string()
+        };
+        new_cfg.filename_conflict_policy = self.filename_conflict_policy;
+        new_cfg.show_bilingual_lyrics = self.show_bilingual_lyrics;
         new_cfg.auto_check_env_on_startup = self.auto_check_env_on_startup;
         new_cfg.auto_install_missing_deps = self.auto_install_missing_deps;
         new_cfg.proxy = ProxyConfig {
@@ -587,6 +726,8 @@ impl SettingsTab {
         new_cfg.preview_cache_max_mb = self.preview_cache_max_mb.min(16_384);
         new_cfg.auto_switch_source_on_fail = self.auto_switch_source_on_fail;
         new_cfg.auto_skip_on_play_error = self.auto_skip_on_play_error;
+        new_cfg.audio_output_device = self.audio_output_device.clone();
+        new_cfg.custom_resolvers = self.custom_resolvers.clone();
 
         // Sync enabled_sources with SourceOverrideConfig.enabled flags
         let mut enabled_list = new_cfg.enabled_sources.clone();
@@ -629,6 +770,7 @@ impl SettingsTab {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, service: &ZusicAppService) -> SettingsTabAction {
         self.poll_folder_picker();
+        self.poll_background_tasks();
         let mut action = SettingsTabAction::None;
         let is_global = self.current_override_key == GLOBAL_OVERRIDE_KEY;
 
@@ -851,6 +993,49 @@ impl SettingsTab {
                             );
                             ui.checkbox(&mut self.overwrite_tags, "覆盖已有标签");
                         });
+
+                        ui.horizontal(|ui| {
+                            ui.label("下载命名模板：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.download_filename_template)
+                                    .hint_text("{title} - {artist}")
+                                    .desired_width(180.0),
+                            )
+                            .on_hover_text(
+                                "支持占位符：{title} 歌名、{artist} 歌手、{album} 专辑、{source} 音源、{id} 曲目ID，支持 / 子目录",
+                            );
+                            for preset in [
+                                "{title} - {artist}",
+                                "{artist} - {title}",
+                                "{title} - {id}",
+                            ] {
+                                if ui.small_button(preset).clicked() {
+                                    self.download_filename_template = preset.to_string();
+                                }
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            let policy_zh = |p: FilenameConflictPolicy| match p {
+                                FilenameConflictPolicy::Rename => "自动重命名 (1)",
+                                FilenameConflictPolicy::Skip => "跳过已存在文件",
+                                FilenameConflictPolicy::Overwrite => "覆盖原文件",
+                            };
+                            ui.label("同名冲突策略：");
+                            egui::ComboBox::from_id_salt("settings_filename_conflict_policy")
+                                .selected_text(policy_zh(self.filename_conflict_policy))
+                                .show_ui(ui, |ui| {
+                                    for p in FilenameConflictPolicy::ALL {
+                                        ui.selectable_value(
+                                            &mut self.filename_conflict_policy,
+                                            p,
+                                            policy_zh(p),
+                                        );
+                                    }
+                                });
+                            ui.add_space(10.0);
+                            ui.checkbox(&mut self.show_bilingual_lyrics, "默认显示双语翻译歌词");
+                        });
                     });
 
                     // Right: Network, Proxy & TLS
@@ -1001,6 +1186,408 @@ impl SettingsTab {
                             }
                         }
                     });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label("音频输出设备：");
+                        let current_dev_label = self
+                            .audio_output_device
+                            .as_deref()
+                            .unwrap_or("系统默认输出设备");
+                        let mut changed_dev = false;
+                        egui::ComboBox::from_id_salt("settings_audio_output_device")
+                            .selected_text(current_dev_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.audio_output_device.is_none(),
+                                        "系统默认输出设备",
+                                    )
+                                    .clicked()
+                                {
+                                    self.audio_output_device = None;
+                                    changed_dev = true;
+                                }
+                                for dev in &self.audio_devices_cache {
+                                    let selected =
+                                        self.audio_output_device.as_deref() == Some(dev.as_str());
+                                    if ui.selectable_label(selected, dev).clicked() {
+                                        self.audio_output_device = Some(dev.clone());
+                                        changed_dev = true;
+                                    }
+                                }
+                            });
+                        if changed_dev
+                            && service
+                                .set_audio_output_device(self.audio_output_device.clone(), true)
+                                .is_ok()
+                        {
+                            self.working_config.audio_output_device =
+                                self.audio_output_device.clone();
+                            self.validation_message = format!(
+                                "已切换音频输出设备：{}（下一次播放即时生效）",
+                                self.audio_output_device
+                                    .as_deref()
+                                    .unwrap_or("系统默认输出设备")
+                            );
+                            self.validation_kind = ValidationKind::Success;
+                            action = SettingsTabAction::ConfigSaved;
+                        }
+                        if ui.button("刷新设备列表").clicked() {
+                            self.audio_devices_cache = service.list_audio_output_devices();
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Phase 3: Declarative Custom Resolvers & Endpoint Health Panel
+                section_card_frame().show(ui, |ui| {
+                    let t = active_theme();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("自定义解析源与端点健康面板")
+                                .size(14.5)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("JSON 模板映射直链 · 实时延迟/成功率监控与熔断重置")
+                                .size(12.0)
+                                .color(t.text_muted),
+                        );
+                    });
+                    ui.add_space(8.0);
+
+                    // 1) Configured declarative custom resolvers
+                    let mut remove_idx: Option<usize> = None;
+                    let mut test_resolver: Option<CustomResolverConfig> = None;
+                    for (idx, cr) in self.custom_resolvers.iter_mut().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.checkbox(&mut cr.enabled, "");
+                            ui.label(RichText::new(&cr.name).strong().color(t.text_primary));
+                            micro_badge(ui, &cr.method, t.accent, t.accent_soft);
+                            ui.label(
+                                RichText::new(format!("{}  ->  {}", cr.url_template, cr.url_json_path))
+                                    .size(11.5)
+                                    .color(t.text_secondary),
+                            );
+                            if ui.small_button("测试").clicked() {
+                                test_resolver = Some(cr.clone());
+                            }
+                            if ui.small_button("删除").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(idx) = remove_idx {
+                        self.custom_resolvers.remove(idx);
+                        self.validation_message =
+                            "已移除自定义解析源，点击「保存设置」即可生效。".to_string();
+                        self.validation_kind = ValidationKind::Muted;
+                    }
+                    if let Some(cr) = test_resolver {
+                        self.resolver_test_message = format!("正在测试「{}」...", cr.name);
+                        let ctx_c = ui.ctx().clone();
+                        self.resolver_test_rx = Some(service.start_test_custom_resolver(
+                            cr,
+                            Some(Arc::new(move || ctx_c.request_repaint())),
+                        ));
+                    }
+
+                    // Add new declarative resolver form
+                    ui.collapsing("添加声明式自定义解析源 (JSON 模板)", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("名称：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_resolver_name)
+                                    .hint_text("例如：自建解析站")
+                                    .desired_width(140.0),
+                            );
+                            ui.label("方法：");
+                            egui::ComboBox::from_id_salt("new_custom_resolver_method")
+                                .selected_text(&self.new_resolver_method)
+                                .width(72.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.new_resolver_method,
+                                        "GET".to_string(),
+                                        "GET",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.new_resolver_method,
+                                        "POST".to_string(),
+                                        "POST",
+                                    );
+                                });
+                            ui.label("适用音源（逗号分隔，留空=全部）：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_resolver_sources)
+                                    .hint_text("wy,tx,kw")
+                                    .desired_width(120.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("URL 模板：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_resolver_url)
+                                    .hint_text("https://api.example.com/song?src={source_short}&id={id}&q={quality}")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("直链 JSON 路径：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_resolver_url_path)
+                                    .hint_text("data.url")
+                                    .desired_width(120.0),
+                            );
+                            ui.label("格式路径(可选)：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_resolver_ext_path)
+                                    .hint_text("data.type")
+                                    .desired_width(100.0),
+                            );
+                            ui.label("歌词路径(可选)：");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_resolver_lyric_path)
+                                    .hint_text("data.lrc")
+                                    .desired_width(100.0),
+                            );
+                            if ui.button("添加").clicked() {
+                                let name = self.new_resolver_name.trim().to_string();
+                                let url = self.new_resolver_url.trim().to_string();
+                                if name.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+                                    self.resolver_test_message =
+                                        "请填写名称以及以 http(s):// 开头的 URL 模板。".to_string();
+                                } else {
+                                    let targets: Vec<String> = self
+                                        .new_resolver_sources
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .collect();
+                                    self.custom_resolvers.push(CustomResolverConfig {
+                                        name,
+                                        enabled: true,
+                                        target_sources: targets,
+                                        method: self.new_resolver_method.clone(),
+                                        url_template: url,
+                                        url_json_path: if self.new_resolver_url_path.trim().is_empty() {
+                                            "data.url".to_string()
+                                        } else {
+                                            self.new_resolver_url_path.trim().to_string()
+                                        },
+                                        ext_json_path: (!self.new_resolver_ext_path.trim().is_empty())
+                                            .then(|| self.new_resolver_ext_path.trim().to_string()),
+                                        lyric_json_path: (!self.new_resolver_lyric_path.trim().is_empty())
+                                            .then(|| self.new_resolver_lyric_path.trim().to_string()),
+                                        ..Default::default()
+                                    });
+                                    self.new_resolver_name.clear();
+                                    self.new_resolver_url.clear();
+                                    self.resolver_test_message =
+                                        "已添加到自定义解析源列表，点击「保存设置」即可持久化生效。"
+                                            .to_string();
+                                }
+                            }
+                        });
+                    });
+
+                    if !self.resolver_test_message.is_empty() {
+                        ui.label(
+                            RichText::new(&self.resolver_test_message)
+                                .size(11.5)
+                                .color(t.accent),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // 2) Live EndpointHealthTracker table + manual circuit reset
+                    ui.horizontal(|ui| {
+                        ui.strong("端点实时健康监控");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("重置全部熔断").clicked() {
+                                service.reset_endpoint_health(None);
+                                self.endpoint_health_cache = service.endpoint_health_snapshots();
+                            }
+                            if ui.small_button("刷新指标").clicked() {
+                                self.endpoint_health_cache = service.endpoint_health_snapshots();
+                            }
+                        });
+                    });
+
+                    if self.endpoint_health_cache.is_empty() {
+                        ui.label(
+                            RichText::new("暂无已记录的第三方解析端点调用（搜索/试听后点击「刷新指标」可查看实时延迟与成功率）。")
+                                .size(11.5)
+                                .color(t.text_muted),
+                        );
+                    } else {
+                        let mut reset_ep: Option<String> = None;
+                        for ep in &self.endpoint_health_cache {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new(&ep.endpoint)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(t.text_primary),
+                                );
+                                if ep.circuit_open {
+                                    micro_badge(
+                                        ui,
+                                        &format!("熔断冷却 {}s", ep.remaining_cooldown_secs),
+                                        t.danger,
+                                        t.danger_soft,
+                                    );
+                                } else if ep.probe_in_flight {
+                                    micro_badge(ui, "半开探测", t.warning, t.warning_soft);
+                                } else {
+                                    micro_badge(ui, "健康", t.success, t.success_soft);
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "成功率 {:.0}% ({}/{}) · 平均 {}ms",
+                                        ep.success_rate_pct(),
+                                        ep.success_count,
+                                        ep.total_requests,
+                                        ep.avg_latency_ms
+                                    ))
+                                    .size(11.5)
+                                    .color(t.text_secondary),
+                                );
+                                if ep.circuit_open && ui.small_button("重置熔断").clicked() {
+                                    reset_ep = Some(ep.endpoint.clone());
+                                }
+                            });
+                        }
+                        if let Some(ep_key) = reset_ep {
+                            service.reset_endpoint_health(Some(&ep_key));
+                            self.endpoint_health_cache = service.endpoint_health_snapshots();
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // Phase 3: Fail-Closed In-App Update Check Card
+                section_card_frame().show(ui, |ui| {
+                    let t = active_theme();
+                    let cur_ver = env!("CARGO_PKG_VERSION");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(
+                            RichText::new(format!("应用更新（当前 v{cur_ver}）"))
+                                .size(14.0)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("Fail-Closed · 强校验 GitHub SHA256SUMS.txt 后替换")
+                                .size(11.5)
+                                .color(t.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.update_checking && !self.update_downloading,
+                                    egui::Button::new(if self.update_checking {
+                                        "检查中..."
+                                    } else {
+                                        "检查更新"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                self.update_checking = true;
+                                self.update_status_message =
+                                    "正在查询 GitHub Latest Release...".to_string();
+                                let ctx_c = ui.ctx().clone();
+                                self.update_check_rx = Some(service.start_check_update(
+                                    cur_ver.to_string(),
+                                    Some(Arc::new(move || ctx_c.request_repaint())),
+                                ));
+                            }
+                        });
+                    });
+
+                    if !self.update_status_message.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&self.update_status_message)
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                    }
+
+                    if let Some(info) = self.latest_update_info.clone() {
+                        if info.has_update {
+                            ui.add_space(6.0);
+                            if !info.release_notes.is_empty() {
+                                let preview: String =
+                                    info.release_notes.chars().take(240).collect();
+                                ui.label(
+                                    RichText::new(preview).size(11.5).color(t.text_muted),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                let has_sum = info.checksums_url.is_some();
+                                let dl_label = if self.update_downloading {
+                                    "下载并校验 SHA-256 中..."
+                                } else {
+                                    "校验下载新版 (Fail-Closed)"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.update_downloading && has_sum,
+                                        egui::Button::new(
+                                            RichText::new(dl_label).color(t.accent_text),
+                                        )
+                                        .fill(t.accent),
+                                    )
+                                    .on_hover_text(if has_sum {
+                                        "下载并强制校验 SHA256SUMS.txt 哈希"
+                                    } else {
+                                        "该 Release 缺少 SHA256SUMS.txt，Fail-Closed 已禁止自动下载"
+                                    })
+                                    .clicked()
+                                {
+                                    self.update_downloading = true;
+                                    self.verified_update = None;
+                                    self.update_status_message =
+                                        "正在拉取 SHA256SUMS.txt 并校验安装包...".to_string();
+                                    let ctx_c = ui.ctx().clone();
+                                    self.update_download_rx =
+                                        Some(service.start_download_verified_update(
+                                            info.clone(),
+                                            Some(Arc::new(move || ctx_c.request_repaint())),
+                                        ));
+                                }
+
+                                if let Some(ref verified) = self.verified_update {
+                                    if ui.button("立即退出并替换升级").clicked() {
+                                        match launch_verified_self_replace(&verified.file_path) {
+                                            Ok(_) => {
+                                                action = SettingsTabAction::RequestQuitForUpgrade;
+                                            }
+                                            Err(err) => {
+                                                self.update_status_message = err;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
                 });
 
                 ui.add_space(8.0);

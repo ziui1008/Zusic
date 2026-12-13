@@ -102,6 +102,119 @@ impl fmt::Display for TaskStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum FilenameConflictPolicy {
+    #[default]
+    Rename,
+    Skip,
+    Overwrite,
+}
+
+impl FilenameConflictPolicy {
+    pub const ALL: [FilenameConflictPolicy; 3] = [Self::Rename, Self::Skip, Self::Overwrite];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::Skip => "skip",
+            Self::Overwrite => "overwrite",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartKind {
+    Soaring,
+    Hot,
+    NewSongs,
+}
+
+impl ChartKind {
+    pub const ALL: [ChartKind; 3] = [Self::Soaring, Self::Hot, Self::NewSongs];
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Soaring => "soaring",
+            Self::Hot => "hot",
+            Self::NewSongs => "new_songs",
+        }
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Soaring => "飙升榜",
+            Self::Hot => "热歌榜",
+            Self::NewSongs => "新歌榜",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartDescriptor {
+    pub source: String,
+    pub kind: ChartKind,
+    pub chart_id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchSuggestion {
+    pub text: String,
+    pub source: String,
+}
+
+/// Declarative JSON-template custom resolver endpoint (Phase 3 / v0.8.0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomResolverConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Target source IDs (e.g. `["NeteaseMusicClient", "QQMusicClient"]`); empty = all sources.
+    pub target_sources: Vec<String>,
+    /// HTTP method (`GET` or `POST`).
+    pub method: String,
+    /// URL template supporting `{source}`, `{source_short}`, `{id}`, `{title}`, `{artist}`, `{quality}`.
+    pub url_template: String,
+    /// Optional JSON/text body template for POST requests.
+    pub body_template: Option<String>,
+    /// Optional extra headers.
+    pub headers: BTreeMap<String, String>,
+    /// Dot-separated JSON path to audio URL (e.g. `"data.url"` or `"url"`).
+    pub url_json_path: String,
+    /// Optional dot-separated JSON path to extension (e.g. `"data.type"`).
+    pub ext_json_path: Option<String>,
+    /// Optional dot-separated JSON path to bitrate (kbps).
+    pub bitrate_json_path: Option<String>,
+    /// Optional dot-separated JSON path to LRC lyrics.
+    pub lyric_json_path: Option<String>,
+    /// Request timeout in seconds.
+    pub timeout_s: f64,
+}
+
+impl Default for CustomResolverConfig {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().simple().to_string(),
+            name: "自定义解析源".to_string(),
+            enabled: true,
+            target_sources: Vec::new(),
+            method: "GET".to_string(),
+            url_template: String::new(),
+            body_template: None,
+            headers: BTreeMap::new(),
+            url_json_path: "data.url".to_string(),
+            ext_json_path: None,
+            bitrate_json_path: None,
+            lyric_json_path: None,
+            timeout_s: 8.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum QualityPreference {
     #[default]
     LosslessFirst,
@@ -421,6 +534,7 @@ pub struct SongInfo {
     pub samplerate: Option<u32>,
     pub channels: Option<u8>,
     pub lyric: Option<String>,
+    pub lyric_translation: Option<String>,
     pub cover_url: Option<String>,
     pub episodes: Option<Vec<SongInfo>>,
     pub download_url: Option<String>,
@@ -459,6 +573,7 @@ impl Default for SongInfo {
             samplerate: None,
             channels: None,
             lyric: None,
+            lyric_translation: None,
             cover_url: None,
             episodes: None,
             download_url: None,

@@ -12,7 +12,27 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, Sink, Source};
+
+/// Enumerate available system audio output device names (sorted & deduplicated).
+pub fn list_audio_output_devices() -> Vec<String> {
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for dev in devices {
+        if let Ok(name) = dev.name() {
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() && !names.iter().any(|n| n == &trimmed) {
+                names.push(trimmed);
+            }
+        }
+    }
+    names.sort();
+    names
+}
 use zusic_core::{
     now_epoch_seconds, AppEvent, EventBus, PlaybackSnapshot, PlaybackStatus, SongInfo,
 };
@@ -231,6 +251,7 @@ enum PlayerCommand {
         volume: f32,
         muted: bool,
     },
+    SetOutputDevice,
     Shutdown,
 }
 
@@ -246,6 +267,7 @@ struct SharedState {
     generation: u64,
     mock_clock: Option<MockClockState>,
     position_anchor: Option<(Instant, u64)>,
+    preferred_output_device: Option<String>,
 }
 
 struct WorkerSlot {
@@ -272,6 +294,7 @@ impl AudioPlayer {
                 generation: 0,
                 mock_clock: None,
                 position_anchor: None,
+                preferred_output_device: None,
             })),
             spectrum: new_shared_spectrum(),
             worker: Mutex::new(None),
@@ -291,6 +314,7 @@ impl AudioPlayer {
                 generation: 0,
                 mock_clock: None,
                 position_anchor: None,
+                preferred_output_device: None,
             })),
             spectrum: new_shared_spectrum(),
             worker: Mutex::new(None),
@@ -693,6 +717,27 @@ impl AudioPlayer {
         snap
     }
 
+    pub fn set_output_device(&self, device_name: Option<String>) {
+        let cleaned = device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.preferred_output_device == cleaned {
+                return;
+            }
+            guard.preferred_output_device = cleaned.clone();
+        }
+        if !self.mock_mode {
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.as_ref() {
+                let _ = slot.tx.send(PlayerCommand::SetOutputDevice);
+            }
+        }
+    }
+
     pub fn shutdown(&self) {
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -772,12 +817,36 @@ fn effective_volume(volume: f32, muted: bool) -> f32 {
     }
 }
 
+fn try_open_preferred_output_stream(
+    preferred_device: Option<&str>,
+) -> Result<(OutputStream, rodio::OutputStreamHandle), String> {
+    if let Some(target_name) = preferred_device.map(str::trim).filter(|s| !s.is_empty()) {
+        let host = rodio::cpal::default_host();
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                if dev.name().ok().as_deref().map(str::trim) == Some(target_name) {
+                    match OutputStream::try_from_device(&dev) {
+                        Ok(pair) => return Ok(pair),
+                        Err(err) => {
+                            tracing::warn!(
+                                "Failed to open selected audio output device `{target_name}` ({err}); falling back to default"
+                            );
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    OutputStream::try_default().map_err(|err| format!("未检测到可用音频输出设备: {err}"))
+}
+
 fn acquire_sink_with_recovery(
     output_stream: &mut Option<(OutputStream, rodio::OutputStreamHandle)>,
+    preferred_device: Option<&str>,
 ) -> Result<Sink, String> {
     if output_stream.is_none() {
-        let pair = OutputStream::try_default()
-            .map_err(|err| format!("未检测到可用音频输出设备: {err}"))?;
+        let pair = try_open_preferred_output_stream(preferred_device)?;
         *output_stream = Some(pair);
     }
     if let Some((_, handle)) = output_stream.as_ref() {
@@ -787,7 +856,7 @@ fn acquire_sink_with_recovery(
     }
     // Recover transparently from WASAPI default-device switch / headphone unplug / sleep-resume.
     *output_stream = None;
-    let pair = OutputStream::try_default()
+    let pair = try_open_preferred_output_stream(preferred_device)
         .map_err(|err| format!("音频输出设备切换后重新初始化失败: {err}"))?;
     let sink = Sink::try_new(&pair.1).map_err(|err| format!("音频播放器初始化失败: {err}"))?;
     *output_stream = Some(pair);
@@ -911,6 +980,14 @@ fn audio_worker_loop(
                         sink.set_volume(effective_volume(volume, muted));
                     }
                 }
+                PlayerCommand::SetOutputDevice => {
+                    // Drop cached WASAPI stream so the next playback immediately opens the newly selected device.
+                    if let Some(sink) = active_sink.take() {
+                        sink.stop();
+                    }
+                    clear_shared_spectrum(&spectrum);
+                    drop(output_stream.take());
+                }
                 PlayerCommand::Play {
                     generation,
                     song,
@@ -944,7 +1021,17 @@ fn audio_worker_loop(
                         .total_duration()
                         .map(|d| d.as_millis() as u64)
                         .or(fallback_duration_ms);
-                    let sink = match acquire_sink_with_recovery(&mut output_stream) {
+                    let preferred_dev = {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .preferred_output_device
+                            .clone()
+                    };
+                    let sink = match acquire_sink_with_recovery(
+                        &mut output_stream,
+                        preferred_dev.as_deref(),
+                    ) {
                         Ok(s) => s,
                         Err(msg) => {
                             publish_worker_error(&shared, &event_bus, generation, msg);
@@ -1034,7 +1121,17 @@ fn audio_worker_loop(
                         .total_duration()
                         .map(|d| d.as_millis() as u64)
                         .or(fallback_duration_ms);
-                    let sink = match acquire_sink_with_recovery(&mut output_stream) {
+                    let preferred_dev = {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .preferred_output_device
+                            .clone()
+                    };
+                    let sink = match acquire_sink_with_recovery(
+                        &mut output_stream,
+                        preferred_dev.as_deref(),
+                    ) {
                         Ok(s) => s,
                         Err(msg) => {
                             publish_worker_error(&shared, &event_bus, generation, msg);

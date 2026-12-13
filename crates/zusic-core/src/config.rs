@@ -138,6 +138,17 @@ pub fn default_preview_cache_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cache").join("preview"))
 }
 
+pub fn default_qimei_cache_path() -> PathBuf {
+    BaseDirs::new()
+        .map(|b| {
+            b.data_local_dir()
+                .join("zusic")
+                .join("cache")
+                .join("qq_qimei.json")
+        })
+        .unwrap_or_else(|| PathBuf::from("cache").join("qq_qimei.json"))
+}
+
 pub fn default_log_dir() -> PathBuf {
     BaseDirs::new()
         .map(|b| b.data_local_dir().join("zusic").join("Logs"))
@@ -230,6 +241,10 @@ pub fn default_preview_cache_max_mb() -> u64 {
     512
 }
 
+pub fn default_download_filename_template() -> String {
+    "{title} - {artist}".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -275,6 +290,16 @@ pub struct AppConfig {
     pub auto_switch_source_on_fail: bool,
     #[serde(default = "default_true")]
     pub auto_skip_on_play_error: bool,
+    #[serde(default = "default_download_filename_template")]
+    pub download_filename_template: String,
+    #[serde(default)]
+    pub filename_conflict_policy: crate::models::FilenameConflictPolicy,
+    #[serde(default = "default_true")]
+    pub show_bilingual_lyrics: bool,
+    #[serde(default)]
+    pub audio_output_device: Option<String>,
+    #[serde(default)]
+    pub custom_resolvers: Vec<crate::models::CustomResolverConfig>,
     pub auto_check_env_on_startup: bool,
     pub auto_install_missing_deps: bool,
     pub proxy: ProxyConfig,
@@ -316,6 +341,11 @@ impl Default for AppConfig {
             preview_cache_max_mb: default_preview_cache_max_mb(),
             auto_switch_source_on_fail: true,
             auto_skip_on_play_error: true,
+            download_filename_template: default_download_filename_template(),
+            filename_conflict_policy: crate::models::FilenameConflictPolicy::Rename,
+            show_bilingual_lyrics: true,
+            audio_output_device: None,
+            custom_resolvers: Vec::new(),
             auto_check_env_on_startup: true,
             auto_install_missing_deps: true,
             proxy: ProxyConfig::default(),
@@ -346,6 +376,21 @@ impl AppConfig {
         }
         self.source_search_timeout_s = self.source_search_timeout_s.clamp(2.0, 120.0);
         self.preview_cache_max_mb = self.preview_cache_max_mb.min(16_384);
+        if self.download_filename_template.trim().is_empty() {
+            self.download_filename_template = default_download_filename_template();
+        }
+        self.audio_output_device = self
+            .audio_output_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        for cr in &mut self.custom_resolvers {
+            if !cr.timeout_s.is_finite() || cr.timeout_s <= 0.0 {
+                cr.timeout_s = 8.0;
+            }
+            cr.timeout_s = cr.timeout_s.clamp(1.0, 60.0);
+        }
         self
     }
 

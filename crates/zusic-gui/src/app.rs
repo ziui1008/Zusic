@@ -10,7 +10,7 @@ use zusic_app::{SourceMetadata, ZusicAppService, MAINSTREAM_FIVE_IDS};
 use zusic_core::{
     default_enabled_sources, song_history_key, AccentColor, AppConfig, AppError, AppEvent,
     DownloadTask, EnvironmentReport, LocalPlaylist, PlaybackSnapshot, PlaybackStatus,
-    QualityPreference, SearchRequest, SongInfo, ThemeMode,
+    QualityPreference, SearchRequest, SearchSuggestion, SongInfo, ThemeMode,
 };
 
 use crate::desktop_lyrics::{DesktopLyricsAction, DesktopLyricsState};
@@ -22,6 +22,7 @@ use crate::dialogs::{
     CookieHelpDialog, EnvCheckDialog, EnvCheckDialogAction, EnvInstallViewState,
     EpisodePickerDialog, TrackDetailDialog,
 };
+use crate::discover_tab::{DiscoverTab, DiscoverTabAction};
 use crate::downloads_tab::DownloadsTab;
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::local_playlists_tab::{LocalPlaylistTab, LocalPlaylistTabAction};
@@ -43,6 +44,7 @@ pub const MAX_EVENTS_PER_PUMP: usize = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Search,
+    Discover,
     Playlist,
     Downloads,
     Settings,
@@ -52,14 +54,16 @@ impl ActiveTab {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Search => "搜索结果",
+            Self::Discover => "发现榜单",
             Self::Playlist => "歌单解析",
             Self::Downloads => "下载管理",
             Self::Settings => "设置",
         }
     }
 
-    pub const ALL: [ActiveTab; 4] = [
+    pub const ALL: [ActiveTab; 5] = [
         ActiveTab::Search,
+        ActiveTab::Discover,
         ActiveTab::Playlist,
         ActiveTab::Downloads,
         ActiveTab::Settings,
@@ -216,9 +220,22 @@ pub struct GuiApp {
     // Tabs
     pub active_tab: ActiveTab,
     pub search_tab: SearchTab,
+    pub discover_tab: DiscoverTab,
     pub playlist_tab: PlaylistTab,
     pub downloads_tab: DownloadsTab,
     pub settings_tab: SettingsTab,
+
+    // Live search suggestions (debounced 260ms)
+    pub search_suggestions: Vec<SearchSuggestion>,
+    pub suggest_popup_open: bool,
+    suggest_anchor_rect: Option<Rect>,
+    suggest_pending_query: Option<String>,
+    suggest_debounce_deadline: Option<Instant>,
+    suggest_rx: Option<std::sync::mpsc::Receiver<(String, Vec<SearchSuggestion>)>>,
+
+    // Non-blocking playlist import/export native file dialogs
+    playlist_import_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    playlist_export_rx: Option<std::sync::mpsc::Receiver<(String, Option<std::path::PathBuf>)>>,
 
     // Modal dialogs
     pub pending_download: Option<PendingDownloadRequest>,
@@ -302,8 +319,17 @@ impl GuiApp {
             new_playlist_name: String::new(),
             active_tab: ActiveTab::Search,
             search_tab: SearchTab::new(),
+            discover_tab: DiscoverTab::new(),
             playlist_tab: PlaylistTab::new(),
             downloads_tab: DownloadsTab::new(),
+            search_suggestions: Vec::new(),
+            suggest_popup_open: false,
+            suggest_anchor_rect: None,
+            suggest_pending_query: None,
+            suggest_debounce_deadline: None,
+            suggest_rx: None,
+            playlist_import_rx: None,
+            playlist_export_rx: None,
             pending_download: None,
             episode_picker: None,
             track_detail: None,
@@ -323,6 +349,7 @@ impl GuiApp {
         app.refresh_download_history_cache();
         app.refresh_local_playlists_cache();
         let saved_session = app.service.load_session();
+        app.player_bar.show_bilingual_lyrics = cfg.show_bilingual_lyrics;
         app.player_bar
             .restore_from_session(&saved_session, &app.service);
         app.desktop_lyrics = DesktopLyricsState::from_session(&saved_session.desktop_lyrics);
@@ -1402,6 +1429,7 @@ impl GuiApp {
         if ctrl_a && !wants_text && !has_modal && !self.player_bar.lyrics_panel_open {
             match self.active_tab {
                 ActiveTab::Search => self.search_tab.select_all(),
+                ActiveTab::Discover => {}
                 ActiveTab::Playlist => self.playlist_tab.select_all(),
                 ActiveTab::Downloads => self.downloads_tab.select_all(),
                 ActiveTab::Settings => {}
@@ -1430,6 +1458,8 @@ impl GuiApp {
                 self.player_bar.queue_popup_open = false;
             } else if self.source_picker_open {
                 self.source_picker_open = false;
+            } else if self.suggest_popup_open {
+                self.suggest_popup_open = false;
             } else if self.player_bar.lyrics_panel_open {
                 self.player_bar.lyrics_panel_open = false;
             } else if self.active_search_id.is_some() {
@@ -1554,6 +1584,7 @@ impl GuiApp {
 
     fn on_config_saved(&mut self, ctx: Option<&egui::Context>, new_cfg: &AppConfig) {
         self.quality_preference = new_cfg.quality_preference;
+        self.player_bar.show_bilingual_lyrics = new_cfg.show_bilingual_lyrics;
         if self.theme_mode != new_cfg.theme_mode || self.accent_color != new_cfg.accent_color {
             self.theme_mode = new_cfg.theme_mode;
             self.accent_color = new_cfg.accent_color;
@@ -2000,6 +2031,9 @@ impl eframe::App for GuiApp {
 
         self.search_tab.poll_decoded_covers(ctx);
         self.settings_tab.poll_folder_picker();
+        self.discover_tab.poll_pending();
+        self.poll_search_suggestions(ctx);
+        self.poll_playlist_file_dialogs();
 
         if self.withdraw_mode {
             self.withdraw_frames_rendered = self.withdraw_frames_rendered.saturating_add(1);
@@ -2175,6 +2209,7 @@ impl eframe::App for GuiApp {
                         && self.active_tab == tab;
                     let icon = match tab {
                         ActiveTab::Search => Icon::Search,
+                        ActiveTab::Discover => Icon::MusicNote,
                         ActiveTab::Playlist => Icon::Playlist,
                         ActiveTab::Downloads => Icon::Download,
                         ActiveTab::Settings => Icon::Settings,
@@ -2203,7 +2238,9 @@ impl eframe::App for GuiApp {
                         self.active_local_playlist_id = None;
                         self.active_tab = tab;
                         if tab == ActiveTab::Settings {
-                            self.settings_tab.refresh_preview_cache_stats(&self.service);
+                            self.settings_tab.refresh_diagnostics(&self.service);
+                        } else if tab == ActiveTab::Discover {
+                            self.discover_tab.trigger_load(ctx, &self.service, false);
                         }
                         if changed {
                             self.motion.trigger_tab_fade();
@@ -2231,6 +2268,18 @@ impl eframe::App for GuiApp {
                             self.new_playlist_dialog_open = true;
                             self.new_playlist_opened_this_frame = true;
                             self.new_playlist_name.clear();
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::Folder,
+                            20.0,
+                            11.0,
+                            false,
+                            "导入本地歌单 (JSON / M3U / .lxmc)",
+                        )
+                        .clicked()
+                        {
+                            self.open_import_playlist_dialog(ctx);
                         }
                     });
                 });
@@ -2498,6 +2547,7 @@ impl eframe::App for GuiApp {
                                         .hint_text("搜索歌曲、歌手、专辑，或粘贴歌单链接 (Ctrl+F)")
                                         .desired_width(edit_w),
                                 );
+                                self.suggest_anchor_rect = Some(resp.rect);
                                 if self.focus_keyword_next_frame {
                                     resp.request_focus();
                                     self.focus_keyword_next_frame = false;
@@ -2508,11 +2558,16 @@ impl eframe::App for GuiApp {
                                         .is_some()
                                     {
                                         let _ = self.inspect_pasted_text(&typed);
+                                        self.suggest_popup_open = false;
+                                        self.suggest_pending_query = None;
+                                    } else {
+                                        self.schedule_search_suggestions(&typed);
                                     }
                                 }
                                 if resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
+                                    self.suggest_popup_open = false;
                                     self.player_bar.lyrics_panel_open = false;
                                     self.trigger_search();
                                 }
@@ -2782,6 +2837,16 @@ impl eframe::App for GuiApp {
                                     }
                                 }
                             }
+                            ActiveTab::Discover => {
+                                let act = self.discover_tab.ui(
+                                    &mut content_ui,
+                                    &self.service,
+                                    &self.favorite_keys_cache,
+                                    &self.search_tab.downloaded_keys,
+                                    Some(&self.player_bar),
+                                );
+                                self.handle_discover_tab_action(act);
+                            }
                             ActiveTab::Playlist => {
                                 match self.playlist_tab.ui_full(
                                     &mut content_ui,
@@ -2837,6 +2902,23 @@ impl eframe::App for GuiApp {
                                             clear_selection,
                                         );
                                     }
+                                    PlaylistTabAction::SaveAsLocalPlaylist { name, songs } => {
+                                        if let Some(created) = self
+                                            .service
+                                            .save_tracks_as_local_playlist(&name, &songs)
+                                        {
+                                            self.refresh_local_playlists_cache();
+                                            self.status_text = format!(
+                                                "已收藏歌单「{}」（{} 首）到我的列表",
+                                                created.name,
+                                                created.tracks.len()
+                                            );
+                                        } else {
+                                            self.status_text =
+                                                "保存为本地歌单失败（名称无效或已达歌单上限）"
+                                                    .to_string();
+                                        }
+                                    }
                                     PlaylistTabAction::TasksEnqueued(tasks) => {
                                         self.on_tasks_enqueued(&tasks);
                                     }
@@ -2869,6 +2951,9 @@ impl eframe::App for GuiApp {
                                         let cfg = self.service.config();
                                         self.on_config_saved(Some(ctx), &cfg);
                                     }
+                                    SettingsTabAction::RequestQuitForUpgrade => {
+                                        self.request_force_quit(ctx);
+                                    }
                                 }
                             }
                         }
@@ -2890,7 +2975,8 @@ impl eframe::App for GuiApp {
                 }
             });
         self.handle_player_bar_action(immersive_action);
-        self.handle_local_playlist_action(local_pl_action);
+        self.handle_local_playlist_action(local_pl_action, ctx);
+        self.show_search_suggestions_popover(ctx);
 
         // Download Quality Selection Modal Dialog (opened per download; click outside to dismiss)
         self.show_download_quality_dialog(ctx);
@@ -3111,7 +3197,11 @@ impl GuiApp {
         }
     }
 
-    fn handle_local_playlist_action(&mut self, action: LocalPlaylistTabAction) {
+    fn handle_local_playlist_action(
+        &mut self,
+        action: LocalPlaylistTabAction,
+        ctx: &egui::Context,
+    ) {
         match action {
             LocalPlaylistTabAction::None => {}
             LocalPlaylistTabAction::PlayFromQueue { queue, song } => {
@@ -3169,8 +3259,259 @@ impl GuiApp {
                     self.status_text = "已删除本地歌单".to_string();
                 }
             }
+            LocalPlaylistTabAction::ImportPlaylist => {
+                self.open_import_playlist_dialog(ctx);
+            }
+            LocalPlaylistTabAction::ExportPlaylist {
+                playlist_id,
+                playlist_name,
+            } => {
+                self.open_export_playlist_dialog(ctx, playlist_id, playlist_name);
+            }
             LocalPlaylistTabAction::Status(msg) => {
                 self.status_text = msg;
+            }
+        }
+    }
+
+    fn handle_discover_tab_action(&mut self, action: DiscoverTabAction) {
+        match action {
+            DiscoverTabAction::None => {}
+            DiscoverTabAction::PlayFromQueue { queue, song } => {
+                self.start_preview_from_queue(queue, song);
+            }
+            DiscoverTabAction::PreviewTogglePause => {
+                self.toggle_preview_pause();
+            }
+            DiscoverTabAction::PlayNext(song) => {
+                self.enqueue_play_next(song);
+            }
+            DiscoverTabAction::DownloadSongs { songs, label } => {
+                self.request_download_with_quality_dialog(songs, label, false, false);
+            }
+            DiscoverTabAction::ToggleFavorite(song) => {
+                self.toggle_favorite_song(&song);
+            }
+            DiscoverTabAction::SaveAsLocalPlaylist { name, songs } => {
+                if let Some(created) = self.service.save_tracks_as_local_playlist(&name, &songs) {
+                    self.refresh_local_playlists_cache();
+                    self.status_text = format!(
+                        "已将榜单「{}」（{} 首）收藏为本地歌单",
+                        created.name,
+                        created.tracks.len()
+                    );
+                }
+            }
+            DiscoverTabAction::Status(msg) => {
+                self.status_text = msg;
+            }
+        }
+    }
+
+    fn schedule_search_suggestions(&mut self, raw: &str) {
+        let q = raw.trim().to_string();
+        if q.is_empty() {
+            self.suggest_pending_query = None;
+            self.suggest_debounce_deadline = None;
+            self.search_suggestions.clear();
+            self.suggest_popup_open = false;
+            return;
+        }
+        self.suggest_pending_query = Some(q);
+        self.suggest_debounce_deadline = Some(Instant::now() + Duration::from_millis(260));
+    }
+
+    fn poll_search_suggestions(&mut self, ctx: &egui::Context) {
+        if let Some(deadline) = self.suggest_debounce_deadline {
+            if Instant::now() >= deadline {
+                self.suggest_debounce_deadline = None;
+                if let Some(q) = self.suggest_pending_query.take() {
+                    let ctx_c = ctx.clone();
+                    self.suggest_rx = Some(self.service.start_fetch_suggestions(
+                        q,
+                        Some(Arc::new(move || ctx_c.request_repaint())),
+                    ));
+                }
+            } else {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                ctx.request_repaint_after(wait);
+            }
+        }
+        if let Some(ref rx) = self.suggest_rx {
+            match rx.try_recv() {
+                Ok((q, list)) => {
+                    if self.keyword.trim() == q.as_str() {
+                        self.search_suggestions = list;
+                        self.suggest_popup_open = !self.search_suggestions.is_empty();
+                    }
+                    self.suggest_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.suggest_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn show_search_suggestions_popover(&mut self, ctx: &egui::Context) {
+        if !self.suggest_popup_open || self.search_suggestions.is_empty() {
+            return;
+        }
+        let Some(anchor) = self.suggest_anchor_rect else {
+            return;
+        };
+        let t = active_theme();
+        let items = self.search_suggestions.clone();
+        let mut chosen_query: Option<String> = None;
+        let pop_pos = pos2(anchor.left() - 24.0, anchor.bottom() + 10.0);
+        let pop_w = (anchor.width() + 56.0).clamp(240.0, 480.0);
+
+        let area_resp = egui::Area::new(egui::Id::new("live_search_suggestions_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pop_pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.divider))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w);
+                        ui.label(RichText::new("实时搜索建议").size(11.0).color(t.text_muted));
+                        ui.add_space(4.0);
+                        for sug in &items {
+                            let src_zh = source_display_name_zh(&sug.source, &sug.source);
+                            let btn = egui::Button::new(
+                                RichText::new(format!("{}   ·   {src_zh}", sug.text))
+                                    .size(12.5)
+                                    .color(t.text_primary),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .min_size(vec2(pop_w - 16.0, 26.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                chosen_query = Some(sug.text.clone());
+                            }
+                        }
+                    });
+            });
+
+        if let Some(q) = chosen_query {
+            self.suggest_popup_open = false;
+            self.keyword = q;
+            self.player_bar.lyrics_panel_open = false;
+            self.trigger_search();
+            return;
+        }
+
+        let clicked_outside = ctx.input(|i| {
+            if !i.pointer.any_pressed() {
+                return false;
+            }
+            let pos = i
+                .pointer
+                .press_origin()
+                .or_else(|| i.pointer.interact_pos());
+            pos.is_some_and(|p| {
+                !area_resp.response.rect.contains(p) && !anchor.expand(24.0).contains(p)
+            })
+        });
+        if clicked_outside {
+            self.suggest_popup_open = false;
+        }
+    }
+
+    pub fn open_import_playlist_dialog(&mut self, ctx: &egui::Context) {
+        if self.playlist_import_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_c = ctx.clone();
+        self.playlist_import_rx = Some(rx);
+        std::thread::spawn(move || {
+            let chosen = rfd::FileDialog::new()
+                .set_title("导入歌单 (JSON / M3U / LX Music .lxmc)")
+                .add_filter("歌单文件", &["json", "m3u", "m3u8", "lxmc"])
+                .pick_file();
+            let _ = tx.send(chosen);
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn open_export_playlist_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        playlist_id: String,
+        playlist_name: String,
+    ) {
+        if self.playlist_export_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx_c = ctx.clone();
+        self.playlist_export_rx = Some(rx);
+        std::thread::spawn(move || {
+            let default_file = format!(
+                "{}.json",
+                zusic_core::sanitize_filename_windows(&playlist_name, "_", None)
+            );
+            let chosen = rfd::FileDialog::new()
+                .set_title("导出歌单 (按扩展名自动选择 JSON / M3U / .lxmc)")
+                .set_file_name(&default_file)
+                .add_filter("Zusic 歌单 JSON", &["json"])
+                .add_filter("M3U8 歌单", &["m3u8", "m3u"])
+                .add_filter("LX Music 歌单 (.lxmc)", &["lxmc"])
+                .save_file();
+            let _ = tx.send((playlist_id, chosen));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn poll_playlist_file_dialogs(&mut self) {
+        if let Some(ref rx) = self.playlist_import_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.playlist_import_rx = None;
+                    match self.service.import_local_playlist_from_path(&path) {
+                        Ok(pl) => {
+                            self.refresh_local_playlists_cache();
+                            self.active_local_playlist_id = Some(pl.id.clone());
+                            self.player_bar.lyrics_panel_open = false;
+                            self.status_text =
+                                format!("已导入歌单「{}」（{} 首）", pl.name, pl.tracks.len());
+                        }
+                        Err(err) => {
+                            self.status_text = format!("导入歌单失败：{err}");
+                        }
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.playlist_import_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(ref rx) = self.playlist_export_rx {
+            match rx.try_recv() {
+                Ok((pid, Some(path))) => {
+                    self.playlist_export_rx = None;
+                    match self.service.export_local_playlist_to_path(&pid, &path) {
+                        Ok(cnt) => {
+                            self.status_text = format!("已导出 {cnt} 首曲目至 {}", path.display());
+                        }
+                        Err(err) => {
+                            self.status_text = format!("导出歌单失败：{err}");
+                        }
+                    }
+                }
+                Ok((_, None)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.playlist_export_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }

@@ -292,9 +292,80 @@ struct QimeiCacheEntry {
 }
 
 static QIMEI_CACHE: OnceLock<Mutex<Vec<(usize, QimeiCacheEntry)>>> = OnceLock::new();
+static QIMEI_DISK_PATH_OVERRIDE: OnceLock<Mutex<Option<std::path::PathBuf>>> = OnceLock::new();
+
+const QIMEI_DISK_TTL_SECS: f64 = 7.0 * 24.0 * 3600.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedQimei {
+    q16: String,
+    q36: String,
+    saved_at: f64,
+}
 
 fn qimei_cache() -> &'static Mutex<Vec<(usize, QimeiCacheEntry)>> {
     QIMEI_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn qimei_disk_path() -> Option<std::path::PathBuf> {
+    let guard = QIMEI_DISK_PATH_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ref p) = *guard {
+        return Some(p.clone());
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        Some(zusic_core::default_qimei_cache_path())
+    }
+}
+
+fn load_persisted_qimei() -> Option<QimeiResult> {
+    let path = qimei_disk_path()?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let entry: PersistedQimei = serde_json::from_str(&raw).ok()?;
+    let now = zusic_core::now_epoch_seconds();
+    if entry.q36.trim().is_empty()
+        || entry.q36 == DEFAULT_Q36
+        || now - entry.saved_at > QIMEI_DISK_TTL_SECS
+        || entry.saved_at > now + 3600.0
+    {
+        return None;
+    }
+    Some(QimeiResult {
+        q16: entry.q16,
+        q36: entry.q36,
+    })
+}
+
+fn save_persisted_qimei(res: &QimeiResult) {
+    if res.q36.trim().is_empty() || res.q36 == DEFAULT_Q36 {
+        return;
+    }
+    let Some(path) = qimei_disk_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let payload = PersistedQimei {
+        q16: res.q16.clone(),
+        q36: res.q36.clone(),
+        saved_at: zusic_core::now_epoch_seconds(),
+    };
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 pub struct QQCryptoUtils;
@@ -305,6 +376,14 @@ impl QQCryptoUtils {
     pub const ENDPOINT: &'static str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
     pub const ENC_ENDPOINT: &'static str = "https://u.y.qq.com/cgi-bin/musics.fcg";
     pub const MUSIC_DOMAIN: &'static str = "https://isure.stream.qqmusic.qq.com/";
+
+    pub fn set_qimei_cache_path(path: Option<std::path::PathBuf>) {
+        let mut guard = QIMEI_DISK_PATH_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = path;
+    }
 
     pub fn clear_qimei_cache() {
         let mut guard = qimei_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -510,6 +589,10 @@ impl QQCryptoUtils {
                     return Ok(cached.clone());
                 }
             }
+            if let Some(disk_res) = load_persisted_qimei() {
+                *cached_guard = Some((disk_res.clone(), None));
+                return Ok(disk_res);
+            }
         }
 
         let ver = version.unwrap_or(Self::VERSION);
@@ -525,7 +608,10 @@ impl QQCryptoUtils {
             match Self::fetch_qimei_inner(client, ver, dev, request_overrides, cancel, eff_timeout)
                 .await
             {
-                Ok(res) => (res, None),
+                Ok(res) => {
+                    save_persisted_qimei(&res);
+                    (res, None)
+                }
                 Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
                 Err(_) => (
                     QimeiResult::default(),

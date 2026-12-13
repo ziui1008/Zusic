@@ -940,13 +940,31 @@ impl TagWriter {
                 Ok(true)
             }
             FileType::Mp4 => {
-                if mime != "image/jpeg" && mime != "image/png" {
-                    tracing::warn!(
-                        "Skipping unsupported MP4 cover MIME `{mime}` for {}",
-                        audio_path.display()
-                    );
-                    return Ok(false);
-                }
+                let (mp4_bytes, mp4_mime) = if mime == "image/jpeg" || mime == "image/png" {
+                    (Cow::Borrowed(cover_bytes), mime_type)
+                } else {
+                    // MP4 `covr` atom strictly accepts JPEG or PNG; transcode WebP/GIF/other to PNG.
+                    match image::load_from_memory(cover_bytes) {
+                        Ok(img) => {
+                            let mut png_buf = std::io::Cursor::new(Vec::new());
+                            if let Err(err) = img.write_to(&mut png_buf, image::ImageFormat::Png) {
+                                tracing::warn!(
+                                    "Failed transcoding `{mime}` cover to PNG for MP4 {}: {err}",
+                                    audio_path.display()
+                                );
+                                return Ok(false);
+                            }
+                            (Cow::Owned(png_buf.into_inner()), MimeType::Png)
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Skipping unsupported MP4 cover MIME `{mime}` for {} (decode failed: {err})",
+                                audio_path.display()
+                            );
+                            return Ok(false);
+                        }
+                    }
+                };
                 let mut ilst = load_or_create_ilst(audio_path)?;
                 if ilst.pictures().is_some_and(|mut it| it.next().is_some()) && !overwrite {
                     return Ok(false);
@@ -956,9 +974,9 @@ impl TagWriter {
                 }
                 let pic = Picture::new_unchecked(
                     PictureType::Other,
-                    Some(mime_type),
+                    Some(mp4_mime),
                     None,
-                    cover_bytes.to_vec(),
+                    mp4_bytes.into_owned(),
                 );
                 ilst.insert_picture(pic);
                 ilst.save_to_path(audio_path, WriteOptions::default())

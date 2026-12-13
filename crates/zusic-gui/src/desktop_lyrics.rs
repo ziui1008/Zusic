@@ -24,6 +24,15 @@ pub enum DesktopLyricsAction {
     ToggleLock,
 }
 
+pub const DESKTOP_LYRICS_COLOR_PRESETS: [(&str, &str); 6] = [
+    ("accent", "跟随主题"),
+    ("pure_white", "纯净白"),
+    ("gold", "流光金"),
+    ("mint", "薄荷青"),
+    ("sky", "晴空蓝"),
+    ("rose", "樱花粉"),
+];
+
 #[derive(Debug, Clone)]
 pub struct DesktopLyricsState {
     pub open: bool,
@@ -31,6 +40,10 @@ pub struct DesktopLyricsState {
     pub font_size: f32,
     pub pos: Option<[f32; 2]>,
     pub size: Option<[f32; 2]>,
+    pub show_translation: bool,
+    pub dual_line: bool,
+    pub opacity: f32,
+    pub color_preset: String,
 }
 
 impl Default for DesktopLyricsState {
@@ -41,6 +54,10 @@ impl Default for DesktopLyricsState {
             font_size: 24.0,
             pos: None,
             size: None,
+            show_translation: true,
+            dual_line: true,
+            opacity: 0.92,
+            color_preset: "accent".to_string(),
         }
     }
 }
@@ -69,12 +86,29 @@ impl DesktopLyricsState {
             }
             _ => None,
         };
+        let opacity = if s.opacity.is_finite() {
+            s.opacity.clamp(0.35, 1.0)
+        } else {
+            0.92
+        };
+        let color_preset = if DESKTOP_LYRICS_COLOR_PRESETS
+            .iter()
+            .any(|(k, _)| *k == s.color_preset.as_str())
+        {
+            s.color_preset.clone()
+        } else {
+            "accent".to_string()
+        };
         Self {
             open: s.open,
             locked: s.open && s.locked,
             font_size,
             pos,
             size,
+            show_translation: s.show_translation,
+            dual_line: s.dual_line,
+            opacity,
+            color_preset,
         }
     }
 
@@ -87,7 +121,43 @@ impl DesktopLyricsState {
             pos_y: self.pos.map(|p| p[1]),
             width: self.size.map(|sz| sz[0]),
             height: self.size.map(|sz| sz[1]),
+            show_translation: self.show_translation,
+            dual_line: self.dual_line,
+            opacity: self.opacity.clamp(0.35, 1.0),
+            color_preset: self.color_preset.clone(),
         }
+    }
+
+    pub fn cycle_color_preset(&mut self) {
+        let idx = DESKTOP_LYRICS_COLOR_PRESETS
+            .iter()
+            .position(|(k, _)| *k == self.color_preset.as_str())
+            .unwrap_or(0);
+        let next = (idx + 1) % DESKTOP_LYRICS_COLOR_PRESETS.len();
+        self.color_preset = DESKTOP_LYRICS_COLOR_PRESETS[next].0.to_string();
+    }
+
+    pub fn cycle_opacity(&mut self) {
+        let steps = [1.0_f32, 0.88, 0.72, 0.55];
+        let next = steps
+            .iter()
+            .copied()
+            .find(|&v| v < self.opacity - 0.03)
+            .unwrap_or(1.0);
+        self.opacity = next;
+    }
+
+    fn resolve_primary_color(&self, theme_accent: Color32) -> Color32 {
+        let base = match self.color_preset.as_str() {
+            "pure_white" => Color32::from_rgb(248, 250, 252),
+            "gold" => Color32::from_rgb(251, 191, 36),
+            "mint" => Color32::from_rgb(52, 211, 153),
+            "sky" => Color32::from_rgb(56, 189, 248),
+            "rose" => Color32::from_rgb(251, 113, 133),
+            _ => theme_accent,
+        };
+        let a = (self.opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a)
     }
     pub fn show(&mut self, ctx: &egui::Context, player: &PlayerBar) -> DesktopLyricsAction {
         if !self.open {
@@ -95,9 +165,10 @@ impl DesktopLyricsState {
         }
 
         let t = active_theme();
-        let active_text = player
-            .active_lrc_line()
-            .map(|(_, l)| l.text.clone())
+        let active_lrc = player.active_lrc_line().map(|(_, l)| l.clone());
+        let active_text = active_lrc
+            .as_ref()
+            .map(|l| l.text.clone())
             .or_else(|| {
                 player.snapshot.song.as_ref().map(|s| {
                     let name = s.song_name.as_deref().unwrap_or("未知歌曲");
@@ -110,13 +181,37 @@ impl DesktopLyricsState {
                 })
             })
             .unwrap_or_else(|| "Zusic 桌面歌词 · 双击任意歌曲开始播放".to_string());
-        let next_text = player
-            .next_lrc_line()
-            .map(|l| l.text.clone())
-            .unwrap_or_default();
+        let active_trans = active_lrc
+            .as_ref()
+            .and_then(|l| l.translation.as_deref())
+            .filter(|tr| !tr.trim().is_empty())
+            .map(str::to_string);
+        let next_text = if !self.dual_line {
+            String::new()
+        } else if self.show_translation {
+            active_trans.unwrap_or_else(|| {
+                player
+                    .next_lrc_line()
+                    .map(|l| l.text.clone())
+                    .unwrap_or_default()
+            })
+        } else {
+            player
+                .next_lrc_line()
+                .map(|l| l.text.clone())
+                .unwrap_or_default()
+        };
         let is_playing = player.is_playing();
         let locked = self.locked;
         let mut font_size = self.font_size;
+        let mut show_translation = self.show_translation;
+        let mut dual_line = self.dual_line;
+        let mut cycle_color = false;
+        let mut cycle_opacity = false;
+        let primary_color = self.resolve_primary_color(t.accent);
+        let secondary_alpha = (self.opacity.clamp(0.35, 1.0) * 215.0).round() as u8;
+        let secondary_color = Color32::from_rgba_unmultiplied(238, 242, 250, secondary_alpha);
+        let opacity_pct = (self.opacity.clamp(0.35, 1.0) * 100.0).round() as u8;
         let mut action = DesktopLyricsAction::None;
 
         let viewport_id = ViewportId::from_hash_of("zusic_desktop_lyrics_viewport");
@@ -197,7 +292,7 @@ impl DesktopLyricsState {
                     if hovered {
                         let bar_rect = egui::Rect::from_center_size(
                             pos2(full_rect.center().x, full_rect.top() + 20.0),
-                            vec2(260.0, 26.0),
+                            vec2(420.0, 26.0),
                         );
                         let mut bar_ui = ui.new_child(
                             egui::UiBuilder::new()
@@ -277,6 +372,66 @@ impl DesktopLyricsState {
                             {
                                 font_size = (font_size + 2.0).min(38.0);
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("译").size(11.0).color(
+                                        if show_translation {
+                                            t.accent
+                                        } else {
+                                            Color32::from_rgb(170, 178, 190)
+                                        },
+                                    ))
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_text("开关双语翻译歌词")
+                                .clicked()
+                            {
+                                show_translation = !show_translation;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(if dual_line { "双" } else { "单" })
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(220, 226, 236)),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_text(if dual_line {
+                                    "当前双行模式（点击切换单行）"
+                                } else {
+                                    "当前单行模式（点击切换双行）"
+                                })
+                                .clicked()
+                            {
+                                dual_line = !dual_line;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("色").size(11.0).color(primary_color),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_text("切换桌面歌词配色")
+                                .clicked()
+                            {
+                                cycle_color = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("{opacity_pct}%"))
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(220, 226, 236)),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_text("调节桌面歌词透明度")
+                                .clicked()
+                            {
+                                cycle_opacity = true;
+                            }
                             if icon_button_colored(
                                 ui,
                                 Icon::Lock,
@@ -320,7 +475,7 @@ impl DesktopLyricsState {
                         pos2(center_x, main_y),
                         &active_text,
                         FontId::proportional(font_size),
-                        t.accent,
+                        primary_color,
                     );
 
                     if !next_text.is_empty() {
@@ -329,13 +484,21 @@ impl DesktopLyricsState {
                             pos2(center_x, main_y + font_size * 1.12),
                             &next_text,
                             FontId::proportional((font_size * 0.66).max(12.0)),
-                            Color32::from_rgba_unmultiplied(238, 242, 250, 215),
+                            secondary_color,
                         );
                     }
                 });
         });
 
         self.font_size = font_size;
+        self.show_translation = show_translation;
+        self.dual_line = dual_line;
+        if cycle_color {
+            self.cycle_color_preset();
+        }
+        if cycle_opacity {
+            self.cycle_opacity();
+        }
         self.pos = observed_pos;
         self.size = observed_size;
         match action {

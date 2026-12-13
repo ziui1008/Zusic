@@ -5,6 +5,7 @@ pub mod cli;
 pub mod desktop_lyrics;
 pub mod desktop_shell;
 pub mod dialogs;
+pub mod discover_tab;
 pub mod downloads_tab;
 pub mod icons;
 pub mod local_playlists_tab;

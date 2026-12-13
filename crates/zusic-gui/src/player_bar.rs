@@ -5,9 +5,9 @@
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
 use zusic_app::ZusicAppService;
 use zusic_core::{
-    active_lrc_index, format_duration_ms, now_epoch_seconds, parse_lrc, song_history_key,
-    LocalTrackEntry, LrcLine, PlaybackSession, PlaybackSnapshot, PlaybackStatus, SongInfo,
-    MAX_SESSION_QUEUE_TRACKS,
+    active_lrc_index, format_duration_ms, has_bilingual_translations, now_epoch_seconds,
+    parse_bilingual_lrc, song_history_key, LocalTrackEntry, LrcLine, PlaybackSession,
+    PlaybackSnapshot, PlaybackStatus, SongInfo, MAX_SESSION_QUEUE_TRACKS,
 };
 
 use crate::desktop_lyrics::DesktopLyricsState;
@@ -91,6 +91,8 @@ pub struct PlayerBar {
     pub parsed_lrc: Vec<LrcLine>,
     cached_song_key: Option<String>,
     cached_lyric_len: usize,
+    cached_trans_len: usize,
+    pub show_bilingual_lyrics: bool,
     pub lyrics_panel_open: bool,
     pub queue_popup_open: bool,
     queue_btn_rect: Option<Rect>,
@@ -121,6 +123,8 @@ impl Default for PlayerBar {
             parsed_lrc: Vec::new(),
             cached_song_key: None,
             cached_lyric_len: 0,
+            cached_trans_len: 0,
+            show_bilingual_lyrics: true,
             lyrics_panel_open: false,
             queue_popup_open: false,
             queue_btn_rect: None,
@@ -379,16 +383,29 @@ impl PlayerBar {
             .and_then(|s| s.lyric.as_deref())
             .map(str::len)
             .unwrap_or(0);
+        let next_trans_len = snapshot
+            .song
+            .as_ref()
+            .and_then(|s| s.lyric_translation.as_deref())
+            .map(str::len)
+            .unwrap_or(0);
 
-        if next_key != self.cached_song_key || next_lyric_len != self.cached_lyric_len {
+        if next_key != self.cached_song_key
+            || next_lyric_len != self.cached_lyric_len
+            || next_trans_len != self.cached_trans_len
+        {
             self.parsed_lrc = snapshot
                 .song
                 .as_ref()
-                .and_then(|s| s.lyric.as_deref())
-                .map(parse_lrc)
+                .and_then(|s| {
+                    s.lyric
+                        .as_deref()
+                        .map(|raw| parse_bilingual_lrc(raw, s.lyric_translation.as_deref()))
+                })
                 .unwrap_or_default();
             self.cached_song_key = next_key;
             self.cached_lyric_len = next_lyric_len;
+            self.cached_trans_len = next_trans_len;
             self.last_scrolled_lrc_idx = None;
             self.lyrics_scroll_initialized = false;
             self.lyrics_offset_ms = 0;
@@ -1493,6 +1510,35 @@ impl PlayerBar {
                     action = PlayerBarAction::Status("已复制歌词到剪贴板".to_string());
                 }
 
+                // Bilingual translation toggle ("译")
+                if has_bilingual_translations(&self.parsed_lrc)
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("译").size(11.5).strong().color(
+                                if self.show_bilingual_lyrics {
+                                    t.accent
+                                } else {
+                                    t.text_secondary
+                                },
+                            ))
+                            .fill(if self.show_bilingual_lyrics {
+                                t.accent_soft
+                            } else {
+                                with_alpha(t.surface, 0.72)
+                            })
+                            .corner_radius(CornerRadius::same(12)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if self.show_bilingual_lyrics {
+                            "隐藏歌词翻译"
+                        } else {
+                            "显示双语翻译歌词"
+                        })
+                        .clicked()
+                {
+                    self.show_bilingual_lyrics = !self.show_bilingual_lyrics;
+                }
+
                 // Font size controls (A+ / A-)
                 if ui
                     .add(
@@ -1804,6 +1850,25 @@ impl PlayerBar {
                     } else {
                         Sense::hover()
                     }));
+                    if self.show_bilingual_lyrics {
+                        if let Some(ref trans) = line.translation {
+                            if !trans.trim().is_empty() {
+                                let tr_color = if is_active {
+                                    with_alpha(t.accent, 0.85)
+                                } else {
+                                    with_alpha(t.text_secondary, 0.72)
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(trans)
+                                            .size((size * 0.76).max(11.5))
+                                            .color(tr_color),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    }
                     if can_seek {
                         label = label
                             .on_hover_cursor(egui::CursorIcon::PointingHand)

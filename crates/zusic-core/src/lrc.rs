@@ -2,11 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A single timestamped lyric line in an LRC document.
+/// A single timestamped lyric line in an LRC document, with optional synchronized translation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LrcLine {
     pub time_ms: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
 }
 
 /// Format milliseconds as `MM:SS` (or `H:MM:SS` when >= 1 hour).
@@ -150,8 +152,93 @@ pub fn parse_lrc(raw: &str) -> Vec<LrcLine> {
     lines.sort_by_key(|(ts, order, _)| (*ts, *order));
     lines
         .into_iter()
-        .map(|(time_ms, _, text)| LrcLine { time_ms, text })
+        .map(|(time_ms, _, text)| LrcLine {
+            time_ms,
+            text,
+            translation: None,
+        })
         .collect()
+}
+
+/// Parse bilingual LRC lyrics from original LRC and an optional synchronized translation LRC.
+///
+/// - When `translation_raw` is provided, matches translated lines to original lines within a
+///   `±200ms` timestamp tolerance.
+/// - When `translation_raw` is absent/empty, also auto-folds adjacent identical-timestamp pairs
+///   inside `original_raw` (standard merged bilingual `.lrc` format) into `text` + `translation`.
+pub fn parse_bilingual_lrc(original_raw: &str, translation_raw: Option<&str>) -> Vec<LrcLine> {
+    let mut base = parse_lrc(original_raw);
+    if base.is_empty() {
+        return base;
+    }
+
+    if let Some(trans_raw) = translation_raw.filter(|s| !s.trim().is_empty()) {
+        let trans_lines = parse_lrc(trans_raw);
+        if !trans_lines.is_empty() {
+            const TOLERANCE_MS: u64 = 200;
+            for line in &mut base {
+                let mut best_idx: Option<usize> = None;
+                let mut best_diff = u64::MAX;
+                for (i, tl) in trans_lines.iter().enumerate() {
+                    let diff = line.time_ms.abs_diff(tl.time_ms);
+                    if diff <= TOLERANCE_MS && diff < best_diff {
+                        best_diff = diff;
+                        best_idx = Some(i);
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    let t = trans_lines[idx].text.trim();
+                    if !t.is_empty() && t != line.text.trim() {
+                        line.translation = Some(t.to_string());
+                    }
+                }
+            }
+            return base;
+        }
+    }
+
+    // Auto-fold merged bilingual LRC where each original line is immediately followed by a
+    // translation line sharing the exact same timestamp.
+    let mut duplicate_pairs = 0usize;
+    let mut i = 0usize;
+    while i + 1 < base.len() {
+        if base[i].time_ms == base[i + 1].time_ms && base[i].text != base[i + 1].text {
+            duplicate_pairs += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if duplicate_pairs >= 2 {
+        let mut folded = Vec::with_capacity(base.len());
+        let mut idx = 0usize;
+        while idx < base.len() {
+            if idx + 1 < base.len()
+                && base[idx].time_ms == base[idx + 1].time_ms
+                && base[idx].text != base[idx + 1].text
+            {
+                let mut primary = base[idx].clone();
+                primary.translation = Some(base[idx + 1].text.clone());
+                folded.push(primary);
+                idx += 2;
+            } else {
+                folded.push(base[idx].clone());
+                idx += 1;
+            }
+        }
+        return folded;
+    }
+
+    base
+}
+
+/// Returns `true` if at least one parsed line carries a non-empty translation.
+pub fn has_bilingual_translations(lines: &[LrcLine]) -> bool {
+    lines.iter().any(|l| {
+        l.translation
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    })
 }
 
 /// Find the active LRC line index for the given playback position in milliseconds.

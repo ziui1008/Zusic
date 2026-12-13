@@ -29,6 +29,7 @@ pub struct CachedPreviewHit {
     pub path: PathBuf,
     pub ext: String,
     pub lyric: Option<String>,
+    pub lyric_translation: Option<String>,
     pub duration_s: Option<u64>,
     pub size_bytes: u64,
 }
@@ -41,6 +42,7 @@ struct CacheEntry {
     size_bytes: u64,
     duration_s: Option<u64>,
     lyric: Option<String>,
+    lyric_translation: Option<String>,
     last_accessed: f64,
 }
 
@@ -139,6 +141,7 @@ impl PreviewAudioCache {
             path: file_path,
             ext: entry.ext.clone(),
             lyric: entry.lyric.clone(),
+            lyric_translation: entry.lyric_translation.clone(),
             duration_s: entry.duration_s,
             size_bytes,
         };
@@ -198,6 +201,10 @@ impl PreviewAudioCache {
                 size_bytes: bytes.len() as u64,
                 duration_s: song.duration_s,
                 lyric: song.lyric.clone().filter(|l| !l.trim().is_empty()),
+                lyric_translation: song
+                    .lyric_translation
+                    .clone()
+                    .filter(|l| !l.trim().is_empty()),
                 last_accessed: now,
             },
         );

@@ -904,33 +904,31 @@ impl HlsDownloader {
         }
 
         self.check_cancelled(cancel)?;
-        atomic_replace_file(merged_path, &destination)
+        let merged_ext = merged_path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+            .filter(|e| e.len() > 1 && e != ".part")
+            .unwrap_or_else(|| target_extension.clone());
+        let fallback_destination = if requested_output_path.is_none() {
+            Self::build_destination_path(None, merged_path, &merged_ext)
+        } else {
+            destination
+        };
+        atomic_replace_file(merged_path, &fallback_destination)
             .await
             .map_err(|e| {
                 AppError::with_cause(
                     ErrorCode::DownloadFailed,
                     format!(
                         "Failed moving merged file to {}: {e}",
-                        destination.display()
+                        fallback_destination.display()
                     ),
                     self.source_id.as_deref(),
                     e,
                 )
             })?;
 
-        let mut dest_suffix = destination
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-            .unwrap_or_else(|| target_extension.clone());
-        if dest_suffix == ".part" {
-            dest_suffix = destination
-                .file_stem()
-                .and_then(|s| Path::new(s).extension())
-                .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-                .unwrap_or(target_extension);
-        }
-
-        Ok((destination, false, dest_suffix))
+        Ok((fallback_destination, false, merged_ext))
     }
 
     pub fn build_ffmpeg_args(input_path: &Path, output_path: &Path) -> Vec<String> {

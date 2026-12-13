@@ -6,6 +6,8 @@ pub mod crypto_kugou;
 pub mod crypto_kuwo;
 pub mod crypto_netease;
 pub mod crypto_qq;
+pub mod custom_resolver;
+pub mod discover;
 pub mod kugou;
 pub mod kuwo;
 pub mod migu;
@@ -27,6 +29,11 @@ pub use crypto_kugou::KugouCryptoUtils;
 pub use crypto_kuwo::KuwoCryptoUtils;
 pub use crypto_netease::{python_json_dumps_ascii, EapiCryptoUtils, WeapiCryptoUtils};
 pub use crypto_qq::{Credential, Device, QQCryptoUtils, QimeiResult, DEFAULT_Q36};
+pub use custom_resolver::{
+    execute_single_custom_resolver, extract_json_path, render_resolver_template,
+    resolve_with_custom_resolvers,
+};
+pub use discover::{builtin_discover_charts, fetch_chart_tracks, fetch_search_suggestions};
 pub use kugou::KugouAdapter;
 pub use kuwo::KuwoAdapter;
 pub use migu::MiguAdapter;

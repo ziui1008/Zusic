@@ -21,6 +21,18 @@ fn default_desktop_lyrics_font_size() -> f32 {
     24.0
 }
 
+fn default_desktop_lyrics_true() -> bool {
+    true
+}
+
+fn default_desktop_lyrics_opacity() -> f32 {
+    0.92
+}
+
+fn default_desktop_lyrics_color_preset() -> String {
+    "accent".to_string()
+}
+
 fn default_volume() -> f32 {
     0.85
 }
@@ -44,6 +56,14 @@ pub struct DesktopLyricsSession {
     pub pos_y: Option<f32>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    #[serde(default = "default_desktop_lyrics_true")]
+    pub show_translation: bool,
+    #[serde(default = "default_desktop_lyrics_true")]
+    pub dual_line: bool,
+    #[serde(default = "default_desktop_lyrics_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_desktop_lyrics_color_preset")]
+    pub color_preset: String,
 }
 
 impl Default for DesktopLyricsSession {
@@ -56,6 +76,10 @@ impl Default for DesktopLyricsSession {
             pos_y: None,
             width: None,
             height: None,
+            show_translation: true,
+            dual_line: true,
+            opacity: default_desktop_lyrics_opacity(),
+            color_preset: default_desktop_lyrics_color_preset(),
         }
     }
 }
@@ -136,6 +160,13 @@ impl PlaybackSession {
             .height
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(88.0, 480.0));
+        if !self.desktop_lyrics.opacity.is_finite() {
+            self.desktop_lyrics.opacity = default_desktop_lyrics_opacity();
+        }
+        self.desktop_lyrics.opacity = self.desktop_lyrics.opacity.clamp(0.35, 1.0);
+        if self.desktop_lyrics.color_preset.trim().is_empty() {
+            self.desktop_lyrics.color_preset = default_desktop_lyrics_color_preset();
+        }
         self
     }
 

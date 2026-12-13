@@ -5,6 +5,19 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-14
+
+### Added
+- **Discover / Official Charts Tab & Live Search Suggestions (`zusic-sources`, `zusic-app`, `zusic-gui`)**: Added official Soaring / Hot / New Songs charts across NetEase Cloud, QQ Music, and Kuwo Music (`discover.rs`, `discover_tab.rs`, 5-minute TTL cache) with one-click play-all and save-to-local-playlist; added 260ms debounced multi-source live search suggestions popover under the top search bar.
+- **Bilingual Lyrics & Desktop Floating Lyrics Customization (`zusic-core`, `zusic-sources`, `zusic-app`, `zusic-gui`)**: Extended `LrcLine` with `translation: Option<String>` and `parse_bilingual_lrc` (aligned dual-track and merged bilingual LRC auto-folding); extracted translated lyrics from NetEase (`tlyric.lyric`) and QQ (`trans`) and cached them in `PreviewAudioCache`; added one-click bilingual toggle (`译`) in both immersive lyrics stage and desktop floating lyrics plus color presets, opacity stepping, and dual/single-line mode persisted in `session.json`.
+- **Playlist Ecosystem Interchange & Custom Download Naming / Conflict Policies (`zusic-core`, `zusic-download`, `zusic-app`, `zusic-gui`)**: Added JSON, UTF-8 M3U/M3U8, and LX Music `.lxmc` (plain JSON + zlib/deflate/gzip) bidirectional playlist import/export, one-click save-as-local-playlist for parsed online playlists, customizable download filename templates (`{title}`, `{artist}`, `{album}`, `{source}`, `{id}`, subdirectory `/`) and `FilenameConflictPolicy` (`Rename` / `Skip` / `Overwrite`).
+- **Declarative Custom Resolvers & Live Endpoint Health Panel (`zusic-net`, `zusic-sources`, `zusic-app`, `zusic-gui`)**: Upgraded `EndpointHealthTracker` with per-endpoint request/success/failure counts, average/latest latency, and single-endpoint reset; added declarative JSON-template custom audio resolvers (`custom_resolver.rs`) with live Settings management, one-click testing, and real-time circuit-breaker health diagnostics.
+- **Fail-Closed In-App Update Checker (`zusic-app`, `zusic-gui`)**: Added GitHub Latest Release checker (`updater.rs`) enforcing mandatory `SHA256SUMS.txt` verification before staging a self-replacing Windows upgrade (rejecting missing checksums or hash mismatches and cleaning up temporary files immediately).
+- **Audio Output Device Selection & QQ QIMEI Disk Persistence (`zusic-sources`, `zusic-app`, `zusic-gui`)**: Added system output device enumeration and hot switching via `rodio::cpal` (with automatic fallback to default device), plus 7-day TTL atomic disk caching for QQ QIMEI (`%LOCALAPPDATA%\zusic\cache\qq_qimei.json`).
+
+### Fixed
+- **HLS Fallback Extension & MP4 WebP Cover Transcoding (`zusic-download`)**: Corrected HLS fallback output extension when FFmpeg remux is unavailable/failed so `.m3u8` tasks save with the actual merged stream extension (e.g. `.ts`/`.aac`); automatically transcoded WebP/GIF covers to PNG before writing MP4 `covr` atoms.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

@@ -14,8 +14,8 @@ use uuid::Uuid;
 use zusic_core::{
     default_work_dir, lexical_absolute, normalize_ext, now_epoch_seconds,
     sanitize_filename_windows, sanitize_filepath_windows, valid_audio_exts, AppConfig, AppError,
-    AppEvent, CookieInput, DownloadTask, ErrorCode, EventBus, RequestOverrides, RequestPhase,
-    SongInfo, TaskStatus,
+    AppEvent, CookieInput, DownloadTask, ErrorCode, EventBus, FilenameConflictPolicy,
+    RequestOverrides, RequestPhase, SongInfo, TaskStatus,
 };
 use zusic_net::{HttpClient, HttpRequestOptions};
 
@@ -113,6 +113,94 @@ fn event_song_snapshot(song: &SongInfo) -> Option<Box<SongInfo>> {
     let mut snap = song.clone();
     snap.downloaded_contents = None;
     Some(Box::new(snap))
+}
+
+enum PathReservation {
+    Invalid,
+    Reserved(String),
+    SkippedExisting(String),
+}
+
+impl PathReservation {
+    fn into_reserved_path(self) -> Option<String> {
+        match self {
+            Self::Reserved(p) | Self::SkippedExisting(p) => Some(p),
+            Self::Invalid => None,
+        }
+    }
+}
+
+fn render_template_components(template: &str, song: &SongInfo) -> (Vec<String>, String) {
+    let raw_name = song.song_name.as_deref().unwrap_or("").trim();
+    let safe_title = SongInfo::sanitize_component(Some(raw_name), "untitled");
+    let safe_artist = SongInfo::sanitize_component(
+        song.singers
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("null")),
+        "",
+    );
+    let safe_album = SongInfo::sanitize_component(
+        song.album
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("null")),
+        "",
+    );
+    let safe_source = SongInfo::sanitize_component(song.source.as_deref(), "");
+    let safe_id = SongInfo::sanitize_component(song.identifier.as_deref(), "");
+
+    let tmpl = if template.trim().is_empty() {
+        "{title} - {artist}"
+    } else {
+        template.trim()
+    };
+
+    let render_seg = |seg: &str| -> String {
+        let mut s = seg.to_string();
+        s = s.replace("{title}", &safe_title);
+        s = s.replace("{song_name}", &safe_title);
+        s = s.replace("{artist}", &safe_artist);
+        s = s.replace("{singers}", &safe_artist);
+        s = s.replace("{album}", &safe_album);
+        s = s.replace("{source}", &safe_source);
+        s = s.replace("{id}", &safe_id);
+        s = s.replace("{identifier}", &safe_id);
+        // Collapse dangling separators when an optional placeholder (e.g. artist/album) was empty.
+        loop {
+            let trimmed = s.trim();
+            let stripped = trimmed
+                .strip_prefix('-')
+                .or_else(|| trimmed.strip_suffix('-'))
+                .or_else(|| trimmed.strip_prefix('_'))
+                .or_else(|| trimmed.strip_suffix('_'));
+            if let Some(next) = stripped {
+                s = next.trim().to_string();
+            } else {
+                s = trimmed.to_string();
+                break;
+            }
+        }
+        let cleaned = sanitize_filename_windows(&s, "_", None);
+        cleaned.trim_matches(|c| c == ' ' || c == '.').to_string()
+    };
+
+    let parts: Vec<&str> = tmpl
+        .split(['/', '\\'])
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        let stem = render_seg(tmpl);
+        return (Vec::new(), if stem.is_empty() { safe_title } else { stem });
+    }
+    let mut subdirs = Vec::new();
+    for dir_part in &parts[..parts.len() - 1] {
+        let rendered = render_seg(dir_part);
+        let safe_dir = SongInfo::sanitize_component(Some(&rendered), "");
+        if !safe_dir.is_empty() && safe_dir != "." && safe_dir != ".." {
+            subdirs.push(safe_dir);
+        }
+    }
+    let stem = render_seg(parts[parts.len() - 1]);
+    (subdirs, if stem.is_empty() { safe_title } else { stem })
 }
 
 impl DownloadManager {
@@ -308,37 +396,71 @@ impl DownloadManager {
         task_id: &str,
         song: &mut SongInfo,
         context_label: &str,
-    ) -> Option<String> {
-        let norm_ext = normalize_ext(song.ext.as_deref())?;
+    ) -> PathReservation {
+        let Some(norm_ext) = normalize_ext(song.ext.as_deref()) else {
+            return PathReservation::Invalid;
+        };
         if !valid_audio_exts().contains(norm_ext.as_str()) {
-            return None;
+            return PathReservation::Invalid;
         }
-        let raw_name = song.song_name.as_deref()?.trim();
+        let Some(raw_name) = song.song_name.as_deref().map(str::trim) else {
+            return PathReservation::Invalid;
+        };
         if raw_name.is_empty()
             || raw_name.eq_ignore_ascii_case("null")
             || raw_name.eq_ignore_ascii_case("none")
         {
-            return None;
+            return PathReservation::Invalid;
         }
 
-        let sanitized_dir =
+        let mut sanitized_dir =
             PathBuf::from(Self::compute_target_dir(&state.config, song, context_label));
-        let safe_name = SongInfo::sanitize_component(Some(raw_name), "untitled");
-        let safe_id = SongInfo::sanitize_component(song.identifier.as_deref(), "");
-        let raw_stem = if safe_id.is_empty() {
-            safe_name
-        } else {
-            format!("{safe_name} - {safe_id}")
-        };
-        let stem = {
-            let cleaned = sanitize_filename_windows(&raw_stem, "_", None);
-            let trimmed = cleaned.trim_matches(|c| c == ' ' || c == '.');
-            if trimmed.is_empty() {
-                "untitled".to_string()
-            } else {
-                trimmed.to_string()
+        let (tmpl_subdirs, stem) =
+            render_template_components(&state.config.download_filename_template, song);
+        for sub in tmpl_subdirs {
+            sanitized_dir = sanitized_dir.join(sub);
+        }
+        sanitized_dir = sanitize_filepath_windows(&sanitized_dir);
+
+        let policy = state.config.filename_conflict_policy;
+
+        // Check base path first for Skip / Overwrite conflict policies.
+        let base_raw = sanitize_filepath_windows(&sanitized_dir.join(format!("{stem}.{norm_ext}")));
+        let base_raw_str = base_raw.to_string_lossy().into_owned();
+        if let Some(base_legal) = SongInfo::legalize_path_length(&base_raw_str, 240, true, false) {
+            let norm_final = Self::normalize_reservation_key(&base_legal);
+            let part_path = format!("{base_legal}.part");
+            let norm_part = Self::normalize_reservation_key(&part_path);
+            let in_flight = state.reserved_paths.contains_key(&norm_final)
+                || state.reserved_paths.contains_key(&norm_part);
+
+            if !in_flight {
+                match policy {
+                    FilenameConflictPolicy::Skip => {
+                        if Path::new(&base_legal)
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() > 0)
+                        {
+                            if let Some(parent) = Path::new(&base_legal).parent() {
+                                song.work_dir = parent.to_string_lossy().into_owned();
+                            }
+                            song.save_path_override = Some(base_legal.clone());
+                            return PathReservation::SkippedExisting(base_legal);
+                        }
+                    }
+                    FilenameConflictPolicy::Overwrite => {
+                        state.reserved_paths.insert(norm_final, task_id.to_string());
+                        state.reserved_paths.insert(norm_part, task_id.to_string());
+                        if let Some(parent) = Path::new(&base_legal).parent() {
+                            song.work_dir = parent.to_string_lossy().into_owned();
+                        }
+                        song.save_path_override = Some(base_legal.clone());
+                        return PathReservation::Reserved(base_legal);
+                    }
+                    FilenameConflictPolicy::Rename => {}
+                }
             }
-        };
+        }
 
         let mut idx = 0usize;
         let mut prev_legalized: Option<String> = None;
@@ -353,10 +475,17 @@ impl DownloadManager {
                 sanitize_filepath_windows(&sanitized_dir.join(format!("{cur_stem}.{norm_ext}")));
             let raw_candidate_str = raw_candidate.to_string_lossy().into_owned();
 
-            let mut legalized =
-                SongInfo::legalize_path_length(&raw_candidate_str, 240, true, false)?;
+            let Some(mut legalized) =
+                SongInfo::legalize_path_length(&raw_candidate_str, 240, true, false)
+            else {
+                return PathReservation::Invalid;
+            };
             if prev_legalized.as_deref() == Some(legalized.as_str()) {
-                legalized = SongInfo::legalize_path_length(&raw_candidate_str, 240, true, true)?;
+                let Some(alt) = SongInfo::legalize_path_length(&raw_candidate_str, 240, true, true)
+                else {
+                    return PathReservation::Invalid;
+                };
+                legalized = alt;
             }
             prev_legalized = Some(legalized.clone());
 
@@ -375,7 +504,7 @@ impl DownloadManager {
                     song.work_dir = parent.to_string_lossy().into_owned();
                 }
                 song.save_path_override = Some(legalized.clone());
-                return Some(legalized);
+                return PathReservation::Reserved(legalized);
             }
 
             idx += 1;
@@ -393,7 +522,7 @@ impl DownloadManager {
                     song.work_dir = parent.to_string_lossy().into_owned();
                 }
                 song.save_path_override = Some(fallback.clone());
-                return Some(fallback);
+                return PathReservation::Reserved(fallback);
             }
         }
     }
@@ -458,12 +587,45 @@ impl DownloadManager {
 
             for mut song in expanded {
                 let task_id = Uuid::new_v4().simple().to_string();
-                let reserved_path = Self::reserve_unique_path_locked(
+                let reservation = Self::reserve_unique_path_locked(
                     &mut state,
                     &task_id,
                     &mut song,
                     context_label,
                 );
+                let reserved_path = match reservation {
+                    PathReservation::SkippedExisting(existing_path) => {
+                        let existing_size = std::fs::metadata(&existing_path)
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let mut task = DownloadTask::new(&task_id, song.clone());
+                        task.status = TaskStatus::Completed;
+                        task.bytes_downloaded = existing_size;
+                        task.total_bytes = existing_size;
+                        task.progress_pct = 100.0;
+                        task.output_path = Some(existing_path.clone());
+                        task.warning_message =
+                            Some("目标文件已存在，已按冲突策略跳过。".to_string());
+                        state.tasks.insert(task_id.clone(), task.clone());
+                        state.task_order.push(task_id.clone());
+                        state
+                            .task_contexts
+                            .insert(task_id.clone(), context_label.to_string());
+                        created_tasks.push(task);
+                        events_to_emit.push(AppEvent::DownloadStateChanged {
+                            timestamp: now_epoch_seconds(),
+                            task_id,
+                            status: TaskStatus::Completed,
+                            output_path: Some(existing_path),
+                            error_message: None,
+                            warning_message: Some("目标文件已存在，已按冲突策略跳过。".to_string()),
+                            song_info: event_song_snapshot(&song),
+                        });
+                        continue;
+                    }
+                    PathReservation::Reserved(p) => Some(p),
+                    PathReservation::Invalid => None,
+                };
                 let has_payload = Self::has_valid_payload(&song);
 
                 if reserved_path.is_none() || !has_payload {
@@ -669,7 +831,8 @@ impl DownloadManager {
                     .get(task_id)
                     .cloned()
                     .unwrap_or_default();
-                Self::reserve_unique_path_locked(&mut state, task_id, &mut song, &context_label)?
+                Self::reserve_unique_path_locked(&mut state, task_id, &mut song, &context_label)
+                    .into_reserved_path()?
             };
 
             state.paused_tasks.remove(task_id);
@@ -809,6 +972,7 @@ impl DownloadManager {
                 let context_label = state.task_contexts.get(&tid).cloned().unwrap_or_default();
                 let Some(reserved_path) =
                     Self::reserve_unique_path_locked(&mut state, &tid, &mut song, &context_label)
+                        .into_reserved_path()
                 else {
                     continue;
                 };
@@ -1115,7 +1279,7 @@ async fn run_download_task(
     };
 
     // 2. Transition to Downloading under lock
-    let (mut song, reserved_path, cfg, early_event) = {
+    let (mut song, mut reserved_path, cfg, early_event) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = guard.config.clone();
         let Some(task) = guard.tasks.get(&task_id) else {
@@ -1343,17 +1507,44 @@ async fn run_download_task(
                 });
 
             let url = song.download_url.as_deref().unwrap_or("");
-            hls.download(
-                url,
-                Some(Path::new(&part_path)),
-                "best",
-                false,
-                true,
-                "auto",
-                &cancel_token,
-                Some(hls_prog),
-            )
-            .await?;
+            let report = hls
+                .download(
+                    url,
+                    Some(Path::new(&part_path)),
+                    "best",
+                    false,
+                    true,
+                    "auto",
+                    &cancel_token,
+                    Some(hls_prog),
+                )
+                .await?;
+            // Fix HLS fallback extension mismatch: when FFmpeg remux is unavailable/failed and the
+            // reserved path still ended in `.m3u8`, rewrite the final extension to the actual merged
+            // stream extension (e.g. `.ts` or `.aac`) so players can decode it cleanly.
+            let real_ext = report
+                .final_extension
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            let cur_ext = Path::new(&reserved_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !real_ext.is_empty() && cur_ext == "m3u8" && real_ext != "m3u8" {
+                let adjusted = Path::new(&reserved_path)
+                    .with_extension(&real_ext)
+                    .to_string_lossy()
+                    .into_owned();
+                reserved_path = adjusted.clone();
+                song.ext = Some(real_ext);
+                song.save_path_override = Some(adjusted.clone());
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = guard.tasks.get_mut(&task_id) {
+                    t.output_path = Some(adjusted);
+                    t.song_info.ext = song.ext.clone();
+                }
+            }
         } else if song
             .downloaded_contents
             .as_ref()

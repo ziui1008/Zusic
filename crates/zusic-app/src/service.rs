@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
@@ -12,26 +12,34 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    default_config_path, default_preview_cache_dir, default_tools_dir, now_epoch_seconds,
-    song_history_key, AccentColor, AppConfig, AppError, AppEvent, CookieInput,
-    DownloadHistoryEntry, DownloadHistoryStore, DownloadTask, EnvironmentReport, ErrorCode,
-    EventBus, LocalPlaylist, LocalPlaylistStore, LogEntry, PlaybackSession, PlaybackSnapshot,
+    default_config_path, default_preview_cache_dir, default_tools_dir, export_playlist_bytes,
+    import_playlist_bytes, now_epoch_seconds, song_history_key, AccentColor, AppConfig, AppError,
+    AppEvent, ChartDescriptor, ChartKind, CookieInput, CustomResolverConfig, DownloadHistoryEntry,
+    DownloadHistoryStore, DownloadTask, EnvironmentReport, ErrorCode, EventBus, LocalPlaylist,
+    LocalPlaylistStore, LogEntry, PlaybackSession, PlaybackSnapshot, PlaylistExportFormat,
     PlaylistResult, QualityPreference, RequestOverrides, RequestPhase, RingBufferHandle,
-    SearchRequest, SongInfo, TaskStatus, ThemeMode,
+    SearchRequest, SearchSuggestion, SongInfo, TaskStatus, ThemeMode,
 };
 use zusic_download::{
     check_environment_with_verify, install_ffmpeg_with_options, DownloadCompletedCallback,
     DownloadManager, EnvProgressCallback, DEFAULT_FFMPEG_MIRRORS,
 };
-use zusic_net::{AudioProbe, HttpClient, HttpRequestOptions, HttpTransport};
+use zusic_net::{
+    AudioProbe, EndpointHealthSnapshot, HttpClient, HttpRequestOptions, HttpTransport,
+};
 use zusic_sources::{
-    make_factory, AdapterContext, ProgressCallback, SearchOptions, SourceAdapter,
-    SourceAdapterFactory, SourceMetadata, SourceRegistry, MAINSTREAM_FIVE_IDS,
+    builtin_discover_charts, execute_single_custom_resolver, fetch_chart_tracks,
+    fetch_search_suggestions, make_factory, resolve_with_custom_resolvers, AdapterContext,
+    ProgressCallback, SearchOptions, SourceAdapter, SourceAdapterFactory, SourceMetadata,
+    SourceRegistry, MAINSTREAM_FIVE_IDS,
 };
 
 use crate::fallback_match::rank_cross_source_candidates;
-use crate::player::AudioPlayer;
+use crate::player::{list_audio_output_devices, AudioPlayer};
 use crate::preview_cache::{PreviewAudioCache, PreviewCacheStats};
+use crate::updater::{
+    check_latest_release, download_and_verify_update, ReleaseUpdateInfo, VerifiedUpdateArtifact,
+};
 
 const DEFAULT_WORKER_THREADS: usize = 4;
 const MAX_CONCURRENT_COVER_FETCHES: usize = 4;
@@ -357,6 +365,7 @@ impl ZusicAppServiceBuilder {
             session_path: resolved_session_path,
             session_save_lock,
             preview_cache,
+            chart_cache: Arc::new(Mutex::new(HashMap::new())),
             event_bus,
             http_client,
             audio_probe,
@@ -388,6 +397,8 @@ impl ZusicAppServiceBuilder {
     }
 }
 
+type ChartCacheMap = HashMap<(String, ChartKind), (Instant, Vec<SongInfo>)>;
+
 /// Headless application service facade owning the shared Tokio runtime, config,
 /// `EventBus`, `HttpClient`, `AudioProbe`, `SourceRegistry`, and `DownloadManager`.
 pub struct ZusicAppService {
@@ -404,6 +415,7 @@ pub struct ZusicAppService {
     session_path: Option<PathBuf>,
     session_save_lock: Arc<Mutex<()>>,
     preview_cache: Option<Arc<PreviewAudioCache>>,
+    chart_cache: Arc<Mutex<ChartCacheMap>>,
     event_bus: Arc<EventBus>,
     http_client: Arc<HttpClient>,
     audio_probe: Arc<AudioProbe>,
@@ -1170,6 +1182,245 @@ impl ZusicAppService {
         created
     }
 
+    pub fn save_tracks_as_local_playlist(
+        &self,
+        name: &str,
+        songs: &[SongInfo],
+    ) -> Option<LocalPlaylist> {
+        let now = now_epoch_seconds();
+        let created = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create_playlist_with_tracks(name, songs, now);
+        if created.is_some() {
+            self.persist_playlists_if_configured();
+        }
+        created
+    }
+
+    pub fn import_local_playlist_from_path(&self, path: &Path) -> Result<LocalPlaylist, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("读取歌单文件失败 ({}): {e}", path.display()))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("playlist.json");
+        let now = now_epoch_seconds();
+        let imported = import_playlist_bytes(file_name, &bytes, now)?;
+        let songs: Vec<SongInfo> = imported.tracks.iter().map(|t| t.to_song_info()).collect();
+        self.save_tracks_as_local_playlist(&imported.name, &songs)
+            .ok_or_else(|| "本地歌单数量已达上限或名称无效，无法导入。".to_string())
+    }
+
+    pub fn export_local_playlist_to_path(
+        &self,
+        playlist_id: &str,
+        path: &Path,
+    ) -> Result<usize, String> {
+        let playlist = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(playlist_id)
+            .cloned()
+            .ok_or_else(|| "未找到指定本地歌单。".to_string())?;
+        let fmt = PlaylistExportFormat::from_path(path);
+        let bytes = export_playlist_bytes(&playlist, fmt)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(path, &bytes)
+            .map_err(|e| format!("导出歌单文件失败 ({}): {e}", path.display()))?;
+        Ok(playlist.tracks.len())
+    }
+
+    pub fn list_discover_charts(&self) -> Vec<ChartDescriptor> {
+        builtin_discover_charts()
+    }
+
+    /// Asynchronously fetch official chart tracks with a 5-minute in-memory TTL cache.
+    pub fn start_fetch_chart(
+        &self,
+        source: String,
+        kind: ChartKind,
+        limit: usize,
+        force_refresh: bool,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> std::sync::mpsc::Receiver<Result<Vec<SongInfo>, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cache_key = (source.clone(), kind);
+        if !force_refresh {
+            let cached = {
+                let guard = self.chart_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&cache_key)
+                    .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(300))
+                    .map(|(_, tracks)| tracks.clone())
+            };
+            if let Some(tracks) = cached {
+                let _ = tx.send(Ok(tracks));
+                if let Some(cb) = on_done {
+                    cb();
+                }
+                return rx;
+            }
+        }
+
+        let http_client = Arc::clone(&self.http_client);
+        let chart_cache = Arc::clone(&self.chart_cache);
+        let cancel = CancellationToken::new();
+        self.runtime_handle.spawn(async move {
+            let res = fetch_chart_tracks(&http_client, &source, kind, limit, &cancel)
+                .await
+                .map_err(|e| e.message);
+            if let Ok(ref tracks) = res {
+                let mut guard = chart_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(cache_key, (Instant::now(), tracks.clone()));
+            }
+            let _ = tx.send(res);
+            if let Some(cb) = on_done {
+                cb();
+            }
+        });
+        rx
+    }
+
+    /// Return system audio output device names for Settings selection.
+    pub fn list_audio_output_devices(&self) -> Vec<String> {
+        list_audio_output_devices()
+    }
+
+    /// Switch the active audio output device (`None` = system default).
+    pub fn set_audio_output_device(
+        &self,
+        device: Option<String>,
+        save: bool,
+    ) -> Result<AppConfig, AppError> {
+        let mut cfg = self.config();
+        cfg.audio_output_device = device;
+        self.update_config(cfg, save)
+    }
+
+    /// Snapshot live endpoint latency, success rate, and circuit-breaker status.
+    pub fn endpoint_health_snapshots(&self) -> Vec<EndpointHealthSnapshot> {
+        self.http_client.health_tracker().snapshot()
+    }
+
+    /// Reset circuit-breaker state for a single endpoint (or all endpoints when `None`).
+    pub fn reset_endpoint_health(&self, endpoint: Option<&str>) {
+        match endpoint {
+            Some(ep) => self.http_client.health_tracker().reset_endpoint(ep),
+            None => self.http_client.health_tracker().reset(),
+        }
+    }
+
+    /// Asynchronously test a declarative custom resolver against a sample song.
+    pub fn start_test_custom_resolver(
+        &self,
+        resolver: CustomResolverConfig,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> std::sync::mpsc::Receiver<Result<String, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let http_client = Arc::clone(&self.http_client);
+        let cancel = CancellationToken::new();
+        self.runtime_handle.spawn(async move {
+            let sample = SongInfo {
+                source: Some(
+                    resolver
+                        .target_sources
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "NeteaseMusicClient".to_string()),
+                ),
+                identifier: Some("186016".to_string()),
+                song_name: Some("晴天".to_string()),
+                singers: Some("周杰伦".to_string()),
+                ..Default::default()
+            };
+            let res = execute_single_custom_resolver(
+                &http_client,
+                &resolver,
+                &sample,
+                QualityPreference::Standard,
+                &cancel,
+            )
+            .await
+            .map(|s| {
+                format!(
+                    "测试通过：{} ({})",
+                    s.download_url.as_deref().unwrap_or(""),
+                    s.ext.as_deref().unwrap_or("mp3")
+                )
+            });
+            let _ = tx.send(res);
+            if let Some(cb) = on_done {
+                cb();
+            }
+        });
+        rx
+    }
+
+    /// Asynchronously check GitHub Latest Release metadata.
+    pub fn start_check_update(
+        &self,
+        current_version: String,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> std::sync::mpsc::Receiver<Result<ReleaseUpdateInfo, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let http_client = Arc::clone(&self.http_client);
+        let cancel = CancellationToken::new();
+        self.runtime_handle.spawn(async move {
+            let res = check_latest_release(&http_client, &current_version, None, &cancel).await;
+            let _ = tx.send(res);
+            if let Some(cb) = on_done {
+                cb();
+            }
+        });
+        rx
+    }
+
+    /// Asynchronously download & Fail-Closed SHA-256 verify a release asset.
+    pub fn start_download_verified_update(
+        &self,
+        info: ReleaseUpdateInfo,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> std::sync::mpsc::Receiver<Result<VerifiedUpdateArtifact, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let http_client = Arc::clone(&self.http_client);
+        let updates_dir = self.tools_dir.join("updates");
+        let cancel = CancellationToken::new();
+        self.runtime_handle.spawn(async move {
+            let res = download_and_verify_update(&http_client, &info, &updates_dir, &cancel).await;
+            let _ = tx.send(res);
+            if let Some(cb) = on_done {
+                cb();
+            }
+        });
+        rx
+    }
+
+    /// Asynchronously fetch live search suggestions across NetEase, QQ, and Kuwo.
+    pub fn start_fetch_suggestions(
+        &self,
+        keyword: String,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> std::sync::mpsc::Receiver<(String, Vec<SearchSuggestion>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let http_client = Arc::clone(&self.http_client);
+        let cancel = CancellationToken::new();
+        self.runtime_handle.spawn(async move {
+            let suggestions = fetch_search_suggestions(&http_client, &keyword, &cancel).await;
+            let _ = tx.send((keyword, suggestions));
+            if let Some(cb) = on_done {
+                cb();
+            }
+        });
+        rx
+    }
+
     pub fn rename_local_playlist(&self, id: &str, new_name: &str) -> bool {
         let now = now_epoch_seconds();
         let ok = self
@@ -1589,6 +1840,8 @@ impl ZusicAppService {
         }
         self.http_client.update_config(cfg.clone());
         self.download_manager.update_config(cfg.clone());
+        self.audio_player
+            .set_output_device(cfg.audio_output_device.clone());
         if save {
             cfg.save(self.config_path.as_deref()).map_err(|e| {
                 AppError::with_cause(
@@ -1893,6 +2146,15 @@ impl ZusicAppService {
                     {
                         if let Some(lrc) = hit.lyric {
                             song.lyric = Some(lrc);
+                        }
+                    }
+                    if song
+                        .lyric_translation
+                        .as_deref()
+                        .is_none_or(|l| l.trim().is_empty() || l == "NULL")
+                    {
+                        if let Some(trans) = hit.lyric_translation {
+                            song.lyric_translation = Some(trans);
                         }
                     }
                     if song.ext.as_deref().is_none_or(|e| e.trim().is_empty()) {
@@ -2997,6 +3259,21 @@ async fn resolve_song_for_preview(
         Arc::clone(audio_probe),
     );
     let preview_quality = preview_quality_for_config(cfg);
+    // Try user-configured declarative custom resolvers first when enabled & matched;
+    // any miss or failure falls back transparently to built-in adapters.
+    if !cfg.custom_resolvers.is_empty() {
+        if let Some(custom_resolved) = resolve_with_custom_resolvers(
+            http_client,
+            &cfg.custom_resolvers,
+            song,
+            preview_quality,
+            cancel,
+        )
+        .await
+        {
+            return Ok(custom_resolved);
+        }
+    }
     adapter
         .resolve_playable(&ctx, song, preview_quality, None, cancel.clone())
         .await

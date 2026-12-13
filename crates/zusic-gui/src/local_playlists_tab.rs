@@ -43,6 +43,11 @@ pub enum LocalPlaylistTabAction {
         new_name: String,
     },
     DeletePlaylist(String),
+    ImportPlaylist,
+    ExportPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+    },
     Status(String),
 }
 
@@ -187,6 +192,37 @@ impl LocalPlaylistTab {
                                 label: playlist.name.clone(),
                             };
                         }
+
+                        let exp_btn = egui::Button::new(
+                            RichText::new("导出歌单").size(12.0).color(t.text_primary),
+                        )
+                        .fill(t.input_bg)
+                        .corner_radius(CornerRadius::same(14));
+                        if ui
+                            .add(exp_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("导出为 JSON / M3U / LX Music (.lxmc)")
+                            .clicked()
+                        {
+                            action = LocalPlaylistTabAction::ExportPlaylist {
+                                playlist_id: playlist.id.clone(),
+                                playlist_name: playlist.name.clone(),
+                            };
+                        }
+                    }
+
+                    let imp_btn = egui::Button::new(
+                        RichText::new("导入歌单").size(12.0).color(t.text_primary),
+                    )
+                    .fill(t.input_bg)
+                    .corner_radius(CornerRadius::same(14));
+                    if ui
+                        .add(imp_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("导入 JSON / M3U / LX Music (.lxmc) 歌单")
+                        .clicked()
+                    {
+                        action = LocalPlaylistTabAction::ImportPlaylist;
                     }
 
                     if !is_fav_pl {

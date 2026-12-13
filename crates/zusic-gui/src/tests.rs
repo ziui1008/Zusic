@@ -2437,6 +2437,7 @@ fn test_v070_session_restore_export_sanitization_and_desktop_lyrics_geometry() {
             pos_y: Some(740.0),
             width: Some(720.0),
             height: Some(130.0),
+            ..Default::default()
         },
     };
     service.save_session(&initial_session).unwrap();
@@ -2665,6 +2666,139 @@ fn test_v070_settings_tab_resident_and_cache_config_roundtrip() {
     let ctx = egui::Context::default();
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = app.settings_tab.ui(ui, &app.service);
+        });
+    });
+
+    app.shutdown();
+}
+
+#[test]
+fn test_v075_v080_discover_bilingual_lyrics_playlist_io_and_phase3_settings() {
+    use zusic_core::{
+        CustomResolverConfig, FilenameConflictPolicy, PlaybackSnapshot, PlaybackStatus,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    // 1. Bilingual LRC parsing & desktop lyrics customization persistence
+    let mut song = make_song(
+        "NeteaseMusicClient",
+        "Lemon",
+        "536622304",
+        "https://t/1.mp3",
+    );
+    song.lyric = Some(
+        "[00:01.00]夢ならばどれほどよかったでしょう\n[00:05.00]未だにあなたのことを夢にみる"
+            .to_string(),
+    );
+    song.lyric_translation =
+        Some("[00:01.00]如果这一切都是梦境该有多好\n[00:05.00]至今仍会在梦中见到你".to_string());
+    app.player_bar.sync_snapshot(PlaybackSnapshot {
+        status: PlaybackStatus::Paused,
+        song: Some(song.clone()),
+        position_ms: 1500,
+        duration_ms: Some(255_000),
+        volume: 0.85,
+        muted: false,
+        can_seek: true,
+        ended_naturally: false,
+        spectrum: [0.0; 16],
+        error: None,
+    });
+    assert_eq!(app.player_bar.parsed_lrc.len(), 2);
+    assert_eq!(
+        app.player_bar.parsed_lrc[0].translation.as_deref(),
+        Some("如果这一切都是梦境该有多好")
+    );
+
+    app.desktop_lyrics.open = true;
+    app.desktop_lyrics.show_translation = false;
+    app.desktop_lyrics.dual_line = false;
+    app.desktop_lyrics.cycle_color_preset();
+    app.desktop_lyrics.cycle_opacity();
+    app.save_playback_session();
+
+    let reloaded_app = GuiApp::new_headless(Arc::clone(&service));
+    assert!(!reloaded_app.desktop_lyrics.show_translation);
+    assert!(!reloaded_app.desktop_lyrics.dual_line);
+    assert_eq!(reloaded_app.desktop_lyrics.color_preset, "pure_white");
+    assert!((reloaded_app.desktop_lyrics.opacity - 0.88).abs() < 0.02);
+
+    // 2. Playlist save + export/import (.lxmc & .m3u8) round-trip through service
+    let saved_pl = service
+        .save_tracks_as_local_playlist("榜单收藏", &[song.clone()])
+        .unwrap();
+    let lxmc_path = tmp.path().join("export.lxmc");
+    let exported_cnt = service
+        .export_local_playlist_to_path(&saved_pl.id, &lxmc_path)
+        .unwrap();
+    assert_eq!(exported_cnt, 1);
+    let imported_pl = service.import_local_playlist_from_path(&lxmc_path).unwrap();
+    assert_eq!(imported_pl.tracks.len(), 1);
+    assert_eq!(imported_pl.tracks[0].song_name, "Lemon");
+
+    // 3. Phase 2 & Phase 3 settings round-trip (naming template, conflict policy, custom resolver, health reset)
+    app.settings_tab.download_filename_template = "{artist}/{title} - {album}".to_string();
+    app.settings_tab.filename_conflict_policy = FilenameConflictPolicy::Skip;
+    app.settings_tab.show_bilingual_lyrics = false;
+    app.settings_tab.audio_output_device = Some("Test Headphones".to_string());
+    app.settings_tab
+        .custom_resolvers
+        .push(CustomResolverConfig {
+            name: "SelfHosted".to_string(),
+            url_template: "https://self.test/api?id={id}".to_string(),
+            url_json_path: "data.url".to_string(),
+            ..Default::default()
+        });
+    let saved_cfg = app.save_settings().unwrap();
+    assert_eq!(
+        saved_cfg.download_filename_template,
+        "{artist}/{title} - {album}"
+    );
+    assert_eq!(
+        saved_cfg.filename_conflict_policy,
+        FilenameConflictPolicy::Skip
+    );
+    assert!(!saved_cfg.show_bilingual_lyrics);
+    assert_eq!(
+        saved_cfg.audio_output_device.as_deref(),
+        Some("Test Headphones")
+    );
+    assert_eq!(saved_cfg.custom_resolvers.len(), 1);
+
+    // EndpointHealthTracker snapshot & manual circuit reset
+    let _ = service.endpoint_health_snapshots();
+    service.reset_endpoint_health(None);
+
+    // Headless render of Discover tab + Settings tab with populated tracks/resolvers
+    app.discover_tab.tracks = vec![song];
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = app.discover_tab.ui(
+                ui,
+                &app.service,
+                &app.favorite_keys_cache,
+                &app.search_tab.downloaded_keys,
+                Some(&app.player_bar),
+            );
             let _ = app.settings_tab.ui(ui, &app.service);
         });
     });

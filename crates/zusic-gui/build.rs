@@ -52,7 +52,7 @@ fn main() {
 
     fs::copy(&icon_src, &staged_icon).expect("copy icon to ASCII staging dir");
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.0".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.0".to_string());
     let mut parts = pkg_version
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0));
