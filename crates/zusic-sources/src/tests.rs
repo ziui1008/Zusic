@@ -1089,6 +1089,97 @@ async fn test_netease_parse_cookies_disable_third_party_fallbacks() {
 }
 
 #[tokio::test]
+async fn test_netease_default_cookies_contain_no_hardcoded_credentials() {
+    assert!(
+        crate::crypto_netease::DEFAULT_COOKIES.is_empty(),
+        "DEFAULT_COOKIES must stay empty and never embed hardcoded credentials"
+    );
+    assert!(!crate::crypto_netease::DEFAULT_COOKIES.contains_key("MUSIC_U"));
+
+    let adapter = NeteaseAdapter::new();
+    assert!(adapter.helper.default_search_cookies.is_empty());
+    assert!(adapter.helper.default_parse_cookies.is_empty());
+    assert!(adapter.helper.default_download_cookies.is_empty());
+
+    let seen_cookies = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+    let seen_clone = Arc::clone(&seen_cookies);
+    let cfg = AppConfig {
+        work_dir: ".".to_string(),
+        search_size_per_source: 1,
+        search_size_per_page: 1,
+        default_threads: 1,
+        ..Default::default()
+    };
+    let (ctx, _) = make_ctx(cfg, move |req| {
+        seen_clone.lock().unwrap().push(req.cookies.clone());
+        if req.url.contains("cloudsearch/pc") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "result": {
+                        "songs": [{
+                            "id": 777,
+                            "name": "Anon Song",
+                            "ar": [{"name": "Anon Artist"}],
+                            "al": {"name": "Anon Album"},
+                            "dt": 180000
+                        }]
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("eapi/song/enhance/player/url/v1") {
+            return Ok(json_resp(
+                &req.url,
+                json!({"data": [{"url": "https://cdn.example.com/anon.mp3"}]}),
+            ));
+        }
+        if req.url.contains("api/song/lyric") {
+            return Ok(json_resp(&req.url, json!({"lrc": {"lyric": ""}})));
+        }
+        if req.url.contains("cdn.example.com/anon.mp3") {
+            return Ok(audio_head_resp(&req.url, "audio/mpeg", 3_145_728));
+        }
+        Err(AppError::new(ErrorCode::NetworkError, "offline"))
+    });
+
+    assert!(adapter.third_party_allowed(&ctx, zusic_core::RequestPhase::Parse, None));
+
+    let results = adapter
+        .search(
+            &ctx,
+            "anon",
+            SearchOptions::default(),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(
+        seen_cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| !c.contains_key("MUSIC_U")),
+        "anonymous NetEase requests must never send a hardcoded MUSIC_U cookie"
+    );
+
+    let per_call_overrides = RequestOverrides {
+        cookies: Some(CookieInput::Map(BTreeMap::from([(
+            "MUSIC_U".to_string(),
+            "user_supplied_cookie".to_string(),
+        )]))),
+        ..Default::default()
+    };
+    assert!(!adapter.third_party_allowed(
+        &ctx,
+        zusic_core::RequestPhase::Parse,
+        Some(&per_call_overrides)
+    ));
+}
+
+#[tokio::test]
 async fn test_qq_search_encrypted_endpoint_fallback_and_playlist() {
     let tmp = tempfile::tempdir().unwrap();
     let work_dir = tmp.path().join("never_created_qq");

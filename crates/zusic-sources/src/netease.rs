@@ -170,8 +170,9 @@ impl NeteaseAdapter {
         phase: RequestPhase,
         request_overrides: Option<&RequestOverrides>,
     ) -> bool {
-        let user_cookies = self.helper.get_user_cookies(ctx, phase, request_overrides);
-        user_cookies.is_empty() || user_cookies == *DEFAULT_COOKIES
+        self.helper
+            .get_user_cookies(ctx, phase, request_overrides)
+            .is_empty()
     }
 
     fn construct_search_pages(

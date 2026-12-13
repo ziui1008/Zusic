@@ -17,18 +17,12 @@ pub const MUSIC_QUALITIES: &[&str] = &[
     "jymaster", "jyeffect", "sky", "hires", "lossless", "dolby", "exhigh", "standard",
 ];
 
-pub static DEFAULT_COOKIES: Lazy<BTreeMap<String, String>> = Lazy::new(|| {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "MUSIC_U".to_string(),
-        concat!(
-            "1eb9ce22024bb666e99b6743b2222f29ef64a9e88fda0fd5754714b900a5d70d",
-            "993166e004087dd3b95085f6a85b059f5e9aba41e3f2646e3cebdbec0317df58c119e5"
-        )
-        .to_string(),
-    );
-    map
-});
+/// Default adapter cookies for NetEase Cloud Music.
+///
+/// Intentionally empty so anonymous visitor mode never embeds or leaks a hardcoded
+/// `MUSIC_U` account session cookie; users who want account/VIP access supply their
+/// own cookies via configuration or per-request overrides.
+pub static DEFAULT_COOKIES: Lazy<BTreeMap<String, String>> = Lazy::new(BTreeMap::new);
 
 /// Serialize `serde_json::Value` matching Python's `json.dumps(val)` exactly:
 /// `": "` and `", "` separators, preserving object key order, and `\uXXXX` ASCII escaping
