@@ -704,7 +704,7 @@ impl SourceAdapter for MiguAdapter {
                 &["data", "totalCount"],
             ))
             .unwrap_or(0.0);
-            if total_count <= tracks_in_playlist.len() as f64 {
+            if (total_count > 0.0 && tracks_in_playlist.len() as f64 >= total_count) || page > 200 {
                 break;
             }
         }

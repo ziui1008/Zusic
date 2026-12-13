@@ -975,7 +975,8 @@ impl HlsDownloader {
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1277,7 +1278,7 @@ impl HlsDownloader {
     pub fn classify_encryption_method(method: &str) -> &'static str {
         let normalized = method.trim().to_ascii_uppercase().replace('_', "-");
         match normalized.as_str() {
-            "AES-128" | "AES-128-CBC" | "AES-CBC" | "CBC" => "CBC",
+            "AES-128" | "AES-128-CBC" | "AES-192-CBC" | "AES-256-CBC" | "AES-CBC" | "CBC" => "CBC",
             "AES-CTR" | "AES-128-CTR" | "AES-192-CTR" | "AES-256-CTR" => "CTR",
             _ if normalized.starts_with("SAMPLE-AES") || normalized.contains("SKD") => "DRM",
             _ => "UNSUPPORTED",
@@ -1368,7 +1369,16 @@ impl HlsDownloader {
         };
         let text = raw.trim().to_ascii_lowercase();
         let stripped = text.strip_prefix("0x").unwrap_or(&text);
-        let bytes = hex::decode(stripped).unwrap_or_else(|_| stripped.as_bytes().to_vec());
+        let bytes = if !stripped.is_empty() && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let even = if stripped.len() % 2 == 1 {
+                format!("0{stripped}")
+            } else {
+                stripped.to_string()
+            };
+            hex::decode(&even).unwrap_or_else(|_| stripped.as_bytes().to_vec())
+        } else {
+            stripped.as_bytes().to_vec()
+        };
         let mut out = [0u8; 16];
         if bytes.len() >= 16 {
             out.copy_from_slice(&bytes[bytes.len() - 16..]);

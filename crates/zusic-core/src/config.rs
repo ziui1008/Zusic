@@ -492,6 +492,13 @@ pub struct ResolvedRequestOptions {
 }
 
 /// Merge request options across 4 layers with owned deep-copy isolation:
+fn insert_header_ci(map: &mut BTreeMap<String, String>, key: String, val: String) {
+    if let Some(existing) = map.keys().find(|k| k.eq_ignore_ascii_case(&key)).cloned() {
+        map.remove(&existing);
+    }
+    map.insert(key, val);
+}
+
 /// 1. Base phase defaults (`base_headers`, `base_cookies`, `base_proxies`)
 /// 2. Global config (`global_headers`, `global_cookies`, `proxy`)
 /// 3. Per-source override (`headers`, `<phase>_cookies`, `proxies`)
@@ -517,7 +524,7 @@ pub fn merge_request_overrides(
     let mut merged_headers = BTreeMap::new();
     if let Some(bh) = base_headers {
         for (k, v) in bh {
-            merged_headers.insert(k.clone(), v.clone());
+            insert_header_ci(&mut merged_headers, k.clone(), v.clone());
         }
     }
 
@@ -534,7 +541,7 @@ pub fn merge_request_overrides(
 
     // 2. Global config layer
     for (k, v) in &cfg.global_headers {
-        merged_headers.insert(k.clone(), v.clone());
+        insert_header_ci(&mut merged_headers, k.clone(), v.clone());
     }
     let global_cookies = cfg.global_cookies.to_map();
     for (k, v) in global_cookies {
@@ -547,7 +554,7 @@ pub fn merge_request_overrides(
     // 3. Per-source override layer
     if let Some(ov) = cfg.get_source_override(source_id) {
         for (k, v) in &ov.headers {
-            merged_headers.insert(k.clone(), v.clone());
+            insert_header_ci(&mut merged_headers, k.clone(), v.clone());
         }
         let phase_cookies = match phase {
             RequestPhase::Search => ov.search_cookies.to_map(),
@@ -572,7 +579,7 @@ pub fn merge_request_overrides(
 
     if let Some(call) = request_overrides {
         for (k, v) in &call.headers {
-            merged_headers.insert(k.clone(), v.clone());
+            insert_header_ci(&mut merged_headers, k.clone(), v.clone());
         }
         if let Some(ref call_cookies) = call.cookies {
             for (k, v) in call_cookies.to_map() {

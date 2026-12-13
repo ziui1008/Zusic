@@ -75,6 +75,13 @@ impl AudioProbe {
     }
 
     pub fn parse_size_from_headers(headers: &BTreeMap<String, String>) -> Option<u64> {
+        Self::parse_size_from_headers_with_status(headers, 200)
+    }
+
+    pub fn parse_size_from_headers_with_status(
+        headers: &BTreeMap<String, String>,
+        status_code: u16,
+    ) -> Option<u64> {
         if let Some((_, cr)) = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
@@ -84,6 +91,11 @@ impl AudioProbe {
                     return Some(n);
                 }
             }
+        }
+        // On HTTP 206 Partial Content with unknown total (`Content-Range: bytes .../*`),
+        // `Content-Length` is only the slice size (e.g. 8192 bytes), never the full file size.
+        if status_code == 206 {
+            return None;
         }
         if let Some((_, cl)) = headers
             .iter()
@@ -116,23 +128,61 @@ impl AudioProbe {
 
     pub fn extract_filename_from_cd(content_disposition: Option<&str>) -> Option<String> {
         let cd = content_disposition?;
+        let mut fallback: Option<String> = None;
         for part in cd.split(';').map(str::trim) {
             let lower = part.to_ascii_lowercase();
             if lower.starts_with("filename*=") {
-                let (_, val) = part.split_once('=')?;
-                let cleaned = val
-                    .split_once("''")
-                    .map(|(_, after)| after)
-                    .unwrap_or(val)
-                    .trim_matches('"');
-                return Some(percent_decode(cleaned));
-            }
-            if lower.starts_with("filename=") {
-                let (_, val) = part.split_once('=')?;
-                return Some(val.trim().trim_matches('"').to_string());
+                if let Some((_, val)) = part.split_once('=') {
+                    let cleaned = val
+                        .split_once("''")
+                        .map(|(_, after)| after)
+                        .unwrap_or(val)
+                        .trim_matches('"');
+                    return Some(percent_decode(cleaned));
+                }
+            } else if lower.starts_with("filename=") && fallback.is_none() {
+                if let Some((_, val)) = part.split_once('=') {
+                    fallback = Some(val.trim().trim_matches('"').to_string());
+                }
             }
         }
-        None
+        fallback
+    }
+
+    fn is_explicitly_non_audio_ctype(normalized_ctype: Option<&str>) -> bool {
+        let Some(ct) = normalized_ctype else {
+            return false;
+        };
+        if ct.contains("mpegurl") {
+            return false;
+        }
+        ct.starts_with("text/")
+            || ct.starts_with("image/")
+            || matches!(
+                ct,
+                "application/json"
+                    | "application/xml"
+                    | "application/xhtml+xml"
+                    | "application/javascript"
+            )
+    }
+
+    fn sample_looks_like_text_or_html(sample_bytes: &[u8]) -> bool {
+        let trimmed = sample_bytes
+            .iter()
+            .copied()
+            .skip_while(|b| b.is_ascii_whitespace())
+            .take(32)
+            .collect::<Vec<u8>>();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+        lower.starts_with("<!doctype")
+            || lower.starts_with("<html")
+            || lower.starts_with("<?xml")
+            || lower.starts_with("{\"")
+            || lower.starts_with("[{\"")
     }
 
     pub fn infer_ext(
@@ -144,6 +194,30 @@ impl AudioProbe {
         sample_bytes: &[u8],
         reason: &mut Vec<String>,
     ) -> Option<(String, &'static str)> {
+        let normalized_ctype = Self::normalize_ctype(content_type);
+        let url_is_m3u8 = Self::extract_suffix_from_url(Some(original_url)).as_deref()
+            == Some("m3u8")
+            || Self::extract_suffix_from_url(final_url).as_deref() == Some("m3u8");
+        if !url_is_m3u8 {
+            if Self::sample_looks_like_text_or_html(sample_bytes) {
+                reason.push("sample_bytes looks like HTML/JSON/XML error payload".to_string());
+                return None;
+            }
+            if Self::is_explicitly_non_audio_ctype(normalized_ctype.as_deref()) {
+                if let Some(kind) = infer::get(sample_bytes) {
+                    let ext = normalize_ext(Some(kind.extension()));
+                    if is_valid_audio_ext(ext.as_deref()) {
+                        return ext.map(|e| (e, "infer::get(bytes)"));
+                    }
+                }
+                reason.push(format!(
+                    "rejected non-audio content_type {:?}",
+                    normalized_ctype
+                ));
+                return None;
+            }
+        }
+
         let mut candidates: Vec<(&'static str, Option<String>)> = vec![
             (
                 "url(original_url_suffix)",
@@ -175,7 +249,6 @@ impl AudioProbe {
                     .map(|m| m.to_ascii_lowercase())
             })
             .unwrap_or_default();
-        let normalized_ctype = Self::normalize_ctype(content_type);
 
         candidates.push((
             "mime_guess(original_url)",
@@ -326,7 +399,9 @@ impl AudioProbe {
                 };
                 let ctype = resp.header("content-type").map(str::to_string);
                 let cd = resp.header("content-disposition").map(str::to_string);
-                let size_bytes = Self::parse_size_from_headers(&resp.headers).unwrap_or(0);
+                let size_bytes =
+                    Self::parse_size_from_headers_with_status(&resp.headers, status_code)
+                        .unwrap_or(0);
 
                 result.status_code = status_code;
                 result.download_url = final_url.clone();
@@ -416,7 +491,9 @@ impl AudioProbe {
                 };
                 let ctype = resp.header("content-type").map(str::to_string);
                 let cd = resp.header("content-disposition").map(str::to_string);
-                let size_bytes = Self::parse_size_from_headers(&resp.headers).unwrap_or(0);
+                let size_bytes =
+                    Self::parse_size_from_headers_with_status(&resp.headers, status_code)
+                        .unwrap_or(0);
 
                 result.status_code = status_code;
                 result.download_url = final_url.clone();

@@ -280,9 +280,13 @@ impl QQAdapter {
                 json_as_string(safe_extract_from_dict(search_result, &["album", "mid"]))
                     .or_else(|| json_as_string(search_result.get("albummid")))
                     .unwrap_or_default();
-            Some(format!(
-                "https://y.gtimg.cn/music/photo_new/T002R800x800M000{album_mid}.jpg"
-            ))
+            if album_mid.trim().is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "https://y.gtimg.cn/music/photo_new/T002R800x800M000{album_mid}.jpg"
+                ))
+            }
         });
 
         let mut raw_data =
@@ -1086,37 +1090,43 @@ impl QQAdapter {
         let lrc_url = format!(
             "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={song_id}&g_tk=5381&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq"
         );
-        match ctx
-            .http_client
-            .get(
-                &lrc_url,
-                HttpRequestOptions {
-                    source_id: Some(self.metadata.source_id.clone()),
-                    phase: RequestPhase::Parse,
-                    base_headers: lrc_headers,
-                    request_overrides: Some(lrc_ro),
-                    ..Default::default()
-                },
-                cancel.clone(),
-            )
-            .await
-        {
-            Ok(lrc_resp) => {
-                let lrc_json = resp2json(&lrc_resp.bytes().await?);
-                if let Some(raw_b64) = json_as_string(lrc_json.get("lyric")) {
-                    if let Ok(decoded) = BASE64_STANDARD.decode(raw_b64.trim()) {
-                        let lrc_txt = clean_lrc(Some(&String::from_utf8_lossy(&decoded)));
-                        if let Some(obj) = chosen.raw_data.as_object_mut() {
-                            obj.insert("lyric".to_string(), lrc_json);
-                        }
-                        if !lrc_txt.is_empty() && lrc_txt != "NULL" {
-                            chosen.lyric = Some(lrc_txt);
+        if chosen.lyric.is_none() {
+            match ctx
+                .http_client
+                .get(
+                    &lrc_url,
+                    HttpRequestOptions {
+                        source_id: Some(self.metadata.source_id.clone()),
+                        phase: RequestPhase::Parse,
+                        base_headers: lrc_headers,
+                        request_overrides: Some(lrc_ro),
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(lrc_resp) => match lrc_resp.bytes().await {
+                    Ok(bytes) => {
+                        let lrc_json = resp2json(&bytes);
+                        if let Some(raw_b64) = json_as_string(lrc_json.get("lyric")) {
+                            if let Ok(decoded) = BASE64_STANDARD.decode(raw_b64.trim()) {
+                                let lrc_txt = clean_lrc(Some(&String::from_utf8_lossy(&decoded)));
+                                if let Some(obj) = chosen.raw_data.as_object_mut() {
+                                    obj.insert("lyric".to_string(), lrc_json);
+                                }
+                                if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                                    chosen.lyric = Some(lrc_txt);
+                                }
+                            }
                         }
                     }
-                }
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => {}
+                },
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => {}
             }
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-            Err(_) => {}
         }
 
         Ok(chosen)

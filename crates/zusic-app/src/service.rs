@@ -304,6 +304,7 @@ impl ZusicAppServiceBuilder {
             registry,
             download_manager,
             audio_player,
+            preview_switch_lock: Mutex::new(()),
             log_ring: self.log_ring,
             tools_dir: resolved_tools_dir,
             ffmpeg_download_urls: self.ffmpeg_download_urls.unwrap_or_else(|| {
@@ -344,6 +345,7 @@ pub struct ZusicAppService {
     registry: Arc<SourceRegistry>,
     download_manager: Arc<DownloadManager>,
     audio_player: Arc<AudioPlayer>,
+    preview_switch_lock: Mutex<()>,
     log_ring: Option<RingBufferHandle>,
     tools_dir: PathBuf,
     ffmpeg_download_urls: Vec<String>,
@@ -487,27 +489,33 @@ impl ZusicAppService {
                 ));
             }
         }
+        // Check CurrentThread runtime BEFORE spawning so we never leak a background task on error.
+        let current_flavor = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|h| h.runtime_flavor());
+        if matches!(
+            current_flavor,
+            Some(tokio::runtime::RuntimeFlavor::CurrentThread)
+        ) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Cannot call blocking ZusicAppService sync API from a current-thread Tokio runtime.",
+            ));
+        }
+
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.runtime_handle.spawn(async move {
             let res = fut.await;
             let _ = tx.send(res);
         });
-        let recv_res = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => match handle.runtime_flavor() {
-                tokio::runtime::RuntimeFlavor::CurrentThread => {
-                    return Err(AppError::new(
-                        ErrorCode::InvalidInput,
-                        "Cannot call blocking ZusicAppService sync API from a current-thread Tokio runtime.",
-                    ));
-                }
-                _ => {
-                    tracing::warn!(
-                        "Blocking ZusicAppService sync API called inside a Tokio runtime thread; using block_in_place."
-                    );
-                    tokio::task::block_in_place(|| rx.recv())
-                }
-            },
-            Err(_) => rx.recv(),
+        let recv_res = match current_flavor {
+            Some(_) => {
+                tracing::warn!(
+                    "Blocking ZusicAppService sync API called inside a Tokio runtime thread; using block_in_place."
+                );
+                tokio::task::block_in_place(|| rx.recv())
+            }
+            None => rx.recv(),
         };
         recv_res.map_err(|_| {
             AppError::cancelled(
@@ -1282,11 +1290,19 @@ impl ZusicAppService {
     }
 
     pub fn preview_stop(&self) -> PlaybackSnapshot {
+        let _switch_guard = self
+            .preview_switch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.cancel_active_preview_op();
         self.audio_player.stop(false)
     }
 
     pub fn preview_close(&self) -> PlaybackSnapshot {
+        let _switch_guard = self
+            .preview_switch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.cancel_active_preview_op();
         self.audio_player.stop(true)
     }
@@ -1343,7 +1359,7 @@ impl ZusicAppService {
         None
     }
 
-    /// Start preview playback directly from a local audio file on disk.
+    /// Start preview playback directly from a local audio file on disk (streaming via `BufReader<File>`).
     pub fn start_preview_file(
         &self,
         song: SongInfo,
@@ -1352,31 +1368,37 @@ impl ZusicAppService {
         let op_id = Uuid::new_v4().simple().to_string();
         let cancel_token = CancellationToken::new();
 
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.shutdown {
-                return Err(AppError::cancelled(
-                    "ZusicAppService has been shut down.",
-                    None,
-                ));
-            }
-            if let Some(prev_id) = guard.active_preview_op.take() {
-                if let Some(prev_tok) = guard.operations.remove(&prev_id) {
-                    prev_tok.cancel();
+        let generation = {
+            let _switch_guard = self
+                .preview_switch_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    return Err(AppError::cancelled(
+                        "ZusicAppService has been shut down.",
+                        None,
+                    ));
                 }
+                if let Some(prev_id) = guard.active_preview_op.take() {
+                    if let Some(prev_tok) = guard.operations.remove(&prev_id) {
+                        prev_tok.cancel();
+                    }
+                }
+                guard.op_handles.retain(|_, h| !h.is_finished());
+                guard.operations.insert(op_id.clone(), cancel_token.clone());
+                guard.active_preview_op = Some(op_id.clone());
             }
-            guard.op_handles.retain(|_, h| !h.is_finished());
-            guard.operations.insert(op_id.clone(), cancel_token.clone());
-            guard.active_preview_op = Some(op_id.clone());
-        }
+            self.audio_player.begin_loading(song.clone())
+        };
 
-        let generation = self.audio_player.begin_loading(song.clone());
         let player = Arc::clone(&self.audio_player);
         let state = Arc::clone(&self.state);
         let op_id_task = op_id.clone();
 
         let jh = self.runtime_handle.spawn(async move {
-            let result: Result<Vec<u8>, String> = async {
+            let check_res: Result<(), String> = async {
                 if cancel_token.is_cancelled() {
                     return Err("试听已取消".to_string());
                 }
@@ -1386,12 +1408,7 @@ impl ZusicAppService {
                 if meta.len() == 0 {
                     return Err("本地音频文件为空".to_string());
                 }
-                if meta.len() > MAX_PREVIEW_AUDIO_BYTES as u64 {
-                    return Err("本地音频文件体积超出试听缓存上限 (80 MB)".to_string());
-                }
-                tokio::fs::read(&file_path)
-                    .await
-                    .map_err(|err| format!("读取本地音频文件失败: {err}"))
+                Ok(())
             }
             .await;
 
@@ -1406,9 +1423,9 @@ impl ZusicAppService {
             if cancel_token.is_cancelled() {
                 return;
             }
-            match result {
-                Ok(bytes) => {
-                    if let Err(err) = player.play_bytes(generation, song, bytes) {
+            match check_res {
+                Ok(()) => {
+                    if let Err(err) = player.play_file(generation, song, file_path) {
                         player.fail_loading(generation, err);
                     }
                 }
@@ -1438,25 +1455,30 @@ impl ZusicAppService {
         let op_id = Uuid::new_v4().simple().to_string();
         let cancel_token = CancellationToken::new();
 
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.shutdown {
-                return Err(AppError::cancelled(
-                    "ZusicAppService has been shut down.",
-                    None,
-                ));
-            }
-            if let Some(prev_id) = guard.active_preview_op.take() {
-                if let Some(prev_tok) = guard.operations.remove(&prev_id) {
-                    prev_tok.cancel();
+        let generation = {
+            let _switch_guard = self
+                .preview_switch_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    return Err(AppError::cancelled(
+                        "ZusicAppService has been shut down.",
+                        None,
+                    ));
                 }
+                if let Some(prev_id) = guard.active_preview_op.take() {
+                    if let Some(prev_tok) = guard.operations.remove(&prev_id) {
+                        prev_tok.cancel();
+                    }
+                }
+                guard.op_handles.retain(|_, h| !h.is_finished());
+                guard.operations.insert(op_id.clone(), cancel_token.clone());
+                guard.active_preview_op = Some(op_id.clone());
             }
-            guard.op_handles.retain(|_, h| !h.is_finished());
-            guard.operations.insert(op_id.clone(), cancel_token.clone());
-            guard.active_preview_op = Some(op_id.clone());
-        }
-
-        let generation = self.audio_player.begin_loading(song.clone());
+            self.audio_player.begin_loading(song.clone())
+        };
         let cfg = self.config();
         let http_client = Arc::clone(&self.http_client);
         let audio_probe = Arc::clone(&self.audio_probe);
@@ -2247,10 +2269,16 @@ async fn fetch_cover_with_mime(
         .trim()
         .to_string();
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp.next_chunk().await? {
-        if cancel.is_cancelled() {
-            return Err(AppError::cancelled("Cover fetch cancelled.", None));
-        }
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(AppError::cancelled("Cover fetch cancelled.", None));
+            }
+            res = resp.next_chunk() => res?,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         if bytes.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
             return Err(AppError::new(
                 ErrorCode::NetworkError,
@@ -2346,6 +2374,7 @@ async fn fetch_preview_audio_bytes(
             song.source.as_deref(),
         ));
     }
+    let mut expected_cap = 0usize;
     if let Some(cl_raw) = resp.header("content-length") {
         if let Ok(cl) = cl_raw.trim().parse::<u64>() {
             if cl > MAX_PREVIEW_AUDIO_BYTES as u64 {
@@ -2358,14 +2387,21 @@ async fn fetch_preview_audio_bytes(
                     song.source.as_deref(),
                 ));
             }
+            expected_cap = cl as usize;
         }
     }
     let content_type = resp.header("content-type").unwrap_or("").to_string();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.next_chunk().await? {
-        if cancel.is_cancelled() {
-            return Err(AppError::cancelled("试听已取消", song.source.as_deref()));
-        }
+    let mut bytes = Vec::with_capacity(expected_cap);
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(AppError::cancelled("试听已取消", song.source.as_deref()));
+            }
+            res = resp.next_chunk() => res?,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         if bytes.len().saturating_add(chunk.len()) > MAX_PREVIEW_AUDIO_BYTES {
             return Err(AppError::with_source(
                 ErrorCode::NetworkError,
@@ -3903,6 +3939,49 @@ mod tests {
         assert_eq!(snap.status, PlaybackStatus::Error);
         assert!(!snap.status.is_active());
         assert!(snap.error.as_deref().unwrap_or("").contains("HLS (m3u8)"));
+
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_phase_b_local_file_preview_streams_directly_without_ram_limit() {
+        use zusic_core::PlaybackStatus;
+
+        let wav = make_valid_pcm_wav_bytes(8_000, 30_000);
+        let tmp = tempfile::tempdir().unwrap();
+        let wav_path = tmp.path().join("local_stream.wav");
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let svc = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .build();
+
+        let song = SongInfo {
+            source: Some("Local".to_string()),
+            identifier: Some("local-wav-1".to_string()),
+            song_name: Some("Local Streamed Track".to_string()),
+            ..Default::default()
+        };
+        svc.start_preview_file(song, wav_path).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if svc.playback_snapshot().status == PlaybackStatus::Playing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let snap = svc.playback_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Playing);
+        assert!(
+            snap.duration_ms.unwrap_or(0) >= 29_000,
+            "expected ~30s probed duration from streamed local WAV, got {:?}",
+            snap.duration_ms
+        );
 
         svc.shutdown(true);
     }

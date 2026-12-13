@@ -851,3 +851,52 @@ fn test_playback_status_active_guards_idle_and_paused() {
     assert!(!PlaybackStatus::Paused.is_active());
     assert!(!PlaybackStatus::Error.is_active());
 }
+
+#[test]
+fn test_phase_b_header_ci_precedence_lrc_bom_and_windows_reserved_names() {
+    // 1. Layer 4 "Referer" must override Layer 2 lowercase "referer" (case-insensitive precedence)
+    let mut cfg = AppConfig::default();
+    cfg.global_headers.insert(
+        "referer".to_string(),
+        "https://wrong-layer2.example/".to_string(),
+    );
+    let mut call_ov = RequestOverrides::default();
+    call_ov.headers.insert(
+        "Referer".to_string(),
+        "https://right-layer4.example/".to_string(),
+    );
+    let merged = merge_request_overrides(
+        Some(&cfg),
+        None,
+        RequestPhase::Parse,
+        None,
+        None,
+        None,
+        Some(&call_ov),
+    );
+    let referer_entries: Vec<_> = merged
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .collect();
+    assert_eq!(referer_entries.len(), 1);
+    assert_eq!(referer_entries[0].1, "https://right-layer4.example/");
+
+    // 2. parse_lrc strips UTF-8 BOM, supports bare \r, keeps [男]/[Chorus] lyric brackets, and spaces between chained timestamps
+    let lrc = "\u{feff}[00:01.00][男]你好\r[00:02.00] [00:04.00][Chorus]Sing";
+    let parsed = parse_lrc(lrc);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].time_ms, 1_000);
+    assert_eq!(parsed[0].text, "[男]你好");
+    assert_eq!(parsed[1].time_ms, 2_000);
+    assert_eq!(parsed[1].text, "[Chorus]Sing");
+    assert_eq!(parsed[2].time_ms, 4_000);
+    assert_eq!(parsed[2].text, "[Chorus]Sing");
+
+    // 3. Windows reserved names with trailing spaces before dot or after truncation are escaped
+    assert_eq!(
+        sanitize_filename_windows("CON .flac", "_", None),
+        "CON _.flac"
+    );
+    assert_eq!(sanitize_filename_windows("CONCERT", "_", Some(3)), "CON_");
+}

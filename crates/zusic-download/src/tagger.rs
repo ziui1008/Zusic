@@ -90,15 +90,12 @@ where
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let stem = audio_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("audio");
     let ext = audio_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("bin");
-    let temp_name = format!(".{stem}.{:016x}.tmp.{ext}", fastrand::u64(..));
+    // Short temp filename prevents exceeding Windows MAX_PATH (260) when `audio_path` is long.
+    let temp_name = format!(".z{:08x}.tmp.{ext}", fastrand::u32(..));
     let temp_path = parent.join(temp_name);
     let _temp_guard = TempPathGuard::new(temp_path.clone());
 
@@ -598,19 +595,21 @@ impl TagWriter {
             source_id: song_info.and_then(|s| s.source.clone()),
             phase: RequestPhase::Download,
             allow_redirects: true,
+            stream: true,
             tls_fallback: true,
+            isolate_cookies: true,
             ..Default::default()
         };
         if let Some(song) = song_info {
             if !song.default_download_headers.is_empty() {
                 opts.base_headers = song.default_download_headers.clone();
             }
-            if !song.default_download_cookies.is_empty() {
-                opts.base_cookies = Some(song.default_download_cookies.clone().into());
-            }
         }
 
-        let resp = self.http_client.get(trimmed, opts, cancel.clone()).await?;
+        let mut resp = self
+            .http_client
+            .get_stream(trimmed, opts, cancel.clone())
+            .await?;
         let content_type = resp
             .header("content-type")
             .unwrap_or("")
@@ -631,7 +630,38 @@ impl TagWriter {
                 .to_ascii_lowercase()
         };
 
-        let data = resp.bytes().await?;
+        const MAX_TAG_COVER_BYTES: usize = 8 * 1024 * 1024;
+        if let Some(cl) = resp
+            .header("content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            if cl > MAX_TAG_COVER_BYTES {
+                return Err(AppError::new(
+                    ErrorCode::TaggingFailed,
+                    format!("Cover payload too large ({cl} bytes > {MAX_TAG_COVER_BYTES})"),
+                ));
+            }
+        }
+
+        let mut data = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(AppError::cancelled("Cover download cancelled", None));
+                }
+                next = resp.next_chunk() => next?,
+            };
+            let Some(bytes) = chunk else {
+                break;
+            };
+            if data.len().saturating_add(bytes.len()) > MAX_TAG_COVER_BYTES {
+                return Err(AppError::new(
+                    ErrorCode::TaggingFailed,
+                    format!("Cover payload exceeded {MAX_TAG_COVER_BYTES} bytes limit"),
+                ));
+            }
+            data.extend_from_slice(&bytes);
+        }
         if data.is_empty() {
             return Err(AppError::new(
                 ErrorCode::TaggingFailed,
@@ -984,6 +1014,12 @@ fn sniff_image_mime(data: &[u8], fallback: &str) -> String {
         "image/jpeg".to_string()
     } else if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         "image/png".to_string()
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "image/webp".to_string()
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "image/gif".to_string()
+    } else if data.starts_with(b"BM") {
+        "image/bmp".to_string()
     } else {
         fallback.to_string()
     }

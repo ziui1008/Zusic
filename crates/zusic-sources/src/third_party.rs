@@ -211,29 +211,46 @@ where
     Fut: std::future::Future<Output = Result<T, AppError>>,
 {
     let tracker = ctx.http_client.health_tracker();
-    if !bypass_circuit && !tracker.try_acquire_attempt(key) {
-        return Ok(EndpointAttempt::Skipped);
-    }
+    let permit = if bypass_circuit {
+        None
+    } else {
+        match tracker.acquire_attempt(key) {
+            Some(p) => Some(p),
+            None => return Ok(EndpointAttempt::Skipped),
+        }
+    };
 
     match op().await {
         Ok(val) => {
             if is_hit(&val) {
-                tracker.record_success(key);
+                if let Some(p) = permit {
+                    p.record_success();
+                } else {
+                    tracker.record_success(key);
+                }
                 Ok(EndpointAttempt::Hit(val))
             } else {
-                tracker.release_probe(key);
+                if let Some(p) = permit {
+                    p.record_no_hit();
+                }
                 Ok(EndpointAttempt::NoHit(val))
             }
         }
         Err(err) if err.code == ErrorCode::Cancelled => {
-            tracker.release_probe(key);
+            // Dropping `permit` releases ONLY its own half-open probe generation; bypass_circuit
+            // does not touch other callers' active probes.
+            drop(permit);
             Err(err)
         }
         Err(err) => {
             if is_endpoint_failure_error(&err) {
-                tracker.record_failure(key);
+                if let Some(p) = permit {
+                    p.record_failure();
+                } else {
+                    tracker.record_failure(key);
+                }
             } else {
-                tracker.release_probe(key);
+                drop(permit);
             }
             Ok(EndpointAttempt::Failed)
         }

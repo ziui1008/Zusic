@@ -1512,6 +1512,8 @@ async fn run_download_task(
     if cancel_token.is_cancelled() {
         {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused_tasks.remove(&task_id);
+            guard.resume_meta.remove(&task_id);
             if let Some(t) = guard.tasks.get_mut(&task_id) {
                 t.status = TaskStatus::Cancelled;
                 t.error_message = Some("Cancelled".to_string());
@@ -1566,8 +1568,10 @@ async fn run_download_task(
         })
     };
 
-    if let (Some(cb), Some(ref completed_task)) = (on_completed.as_ref(), completed_snapshot) {
-        cb(completed_task);
+    if let (Some(cb), Some(completed_task)) = (on_completed.as_ref().cloned(), completed_snapshot) {
+        // Run blocking history serialization/disk I/O on Tokio's blocking pool so it never
+        // stalls async worker threads, while still finishing before `TaskStatus::Completed` is published.
+        let _ = tokio::task::spawn_blocking(move || cb(&completed_task)).await;
     }
 
     let snap_total = {
@@ -1733,14 +1737,20 @@ where
         let mut base_headers = song.default_download_headers.clone();
         if existing_len > 0 {
             base_headers.insert("Range".to_string(), format!("bytes={existing_len}-"));
-            if let Some(validator) = resume_meta
+            // RFC 9110 §13.1.5: If-Range requires a strong ETag (never `W/"..."`) or HTTP-date.
+            let strong_etag = resume_meta
                 .etag
                 .as_deref()
-                .or(resume_meta.last_modified.as_deref())
-            {
-                if !validator.trim().is_empty() {
-                    base_headers.insert("If-Range".to_string(), validator.trim().to_string());
-                }
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.starts_with("W/") && !v.starts_with("w/"));
+            if let Some(validator) = strong_etag.or_else(|| {
+                resume_meta
+                    .last_modified
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            }) {
+                base_headers.insert("If-Range".to_string(), validator.to_string());
             }
         }
 
@@ -1777,6 +1787,17 @@ where
         }
 
         if resp.status_code >= 400 {
+            let retryable_http = matches!(resp.status_code, 408 | 429 | 500..=599);
+            if existing_len > 0 && retryable_http && attempt < max_stream_retries {
+                attempt += 1;
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250 * attempt as u64)) => {}
+                }
+                continue;
+            }
             return Err(AppError::with_source(
                 ErrorCode::NetworkError,
                 format!("HTTP {} for {}", resp.status_code, resp.url),
@@ -1784,7 +1805,15 @@ where
             ));
         }
 
-        if let Some(etag) = resp.header("etag").map(str::trim).filter(|v| !v.is_empty()) {
+        if resp.status_code == 200 {
+            // Clear stale validators when server restarts with a fresh full 200 OK representation.
+            *resume_meta = ResumeMeta::default();
+        }
+        if let Some(etag) = resp
+            .header("etag")
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.starts_with("W/") && !v.starts_with("w/"))
+        {
             resume_meta.etag = Some(etag.to_string());
         }
         if let Some(lm) = resp

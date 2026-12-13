@@ -2721,3 +2721,115 @@ async fn test_p0_queued_pause_resume_never_spawns_duplicate_concurrent_workers()
     assert_eq!(std::fs::read(&out2).unwrap(), b"TARGET_PAYLOAD_OK");
     mgr.shutdown_and_wait(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_phase_b_hls_aes256_odd_iv_and_weak_etag_resume_retry() {
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. HLS AES-192/256-CBC classification and odd-length hex IV padding
+    assert_eq!(
+        HlsDownloader::classify_encryption_method("AES-192-CBC"),
+        "CBC"
+    );
+    assert_eq!(
+        HlsDownloader::classify_encryption_method("AES-256-CBC"),
+        "CBC"
+    );
+    let iv = HlsDownloader::derive_iv(Some("0x1"), 0);
+    assert_eq!(iv[15], 0x01);
+    assert!(iv[..15].iter().all(|&b| b == 0));
+
+    // 2. Weak ETag must NOT be sent in If-Range (falls back to Last-Modified), and 503 during resume retries cleanly
+    let seen_if_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_if_ranges_c = Arc::clone(&seen_if_ranges);
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_num_c = Arc::clone(&call_num);
+
+    let transport = Arc::new(MockTransport::new(move |req: &TransportRequest| {
+        let n = call_num_c.fetch_add(1, Ordering::SeqCst);
+        let if_range = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("if-range"))
+            .map(|(_, v)| v.clone());
+        seen_if_ranges_c.lock().unwrap().push(if_range);
+
+        match n {
+            0 => {
+                // First partial attempt returns weak ETag + Last-Modified + truncated body
+                let mut h = BTreeMap::new();
+                h.insert("etag".to_string(), "W/\"weak-123\"".to_string());
+                h.insert(
+                    "last-modified".to_string(),
+                    "Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
+                );
+                h.insert("content-length".to_string(), "10".to_string());
+                Ok(TransportResponse::from_bytes(
+                    200,
+                    &req.url,
+                    h,
+                    b"01234".to_vec(),
+                ))
+            }
+            1 => {
+                // Transient 503 on resume must be retried instead of failing immediately
+                Ok(TransportResponse::from_bytes(
+                    503,
+                    &req.url,
+                    BTreeMap::new(),
+                    Vec::new(),
+                ))
+            }
+            _ => {
+                let mut h = BTreeMap::new();
+                h.insert("content-range".to_string(), "bytes 5-9/10".to_string());
+                h.insert("content-length".to_string(), "5".to_string());
+                Ok(TransportResponse::from_bytes(
+                    206,
+                    &req.url,
+                    h,
+                    b"56789".to_vec(),
+                ))
+            }
+        }
+    }));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = AppConfig {
+        work_dir: tmp.path().to_string_lossy().into_owned(),
+        auto_supplement_tags: false,
+        ..AppConfig::default()
+    };
+    let client = Arc::new(HttpClient::with_transport(cfg.clone(), transport));
+    let mgr = DownloadManager::new(cfg, Arc::new(EventBus::new()), client);
+
+    let song = SongInfo {
+        source: Some("QQMusicClient".to_string()),
+        song_name: Some("WeakEtagResume".to_string()),
+        ext: Some("mp3".to_string()),
+        identifier: Some("we-1".to_string()),
+        download_url: Some("https://cdn.test/we.mp3".to_string()),
+        ..SongInfo::default()
+    };
+    let task = mgr.enqueue(&[song], "q").unwrap().pop().unwrap();
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&task.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000,
+        )
+        .await
+    );
+    let out = PathBuf::from(mgr.get_task(&task.task_id).unwrap().output_path.unwrap());
+    assert_eq!(std::fs::read(&out).unwrap(), b"0123456789");
+
+    let recorded_if_ranges = seen_if_ranges.lock().unwrap().clone();
+    assert!(recorded_if_ranges.len() >= 3);
+    assert_eq!(
+        recorded_if_ranges[1].as_deref(),
+        Some("Wed, 21 Oct 2026 07:28:00 GMT"),
+        "If-Range must skip weak ETag and use Last-Modified"
+    );
+    mgr.shutdown_and_wait(true).await;
+}

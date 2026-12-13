@@ -289,25 +289,42 @@ impl QianqianAdapter {
             json_as_string(search_result.get("lyric")).filter(|u| u.starts_with("http"))
         {
             self.helper.check_cancelled(cancel)?;
+            let is_first_party_lrc = url::Url::parse(&lyric_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                .is_some_and(|h| h == "91q.com" || h.ends_with(".91q.com"));
+            let lrc_headers = if is_first_party_lrc {
+                Some(&extra_headers)
+            } else {
+                None
+            };
             match self
                 .helper
                 .get(
                     ctx,
                     &lyric_url,
                     RequestPhase::Parse,
-                    Some(&extra_headers),
+                    lrc_headers,
                     None,
-                    request_overrides,
+                    if is_first_party_lrc {
+                        request_overrides
+                    } else {
+                        None
+                    },
                     cancel,
                 )
                 .await
             {
-                Ok(lrc_resp) => {
-                    let lrc_txt = clean_lrc(Some(&lrc_resp.text().await?));
-                    if !lrc_txt.is_empty() && lrc_txt != "NULL" {
-                        song_info.lyric = Some(lrc_txt);
+                Ok(lrc_resp) => match lrc_resp.text().await {
+                    Ok(raw) => {
+                        let lrc_txt = clean_lrc(Some(&raw));
+                        if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                            song_info.lyric = Some(lrc_txt);
+                        }
                     }
-                }
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => {}
+                },
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
                 Err(_) => {}
             }
@@ -618,7 +635,7 @@ impl SourceAdapter for QianqianAdapter {
                 &["data", "trackCount"],
             ))
             .unwrap_or(0.0);
-            if total_count <= tracks_in_playlist.len() as f64 {
+            if (total_count > 0.0 && tracks_in_playlist.len() as f64 >= total_count) || page > 200 {
                 break;
             }
         }

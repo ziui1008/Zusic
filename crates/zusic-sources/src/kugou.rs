@@ -1209,67 +1209,88 @@ impl KugouAdapter {
             ],
         );
 
-        match self
-            .helper
-            .get(
-                ctx,
-                &krc_url,
-                RequestPhase::Parse,
-                None,
-                None,
-                request_overrides,
-                cancel,
-            )
-            .await
-        {
-            Ok(krc_resp) => {
-                let mut lrc_json = resp2json(&krc_resp.bytes().await?);
-                if let (Some(cand_id), Some(accesskey)) = (
-                    json_as_string(safe_extract_from_dict(
-                        &lrc_json,
-                        &["candidates", "0", "id"],
-                    )),
-                    json_as_string(safe_extract_from_dict(
-                        &lrc_json,
-                        &["candidates", "0", "accesskey"],
-                    )),
-                ) {
-                    let dl_lrc_url = format!(
-                        "https://lyrics.kugou.com/download?ver=1&client=pc&id={cand_id}&accesskey={accesskey}&fmt=lrc&charset=utf8"
-                    );
-                    if let Ok(dl_resp) = self
-                        .helper
-                        .get(
-                            ctx,
-                            &dl_lrc_url,
-                            RequestPhase::Parse,
-                            None,
-                            None,
-                            request_overrides,
-                            cancel,
-                        )
-                        .await
-                    {
-                        let dl_json = resp2json(&dl_resp.bytes().await?);
-                        if let Some(obj) = lrc_json.as_object_mut() {
-                            obj.insert("lyrics.kugou.com/download".to_string(), dl_json.clone());
-                        }
-                        if let Some(content_b64) = json_as_string(dl_json.get("content")) {
-                            if let Ok(decoded) = BASE64_STANDARD.decode(content_b64.trim()) {
-                                let lrc_txt = clean_lrc(Some(&String::from_utf8_lossy(&decoded)));
-                                if let Some(obj) = chosen.raw_data.as_object_mut() {
-                                    obj.insert("lyric".to_string(), lrc_json);
-                                }
-                                if !lrc_txt.is_empty() && lrc_txt != "NULL" {
-                                    chosen.lyric = Some(lrc_txt);
+        if chosen.lyric.is_none() {
+            match self
+                .helper
+                .get(
+                    ctx,
+                    &krc_url,
+                    RequestPhase::Parse,
+                    None,
+                    None,
+                    request_overrides,
+                    cancel,
+                )
+                .await
+            {
+                Ok(krc_resp) => match krc_resp.bytes().await {
+                    Ok(krc_bytes) => {
+                        let mut lrc_json = resp2json(&krc_bytes);
+                        if let (Some(cand_id), Some(accesskey)) = (
+                            json_as_string(safe_extract_from_dict(
+                                &lrc_json,
+                                &["candidates", "0", "id"],
+                            )),
+                            json_as_string(safe_extract_from_dict(
+                                &lrc_json,
+                                &["candidates", "0", "accesskey"],
+                            )),
+                        ) {
+                            let dl_lrc_url = format!(
+                                "https://lyrics.kugou.com/download?ver=1&client=pc&id={cand_id}&accesskey={accesskey}&fmt=lrc&charset=utf8"
+                            );
+                            if let Ok(dl_resp) = self
+                                .helper
+                                .get(
+                                    ctx,
+                                    &dl_lrc_url,
+                                    RequestPhase::Parse,
+                                    None,
+                                    None,
+                                    request_overrides,
+                                    cancel,
+                                )
+                                .await
+                            {
+                                match dl_resp.bytes().await {
+                                    Ok(dl_bytes) => {
+                                        let dl_json = resp2json(&dl_bytes);
+                                        if let Some(obj) = lrc_json.as_object_mut() {
+                                            obj.insert(
+                                                "lyrics.kugou.com/download".to_string(),
+                                                dl_json.clone(),
+                                            );
+                                        }
+                                        if let Some(content_b64) =
+                                            json_as_string(dl_json.get("content"))
+                                        {
+                                            if let Ok(decoded) =
+                                                BASE64_STANDARD.decode(content_b64.trim())
+                                            {
+                                                let lrc_txt = clean_lrc(Some(
+                                                    &String::from_utf8_lossy(&decoded),
+                                                ));
+                                                if let Some(obj) = chosen.raw_data.as_object_mut() {
+                                                    obj.insert("lyric".to_string(), lrc_json);
+                                                }
+                                                if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                                                    chosen.lyric = Some(lrc_txt);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                                    Err(_) => {}
                                 }
                             }
                         }
                     }
-                }
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => {}
+                },
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => {}
             }
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-            Err(_) => {}
         }
 
         Ok(chosen)
@@ -1607,7 +1628,12 @@ impl SourceAdapter for KugouAdapter {
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
                 Err(_) => break,
             };
-            let playlist_result = resp2json(&resp.bytes().await?);
+            let body = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => break,
+            };
+            let playlist_result = resp2json(&body);
             let page_items = safe_extract_from_dict(&playlist_result, &["data", "info"])
                 .and_then(|v| v.as_array())
                 .cloned()
@@ -1624,7 +1650,7 @@ impl SourceAdapter for KugouAdapter {
             let total_count =
                 json_as_f64(safe_extract_from_dict(&playlist_result, &["data", "count"]))
                     .unwrap_or(0.0);
-            if total_count <= tracks_in_playlist.len() as f64 {
+            if (total_count > 0.0 && tracks_in_playlist.len() as f64 >= total_count) || page > 200 {
                 break;
             }
         }

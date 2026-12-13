@@ -1341,3 +1341,70 @@ async fn test_p0_isolated_cookies_strip_request_overrides_and_tls_fallback_harde
     let sent_after = fallback_reqs.lock().unwrap().clone();
     assert!(!sent_after.last().unwrap().cookies.contains_key("POISON"));
 }
+
+#[test]
+fn test_phase_b_raii_health_permit_no_hit_and_probe_html_rejection() {
+    // 1. Dropping AttemptPermit releases half-open probe immediately (no 90s leak on abort)
+    let tracker = EndpointHealthTracker::with_cooldown(std::time::Duration::from_millis(20));
+    tracker.record_failure("ep:abort");
+    tracker.record_failure("ep:abort");
+    assert!(tracker.acquire_attempt("ep:abort").is_none());
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let permit1 = tracker
+        .acquire_attempt("ep:abort")
+        .expect("cooldown elapsed; first half-open probe allowed");
+    assert!(
+        tracker.acquire_attempt("ep:abort").is_none(),
+        "second concurrent probe blocked while permit1 is live"
+    );
+    drop(permit1); // Simulates aborted future drop
+    let permit2 = tracker
+        .acquire_attempt("ep:abort")
+        .expect("dropping permit1 must immediately release half-open probe");
+    permit2.record_success();
+    assert!(!tracker.is_circuit_open("ep:abort"));
+
+    // 2. 6 consecutive NoHits open the circuit breaker
+    for _ in 0..6 {
+        let p = tracker
+            .acquire_attempt("ep:nohit")
+            .expect("closed before threshold");
+        p.record_no_hit();
+    }
+    assert!(
+        tracker.is_circuit_open("ep:nohit"),
+        "6 consecutive NoHits must trip circuit breaker"
+    );
+
+    // 3. AudioProbe rejects text/html and HTML error body even when URL ends with .mp3
+    let probe = AudioProbe::new(Arc::new(HttpClient::new(AppConfig::default())));
+    let mut reason = Vec::new();
+    assert_eq!(
+        probe.infer_ext(
+            "https://cdn.example/song.mp3",
+            None,
+            Some("text/html; charset=utf-8"),
+            None,
+            b"<!DOCTYPE html><html>403 Forbidden</html>",
+            &mut reason,
+        ),
+        None
+    );
+
+    // 4. HTTP 206 with unknown total (`bytes 0-8191/*`) must NOT report slice Content-Length as total size
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("content-range".to_string(), "bytes 0-8191/*".to_string());
+    hdrs.insert("content-length".to_string(), "8192".to_string());
+    assert_eq!(
+        AudioProbe::parse_size_from_headers_with_status(&hdrs, 206),
+        None
+    );
+
+    // 5. Content-Disposition prefers RFC 6266 filename*= over earlier filename=
+    let cd = r#"attachment; filename="fallback.mp3"; filename*=UTF-8''real%20track.flac"#;
+    assert_eq!(
+        AudioProbe::extract_filename_from_cd(Some(cd)).as_deref(),
+        Some("real track.flac")
+    );
+}

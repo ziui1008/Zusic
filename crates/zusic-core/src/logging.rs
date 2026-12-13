@@ -139,11 +139,39 @@ impl RingBufferLayer {
     }
 }
 
+thread_local! {
+    static IN_RING_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct RingLogReentrancyGuard;
+
+impl RingLogReentrancyGuard {
+    fn try_enter() -> Option<Self> {
+        IN_RING_LOG.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for RingLogReentrancyGuard {
+    fn drop(&mut self) {
+        IN_RING_LOG.with(|flag| flag.set(false));
+    }
+}
+
 impl<S> Layer<S> for RingBufferLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let Some(_reentrancy_guard) = RingLogReentrancyGuard::try_enter() else {
+            return;
+        };
         let meta = event.metadata();
         if *meta.level() > self.level_filter {
             return;
@@ -190,8 +218,59 @@ pub struct SyncFileMakeWriter {
 
 struct RotatingLogFile {
     path: PathBuf,
-    file: fs::File,
+    file: Option<fs::File>,
     bytes_written: u64,
+    next_rotate_retry: Option<std::time::Instant>,
+}
+
+impl RotatingLogFile {
+    fn ensure_open(&mut self) -> std::io::Result<&mut fs::File> {
+        if self.file.is_none() {
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.bytes_written = f.metadata().map(|m| m.len()).unwrap_or(self.bytes_written);
+            self.file = Some(f);
+        }
+        Ok(self.file.as_mut().expect("log file opened"))
+    }
+
+    fn write_atomic_event(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let can_rotate = self
+            .next_rotate_retry
+            .is_none_or(|retry_at| now >= retry_at);
+        if can_rotate && self.bytes_written.saturating_add(data.len() as u64) > MAX_LOG_FILE_BYTES {
+            if let Some(mut f) = self.file.take() {
+                let _ = f.flush();
+                // Drop handle BEFORE rename so Windows does not reject renaming an open file.
+            }
+            let rotated = self.path.with_file_name(format!(
+                "{}.1",
+                self.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("zusic.log")
+            ));
+            let _ = fs::remove_file(&rotated);
+            if fs::rename(&self.path, &rotated).is_ok() {
+                self.bytes_written = 0;
+                self.next_rotate_retry = None;
+            } else {
+                // Avoid thrashing rename on every subsequent log line while locked externally.
+                self.next_rotate_retry = Some(now + std::time::Duration::from_secs(30));
+            }
+        }
+        let f = self.ensure_open()?;
+        f.write_all(data)?;
+        let _ = f.flush();
+        self.bytes_written = self.bytes_written.saturating_add(data.len() as u64);
+        Ok(())
+    }
 }
 
 impl SyncFileMakeWriter {
@@ -201,8 +280,9 @@ impl SyncFileMakeWriter {
         Ok(Self {
             inner: Arc::new(Mutex::new(RotatingLogFile {
                 path: path.to_path_buf(),
-                file: f,
+                file: Some(f),
                 bytes_written: initial_len,
+                next_rotate_retry: None,
             })),
         })
     }
@@ -210,41 +290,29 @@ impl SyncFileMakeWriter {
 
 pub struct SyncFileWriterGuard {
     inner: Arc<Mutex<RotatingLogFile>>,
+    buf: Vec<u8>,
 }
 
 impl Write for SyncFileWriterGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.bytes_written.saturating_add(buf.len() as u64) > MAX_LOG_FILE_BYTES {
-            let _ = guard.file.flush();
-            let rotated = guard.path.with_file_name(format!(
-                "{}.1",
-                guard
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("zusic.log")
-            ));
-            let _ = fs::remove_file(&rotated);
-            if fs::rename(&guard.path, &rotated).is_ok() {
-                if let Ok(fresh) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&guard.path)
-                {
-                    guard.file = fresh;
-                    guard.bytes_written = 0;
-                }
-            }
-        }
-        let n = guard.file.write(buf)?;
-        guard.bytes_written = guard.bytes_written.saturating_add(n as u64);
-        Ok(n)
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.file.flush()
+        let res = guard.write_atomic_event(&self.buf);
+        self.buf.clear();
+        res
+    }
+}
+
+impl Drop for SyncFileWriterGuard {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -254,6 +322,7 @@ impl<'a> MakeWriter<'a> for SyncFileMakeWriter {
     fn make_writer(&'a self) -> Self::Writer {
         SyncFileWriterGuard {
             inner: Arc::clone(&self.inner),
+            buf: Vec::with_capacity(256),
         }
     }
 }

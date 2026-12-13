@@ -13,7 +13,7 @@ pub use cookies::{
     cookies2dict, cookies2string, cookies_map_to_string, cookies_pairs_to_string,
     cookies_str_to_dict, format_cookie_pair, try_cookies_from_json_value,
 };
-pub use health::EndpointHealthTracker;
+pub use health::{AttemptPermit, EndpointHealthTracker};
 pub use hosts::*;
 pub use http_client::{HttpClient, HttpRequestOptions, DEFAULT_USER_AGENT};
 pub use text::{

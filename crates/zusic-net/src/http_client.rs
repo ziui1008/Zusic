@@ -262,18 +262,9 @@ impl HttpClient {
 
         // Deduplicate headers case-insensitively so lowercase keys (e.g. `user-agent`)
         // never emit duplicate headers alongside canonical keys.
-        let mut deduped_headers = BTreeMap::new();
-        for (k, v) in merged.headers {
-            if let Some(existing_key) = deduped_headers
-                .keys()
-                .find(|existing: &&String| existing.eq_ignore_ascii_case(&k))
-                .cloned()
-            {
-                deduped_headers.remove(&existing_key);
-            }
-            deduped_headers.insert(k, v);
-        }
-        merged.headers = deduped_headers;
+        // `merge_request_overrides` already deduplicates headers case-insensitively in strict
+        // 4-layer precedence order; do not re-dedup in BTreeMap ASCII order (which would invert
+        // precedence between `"Referer"` and `"referer"`).
 
         if opts.isolate_cookies {
             merged.headers.retain(|k, _| {

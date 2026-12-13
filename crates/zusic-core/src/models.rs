@@ -517,22 +517,29 @@ pub fn sanitize_filename_windows(value: &str, replacement: &str, max_len: Option
         }
     }
 
-    // Handle Windows reserved names (both bare "CON" and with extension "CON.txt")
-    let out = if let Some(dot_idx) = replaced.find('.') {
-        let (stem, rest) = replaced.split_at(dot_idx);
-        if is_windows_reserved_name(stem) {
-            format!("{stem}_{rest}")
+    fn escape_reserved_component(raw: String) -> String {
+        if let Some(dot_idx) = raw.find('.') {
+            let (stem, rest) = raw.split_at(dot_idx);
+            if is_windows_reserved_name(stem.trim_end_matches([' ', '.'])) {
+                format!("{stem}_{rest}")
+            } else {
+                raw
+            }
+        } else if is_windows_reserved_name(raw.trim_end_matches([' ', '.'])) {
+            format!("{raw}_")
         } else {
-            replaced
+            raw
         }
-    } else if is_windows_reserved_name(&replaced) {
-        format!("{replaced}_")
-    } else {
-        replaced
-    };
+    }
+
+    // Handle Windows reserved names (bare "CON", "CON.txt", and trailing-space "CON .txt")
+    let out = escape_reserved_component(replaced);
 
     match max_len {
-        Some(limit) if out.chars().count() > limit => out.chars().take(limit).collect(),
+        Some(limit) if out.chars().count() > limit => {
+            let truncated: String = out.chars().take(limit).collect();
+            escape_reserved_component(truncated)
+        }
         _ => out,
     }
 }
@@ -685,7 +692,10 @@ impl SongInfo {
             let mut safe_stem: String = stem.chars().take(max_stem_len).collect();
             safe_stem = safe_stem.trim_end_matches([' ', '.']).to_string();
             if safe_stem.is_empty() {
-                safe_stem = digest[..8].to_string();
+                safe_stem = digest[..max_stem_len.min(8)].to_string();
+            }
+            if is_windows_reserved_name(&safe_stem) {
+                safe_stem.push('_');
             }
             let candidate = output_dir.join(format!("{safe_stem}{ext}"));
             if !was_truncated || !candidate.exists() {

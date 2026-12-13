@@ -85,12 +85,14 @@ fn parse_offset_tag(tag: &str) -> Option<i64> {
 /// - Skips metadata header tags (`[ti:...]`, `[ar:...]`, `[al:...]`, etc.) and blank lyric texts.
 /// - Returns an empty `Vec` for plain untimestamped lyrics so callers can fall back cleanly.
 pub fn parse_lrc(raw: &str) -> Vec<LrcLine> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut offset_ms: i64 = 0;
     let mut parsed: Vec<(u64, usize, String)> = Vec::new();
     let mut seq: usize = 0;
 
-    for raw_line in raw.lines() {
-        let line = raw_line.trim();
+    let normalized_raw = raw.replace("\r\n", "\n");
+    for raw_line in normalized_raw.split(['\n', '\r']) {
+        let line = raw_line.trim().trim_start_matches('\u{feff}').trim();
         if line.is_empty() {
             continue;
         }
@@ -104,13 +106,20 @@ pub fn parse_lrc(raw: &str) -> Vec<LrcLine> {
             let tag = &after_open[..close_idx];
             if let Some(ts) = parse_timestamp_ms(tag) {
                 timestamps.push(ts);
-                cursor = &after_open[close_idx + 1..];
+                cursor = after_open[close_idx + 1..].trim_start_matches([' ', '\t']);
             } else if let Some(off) = parse_offset_tag(tag) {
                 offset_ms = off;
-                cursor = &after_open[close_idx + 1..];
+                cursor = after_open[close_idx + 1..].trim_start_matches([' ', '\t']);
+            } else if timestamps.is_empty()
+                && tag.split_once(':').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic())
+                })
+            {
+                // Non-timestamp metadata header tag like [ti:...], [ar:...], [al:...], [by:...]
+                cursor = after_open[close_idx + 1..].trim_start_matches([' ', '\t']);
             } else {
-                // Non-timestamp metadata tag like [ti:...], [ar:...], [al:...], [by:...]
-                cursor = &after_open[close_idx + 1..];
+                // Preserve bracketed lyric text like [男]你好 or [Chorus] after timestamps.
+                break;
             }
         }
 
@@ -133,7 +142,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LrcLine> {
         .into_iter()
         .map(|(ts, order, text)| {
             // Standard LRC offset: positive shifts lyrics earlier, negative delays them.
-            let adjusted = (ts as i128 - offset_ms as i128).max(0) as u64;
+            let adjusted = (ts as i128 - offset_ms as i128).clamp(0, u64::MAX as i128) as u64;
             (adjusted, order, text)
         })
         .collect();

@@ -729,30 +729,36 @@ impl KuwoAdapter {
         }
 
         // Supplement lyric
-        let encoded_params = KuwoCryptoUtils::build_lyrics_params(&song_id, true);
-        let lrc_url = format!("http://newlyric.kuwo.cn/newlyric.lrc?{encoded_params}");
-        match self
-            .helper
-            .get(
-                ctx,
-                &lrc_url,
-                RequestPhase::Parse,
-                None,
-                None,
-                request_overrides,
-                cancel,
-            )
-            .await
-        {
-            Ok(lrc_resp) => {
-                let raw_lrc = KuwoCryptoUtils::decode_lyrics(&lrc_resp.bytes().await?, true);
-                let lyric = clean_lrc(Some(&KuwoCryptoUtils::convert_raw_lrc(&raw_lrc)));
-                if !lyric.is_empty() && lyric != "NULL" {
-                    chosen.lyric = Some(lyric);
-                }
+        if chosen.lyric.is_none() {
+            let encoded_params = KuwoCryptoUtils::build_lyrics_params(&song_id, true);
+            let lrc_url = format!("http://newlyric.kuwo.cn/newlyric.lrc?{encoded_params}");
+            match self
+                .helper
+                .get(
+                    ctx,
+                    &lrc_url,
+                    RequestPhase::Parse,
+                    None,
+                    None,
+                    request_overrides,
+                    cancel,
+                )
+                .await
+            {
+                Ok(lrc_resp) => match lrc_resp.bytes().await {
+                    Ok(lrc_bytes) => {
+                        let raw_lrc = KuwoCryptoUtils::decode_lyrics(&lrc_bytes, true);
+                        let lyric = clean_lrc(Some(&KuwoCryptoUtils::convert_raw_lrc(&raw_lrc)));
+                        if !lyric.is_empty() && lyric != "NULL" {
+                            chosen.lyric = Some(lyric);
+                        }
+                    }
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => {}
+                },
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => {}
             }
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-            Err(_) => {}
         }
 
         Ok(chosen)
@@ -1114,7 +1120,7 @@ impl SourceAdapter for KuwoAdapter {
             let total_count =
                 json_as_f64(safe_extract_from_dict(&playlist_result, &["data", "total"]))
                     .unwrap_or(0.0);
-            if total_count <= tracks_in_playlist.len() as f64 {
+            if (total_count > 0.0 && tracks_in_playlist.len() as f64 >= total_count) || page > 200 {
                 break;
             }
         }

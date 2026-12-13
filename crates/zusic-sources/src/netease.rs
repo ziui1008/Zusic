@@ -1304,8 +1304,25 @@ impl NeteaseAdapter {
             }
             return Ok(self.empty_song());
         }
+        const MAX_MANSHUO_INLINE_BYTES: u64 = 16 * 1024 * 1024;
+        if let Some(cl) = resp
+            .header("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            if cl > MAX_MANSHUO_INLINE_BYTES {
+                tracing::debug!(
+                    "Skipping manshuo inline audio ({} bytes > {} cap) during parse",
+                    cl,
+                    MAX_MANSHUO_INLINE_BYTES
+                );
+                return Ok(self.empty_song());
+            }
+        }
         let raw_bytes = resp.bytes().await?;
         let size_bytes = raw_bytes.len() as u64;
+        if size_bytes > MAX_MANSHUO_INLINE_BYTES {
+            return Ok(self.empty_song());
+        }
         let probe = AudioProbeResult {
             ok: true,
             ctype: content_type,
@@ -1643,34 +1660,41 @@ impl NeteaseAdapter {
         ])
         .into_bytes();
 
-        match self
-            .helper
-            .post(
-                ctx,
-                "https://interface3.music.163.com/api/song/lyric",
-                RequestPhase::Parse,
-                Some(&lrc_headers),
-                None,
-                request_overrides,
-                Some(lrc_body),
-                cancel,
-            )
-            .await
-        {
-            Ok(lrc_resp) => {
-                let lrc_json = resp2json(&lrc_resp.bytes().await?);
-                let lrc_txt = clean_lrc(
-                    json_as_string(safe_extract_from_dict(&lrc_json, &["lrc", "lyric"])).as_deref(),
-                );
-                if let Some(obj) = chosen.raw_data.as_object_mut() {
-                    obj.insert("lyric".to_string(), lrc_json);
-                }
-                if !lrc_txt.is_empty() && lrc_txt != "NULL" {
-                    chosen.lyric = Some(lrc_txt);
-                }
+        if chosen.lyric.is_none() {
+            match self
+                .helper
+                .post(
+                    ctx,
+                    "https://interface3.music.163.com/api/song/lyric",
+                    RequestPhase::Parse,
+                    Some(&lrc_headers),
+                    None,
+                    request_overrides,
+                    Some(lrc_body),
+                    cancel,
+                )
+                .await
+            {
+                Ok(lrc_resp) => match lrc_resp.bytes().await {
+                    Ok(bytes) => {
+                        let lrc_json = resp2json(&bytes);
+                        let lrc_txt = clean_lrc(
+                            json_as_string(safe_extract_from_dict(&lrc_json, &["lrc", "lyric"]))
+                                .as_deref(),
+                        );
+                        if let Some(obj) = chosen.raw_data.as_object_mut() {
+                            obj.insert("lyric".to_string(), lrc_json);
+                        }
+                        if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                            chosen.lyric = Some(lrc_txt);
+                        }
+                    }
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => {}
+                },
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => {}
             }
-            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-            Err(_) => {}
         }
 
         if chosen.duration_s.unwrap_or(0) == 0

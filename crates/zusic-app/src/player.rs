@@ -3,7 +3,9 @@
 //! Owns a lazily-spawned dedicated audio thread so WASAPI `OutputStream` stays thread-affine
 //! and consumes 0% CPU whenever playback is Idle, Paused, or Error.
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufReader, Cursor};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -26,11 +28,31 @@ pub fn probe_audio_bytes(bytes: &[u8]) -> Result<Option<u64>, String> {
     Ok(decoder.total_duration().map(|d| d.as_millis() as u64))
 }
 
+/// Validate a local audio file via streaming `BufReader<File>` without loading the file into RAM.
+pub fn probe_audio_file(path: &Path) -> Result<Option<u64>, String> {
+    let file = File::open(path).map_err(|err| format!("无法打开本地音频文件: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("无法读取本地音频文件信息: {err}"))?;
+    if meta.len() == 0 {
+        return Err("本地音频文件为空".to_string());
+    }
+    let decoder = Decoder::new(BufReader::new(file))
+        .map_err(|err| format!("不支持或损坏的本地音频格式: {err}"))?;
+    Ok(decoder.total_duration().map(|d| d.as_millis() as u64))
+}
+
 enum PlayerCommand {
     Play {
         generation: u64,
         song: Box<SongInfo>,
         bytes: Vec<u8>,
+        fallback_duration_ms: Option<u64>,
+    },
+    PlayFile {
+        generation: u64,
+        song: Box<SongInfo>,
+        path: PathBuf,
         fallback_duration_ms: Option<u64>,
     },
     Pause,
@@ -235,6 +257,53 @@ impl AudioPlayer {
         .map_err(|_| "音频播放线程已停止".to_string())
     }
 
+    /// Stream and play a local audio file directly from disk (`BufReader<File>`) without
+    /// buffering the entire file into RAM or imposing an 80 MiB size cap.
+    pub fn play_file(&self, generation: u64, song: SongInfo, path: PathBuf) -> Result<(), String> {
+        {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != generation {
+                return Ok(());
+            }
+        }
+        let fallback_duration_ms = song.duration_s.filter(|&d| d > 0).map(|d| d * 1000);
+
+        if self.mock_mode {
+            let probed_duration = probe_audio_file(&path)?;
+            let final_duration = probed_duration.or(fallback_duration_ms);
+            let snap = {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation != generation {
+                    return Ok(());
+                }
+                guard.snapshot.status = PlaybackStatus::Playing;
+                guard.snapshot.song = Some(song);
+                guard.snapshot.position_ms = 0;
+                guard.snapshot.duration_ms = final_duration;
+                guard.snapshot.can_seek = true;
+                guard.snapshot.ended_naturally = false;
+                guard.snapshot.error = None;
+                guard.mock_clock = Some(MockClockState {
+                    started_at: Some(Instant::now()),
+                    accumulated_ms: 0,
+                    duration_ms: final_duration.unwrap_or(180_000),
+                });
+                guard.snapshot.clone()
+            };
+            publish_snapshot(&self.event_bus, snap);
+            return Ok(());
+        }
+
+        let tx = self.ensure_worker_started()?;
+        tx.send(PlayerCommand::PlayFile {
+            generation,
+            song: Box::new(song),
+            path,
+            fallback_duration_ms,
+        })
+        .map_err(|_| "音频播放线程已停止".to_string())
+    }
+
     pub fn pause(&self) -> PlaybackSnapshot {
         let mut changed = false;
         let snap = {
@@ -427,8 +496,18 @@ impl AudioPlayer {
 
     fn ensure_worker_started(&self) -> Result<Sender<PlayerCommand>, String> {
         let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref slot) = *guard {
-            return Ok(slot.tx.clone());
+        let worker_alive = guard
+            .as_ref()
+            .is_some_and(|slot| slot.handle.as_ref().is_none_or(|h| !h.is_finished()));
+        if worker_alive {
+            if let Some(ref slot) = *guard {
+                return Ok(slot.tx.clone());
+            }
+        }
+        if let Some(mut dead) = guard.take() {
+            if let Some(h) = dead.handle.take() {
+                let _ = h.join();
+            }
         }
         let (tx, rx) = mpsc::channel();
         let shared = Arc::clone(&self.shared);
@@ -465,6 +544,48 @@ fn effective_volume(volume: f32, muted: bool) -> f32 {
     } else {
         volume.clamp(0.0, 1.0)
     }
+}
+
+fn acquire_sink_with_recovery(
+    output_stream: &mut Option<(OutputStream, rodio::OutputStreamHandle)>,
+) -> Result<Sink, String> {
+    if output_stream.is_none() {
+        let pair = OutputStream::try_default()
+            .map_err(|err| format!("未检测到可用音频输出设备: {err}"))?;
+        *output_stream = Some(pair);
+    }
+    if let Some((_, handle)) = output_stream.as_ref() {
+        if let Ok(sink) = Sink::try_new(handle) {
+            return Ok(sink);
+        }
+    }
+    // Recover transparently from WASAPI default-device switch / headphone unplug / sleep-resume.
+    *output_stream = None;
+    let pair = OutputStream::try_default()
+        .map_err(|err| format!("音频输出设备切换后重新初始化失败: {err}"))?;
+    let sink = Sink::try_new(&pair.1).map_err(|err| format!("音频播放器初始化失败: {err}"))?;
+    *output_stream = Some(pair);
+    Ok(sink)
+}
+
+fn publish_worker_error(
+    shared: &Arc<Mutex<SharedState>>,
+    event_bus: &Arc<EventBus>,
+    generation: u64,
+    msg: String,
+) {
+    let snap = {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != generation {
+            return;
+        }
+        guard.snapshot.status = PlaybackStatus::Error;
+        guard.snapshot.can_seek = false;
+        guard.snapshot.ended_naturally = false;
+        guard.snapshot.error = Some(msg);
+        guard.snapshot.clone()
+    };
+    publish_snapshot(event_bus, snap);
 }
 
 fn audio_worker_loop(
@@ -507,13 +628,19 @@ fn audio_worker_loop(
                     if let Some(sink) = active_sink.take() {
                         sink.stop();
                     }
+                    // Release WASAPI output stream immediately when stopped (0% idle audio CPU).
+                    drop(output_stream.take());
                 }
                 PlayerCommand::Pause => {
                     if let Some(ref sink) = active_sink {
                         sink.pause();
                         let pos_ms = sink.get_pos().as_millis() as u64;
-                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.snapshot.position_ms = pos_ms;
+                        let snap = {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.snapshot.position_ms = pos_ms;
+                            guard.snapshot.clone()
+                        };
+                        publish_snapshot(&event_bus, snap);
                     }
                 }
                 PlayerCommand::Resume => {
@@ -523,13 +650,27 @@ fn audio_worker_loop(
                 }
                 PlayerCommand::Seek { position_ms } => {
                     if let Some(ref sink) = active_sink {
-                        if let Err(err) = sink.try_seek(Duration::from_millis(position_ms)) {
-                            tracing::debug!(
-                                "Audio preview seek to {}ms unsupported by format: {}",
-                                position_ms,
-                                err
-                            );
-                        }
+                        let seek_ok = match sink.try_seek(Duration::from_millis(position_ms)) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::debug!(
+                                    "Audio preview seek to {}ms unsupported by format: {}",
+                                    position_ms,
+                                    err
+                                );
+                                false
+                            }
+                        };
+                        let actual_pos_ms = sink.get_pos().as_millis() as u64;
+                        let snap = {
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.snapshot.position_ms = actual_pos_ms;
+                            if !seek_ok {
+                                guard.snapshot.can_seek = false;
+                            }
+                            guard.snapshot.clone()
+                        };
+                        publish_snapshot(&event_bus, snap);
                     }
                 }
                 PlayerCommand::SetVolume { volume, muted } => {
@@ -543,11 +684,9 @@ fn audio_worker_loop(
                     bytes,
                     fallback_duration_ms,
                 } => {
-                    // Drop previous sink first so buffers are freed immediately.
                     if let Some(sink) = active_sink.take() {
                         sink.stop();
                     }
-
                     let still_current = {
                         let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                         guard.generation == generation
@@ -555,73 +694,105 @@ fn audio_worker_loop(
                     if !still_current {
                         continue;
                     }
-
-                    if output_stream.is_none() {
-                        match OutputStream::try_default() {
-                            Ok(pair) => output_stream = Some(pair),
-                            Err(err) => {
-                                let msg = format!("未检测到可用音频输出设备: {err}");
-                                let snap = {
-                                    let mut guard =
-                                        shared.lock().unwrap_or_else(|e| e.into_inner());
-                                    if guard.generation != generation {
-                                        continue;
-                                    }
-                                    guard.snapshot.status = PlaybackStatus::Error;
-                                    guard.snapshot.can_seek = false;
-                                    guard.snapshot.error = Some(msg);
-                                    guard.snapshot.clone()
-                                };
-                                publish_snapshot(&event_bus, snap);
-                                continue;
-                            }
-                        }
-                    }
-
                     let decoder = match Decoder::new(Cursor::new(bytes)) {
                         Ok(dec) => dec,
                         Err(err) => {
-                            let msg = format!("无法解码该音频流: {err}");
-                            let snap = {
-                                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                if guard.generation != generation {
-                                    continue;
-                                }
-                                guard.snapshot.status = PlaybackStatus::Error;
-                                guard.snapshot.can_seek = false;
-                                guard.snapshot.error = Some(msg);
-                                guard.snapshot.clone()
-                            };
-                            publish_snapshot(&event_bus, snap);
+                            publish_worker_error(
+                                &shared,
+                                &event_bus,
+                                generation,
+                                format!("无法解码该音频流: {err}"),
+                            );
                             continue;
                         }
                     };
-
                     let duration_ms = decoder
                         .total_duration()
                         .map(|d| d.as_millis() as u64)
                         .or(fallback_duration_ms);
-
-                    let handle = &output_stream.as_ref().unwrap().1;
-                    let sink = match Sink::try_new(handle) {
+                    let sink = match acquire_sink_with_recovery(&mut output_stream) {
                         Ok(s) => s,
-                        Err(err) => {
-                            let msg = format!("音频播放器初始化失败: {err}");
-                            let snap = {
-                                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                if guard.generation != generation {
-                                    continue;
-                                }
-                                guard.snapshot.status = PlaybackStatus::Error;
-                                guard.snapshot.can_seek = false;
-                                guard.snapshot.error = Some(msg);
-                                guard.snapshot.clone()
-                            };
-                            publish_snapshot(&event_bus, snap);
+                        Err(msg) => {
+                            publish_worker_error(&shared, &event_bus, generation, msg);
                             continue;
                         }
                     };
+                    let snap = {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.generation != generation {
+                            sink.stop();
+                            continue;
+                        }
+                        sink.set_volume(effective_volume(
+                            guard.snapshot.volume,
+                            guard.snapshot.muted,
+                        ));
+                        sink.append(decoder);
+                        sink.play();
 
+                        guard.snapshot.status = PlaybackStatus::Playing;
+                        guard.snapshot.song = Some(*song);
+                        guard.snapshot.position_ms = 0;
+                        guard.snapshot.duration_ms = duration_ms;
+                        guard.snapshot.can_seek = true;
+                        guard.snapshot.ended_naturally = false;
+                        guard.snapshot.error = None;
+                        guard.snapshot.clone()
+                    };
+                    active_sink = Some(sink);
+                    publish_snapshot(&event_bus, snap);
+                }
+                PlayerCommand::PlayFile {
+                    generation,
+                    song,
+                    path,
+                    fallback_duration_ms,
+                } => {
+                    if let Some(sink) = active_sink.take() {
+                        sink.stop();
+                    }
+                    let still_current = {
+                        let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.generation == generation
+                    };
+                    if !still_current {
+                        continue;
+                    }
+                    let file = match File::open(&path) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            publish_worker_error(
+                                &shared,
+                                &event_bus,
+                                generation,
+                                format!("无法打开本地音频文件: {err}"),
+                            );
+                            continue;
+                        }
+                    };
+                    let decoder = match Decoder::new(BufReader::new(file)) {
+                        Ok(dec) => dec,
+                        Err(err) => {
+                            publish_worker_error(
+                                &shared,
+                                &event_bus,
+                                generation,
+                                format!("无法解码本地音频文件: {err}"),
+                            );
+                            continue;
+                        }
+                    };
+                    let duration_ms = decoder
+                        .total_duration()
+                        .map(|d| d.as_millis() as u64)
+                        .or(fallback_duration_ms);
+                    let sink = match acquire_sink_with_recovery(&mut output_stream) {
+                        Ok(s) => s,
+                        Err(msg) => {
+                            publish_worker_error(&shared, &event_bus, generation, msg);
+                            continue;
+                        }
+                    };
                     let snap = {
                         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.generation != generation {
@@ -655,6 +826,8 @@ fn audio_worker_loop(
         if let Some(ref sink) = active_sink {
             if sink.empty() {
                 active_sink = None;
+                // Release WASAPI output stream once track completes naturally.
+                drop(output_stream.take());
                 let ended_snap = {
                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.snapshot.status == PlaybackStatus::Playing {
