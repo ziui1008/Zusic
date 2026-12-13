@@ -1514,7 +1514,7 @@ fn test_gui_preview_player_bar_lrc_sync_quality_pref_and_zero_hz_on_pause() {
     // Drain any leftover queued events before inspecting steady-state repaint hint.
     while app.pump_events() > 0 {}
     assert!(app.has_active_async_work());
-    assert_eq!(app.next_repaint_hint(), Some(Duration::from_millis(150)));
+    assert_eq!(app.next_repaint_hint(), Some(Duration::from_millis(33)));
 
     // Seek moves active synchronized LRC line accurately with plenty of headroom before next line.
     app.seek_preview(13_000);
@@ -1582,7 +1582,9 @@ fn test_table_sort_filter_and_filtered_selection_preserve_indices() {
 
     tab.sort.toggle(TrackSortColumn::Size);
     assert_eq!(tab.sort.column, TrackSortColumn::Default);
-    assert_eq!(tab.visible_indices(), vec![0, 1, 2]);
+    // Default sort is now Smart Ranking: among equal-relevance rank-0 tracks, lossless s2 (idx 1)
+    // leads mp3 s1 (idx 0), followed by rank-1 s3 (idx 2).
+    assert_eq!(tab.visible_indices(), vec![1, 0, 2]);
 
     // Live filter by format "flac" + select_all only checks visible matching tracks
     tab.filter_text = "FLAC".to_string();
@@ -1789,6 +1791,7 @@ fn test_modern_accent_persistence_playback_queue_and_immersive_lyrics_render() {
         muted: false,
         can_seek: true,
         ended_naturally: false,
+        spectrum: [0.0; 16],
         error: None,
     });
     app.player_bar.lyrics_panel_open = true;
@@ -1853,6 +1856,7 @@ fn test_p0_auto_advance_on_natural_end_and_gui_p1_regressions() {
             muted: false,
             can_seek: true,
             ended_naturally: false,
+            spectrum: [0.0; 16],
             error: None,
         }),
     });
@@ -1869,6 +1873,7 @@ fn test_p0_auto_advance_on_natural_end_and_gui_p1_regressions() {
             muted: false,
             can_seek: false,
             ended_naturally: true,
+            spectrum: [0.0; 16],
             error: None,
         }),
     });
@@ -1886,6 +1891,7 @@ fn test_p0_auto_advance_on_natural_end_and_gui_p1_regressions() {
         muted: false,
         can_seek: false,
         ended_naturally: true,
+        spectrum: [0.0; 16],
         error: None,
     }));
     let next = app.player_bar.next_song(false).unwrap();
@@ -1901,6 +1907,7 @@ fn test_p0_auto_advance_on_natural_end_and_gui_p1_regressions() {
         muted: false,
         can_seek: true,
         ended_naturally: false,
+        spectrum: [0.0; 16],
         error: None,
     });
     app.stop_preview();
@@ -1967,4 +1974,294 @@ fn test_p0_auto_advance_on_natural_end_and_gui_p1_regressions() {
         .is_none());
 
     app.shutdown();
+}
+
+#[test]
+fn test_lx_motion_zero_hz_settlement_play_next_favorites_and_cover_palette() {
+    use crate::motion::{extract_cover_palette, UiMotionState};
+
+    // 1. Motion engine animates at 16ms during transition and settles cleanly back to 0 Hz idle
+    let mut motion = UiMotionState::new();
+    assert!(!motion.is_animating());
+    motion.immersive.set_target(1.0);
+    motion.trigger_tab_fade();
+    assert!(motion.is_animating());
+    let mut t = 1.0_f64;
+    for _ in 0..80 {
+        t += 0.016;
+        motion.advance(t);
+    }
+    assert!(
+        !motion.is_animating(),
+        "motion engine must converge cleanly to exact target so idle GUI returns to 0 Hz"
+    );
+    assert!((motion.immersive.value() - 1.0).abs() < 1e-4);
+
+    // 2. Dominant cover palette extracts vibrant color from RGBA thumbnail
+    let mut rgba = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..(16 * 16) {
+        rgba.extend_from_slice(&[240, 72, 110, 255]);
+    }
+    let (primary, _secondary) = extract_cover_palette(&rgba, 16, 16);
+    assert!(primary.r() > 200 && primary.g() < 110);
+
+    // 3. Play Next insertion, per-item queue removal, Favorites & Desktop Lyrics toggle in GuiApp
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    let s1 = make_song("NeteaseMusicClient", "Song A", "a1", "https://t/a.mp3");
+    let s2 = make_song("QQMusicClient", "Song B", "b2", "https://t/b.mp3");
+    let s3 = make_song("KugouMusicClient", "Song C", "c3", "https://t/c.mp3");
+
+    app.player_bar.set_queue(vec![s1.clone(), s2.clone()], 0);
+    app.enqueue_play_next(s3.clone());
+    assert_eq!(app.player_bar.queue.len(), 3);
+    assert_eq!(
+        app.player_bar.queue[1].song_name.as_deref(),
+        Some("Song C"),
+        "Play Next must insert directly after current index"
+    );
+    app.player_bar.remove_from_queue(1);
+    assert_eq!(app.player_bar.queue.len(), 2);
+    assert_eq!(app.player_bar.queue_index, Some(0));
+
+    // Toggle favorite and render LocalPlaylistTab headlessly
+    assert!(app.toggle_favorite_song(&s1));
+    assert!(app.favorite_keys_cache.len() == 1);
+    let fav_pl = app.local_playlists_cache[0].clone();
+    let egui_ctx = egui::Context::default();
+    let _ = egui_ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = app.local_playlist_tab.ui(
+                ui,
+                &fav_pl,
+                &app.local_playlists_cache,
+                &app.favorite_keys_cache,
+                &app.search_tab.downloaded_keys,
+                Some(&app.player_bar),
+            );
+        });
+    });
+
+    // Motion transition triggers 16ms repaint hint and returns to None once settled
+    app.motion.trigger_tab_fade();
+    assert_eq!(app.next_repaint_hint(), Some(Duration::from_millis(16)));
+    let mut ts = 1.0_f64;
+    for _ in 0..80 {
+        ts += 0.016;
+        app.motion.advance(ts);
+    }
+    assert_eq!(app.next_repaint_hint(), None);
+
+    app.shutdown();
+}
+
+#[test]
+fn test_default_three_sources_standard_preview_download_modal_and_click_outside_dismiss() {
+    use zusic_core::QualityPreference;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    // 1. Default enabled sources are strictly the 3 core sources (Netease, QQ, Kuwo)
+    //    and default preview quality is Standard (128k).
+    assert_eq!(
+        app.selected_sources(),
+        vec![
+            "NeteaseMusicClient".to_string(),
+            "QQMusicClient".to_string(),
+            "KuwoMusicClient".to_string(),
+        ]
+    );
+    assert_eq!(
+        app.service.config().preview_quality,
+        QualityPreference::Standard
+    );
+    assert_eq!(
+        app.settings_tab.preview_quality,
+        QualityPreference::Standard
+    );
+
+    // Switching to all sources then clicking "默认三源" restores the exact 3 sources.
+    app.select_all_sources();
+    assert!(app.selected_sources().len() > 3);
+    app.select_default_three();
+    assert_eq!(
+        app.selected_sources(),
+        vec![
+            "NeteaseMusicClient".to_string(),
+            "QQMusicClient".to_string(),
+            "KuwoMusicClient".to_string(),
+        ]
+    );
+
+    // 2. Source picker popover closes immediately on clicking outside blank area.
+    let egui_ctx = egui::Context::default();
+    let mut frame_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 760.0),
+        )),
+        ..Default::default()
+    };
+    app.source_picker_open = true;
+    let _ = egui_ctx.run(frame_input.clone(), |ctx| {
+        app.show_source_picker_popover(ctx);
+    });
+    assert!(
+        app.source_picker_open,
+        "source picker stays open without outside click"
+    );
+
+    // Simulate a primary pointer press at (40, 400) — well outside the top-right popover.
+    frame_input.events = vec![egui::Event::PointerButton {
+        pos: egui::pos2(40.0, 400.0),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let _ = egui_ctx.run(frame_input.clone(), |ctx| {
+        app.show_source_picker_popover(ctx);
+    });
+    assert!(
+        !app.source_picker_open,
+        "clicking outside the source picker must dismiss it immediately"
+    );
+
+    // 3. Download request opens the quality modal and clicking outside dismisses it;
+    //    re-opening and confirming with Standard updates preference & dispatches cleanly.
+    let song = make_song(
+        "NeteaseMusicClient",
+        "Download Modal Song",
+        "dm-1",
+        "https://cdn.test/song.mp3",
+    );
+    app.request_download_with_quality_dialog(vec![song.clone()], "kw".to_string(), false, false);
+    assert!(app.pending_download.is_some());
+
+    // First frame renders modal (`opened_this_frame` protects against immediate dismissal)
+    frame_input.events.clear();
+    let _ = egui_ctx.run(frame_input.clone(), |ctx| {
+        app.show_download_quality_dialog(ctx);
+    });
+    assert!(app.pending_download.is_some());
+
+    // Second frame clicking outside at (20, 20) dismisses the download quality modal
+    frame_input.events = vec![egui::Event::PointerButton {
+        pos: egui::pos2(20.0, 20.0),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let _ = egui_ctx.run(frame_input, |ctx| {
+        app.show_download_quality_dialog(ctx);
+    });
+    assert!(
+        app.pending_download.is_none(),
+        "clicking outside download quality modal must dismiss it"
+    );
+
+    // Re-open, select Standard, and confirm
+    app.request_download_with_quality_dialog(vec![song], "kw".to_string(), false, false);
+    if let Some(ref mut req) = app.pending_download {
+        req.selected_quality = QualityPreference::Standard;
+    }
+    app.confirm_pending_download();
+    assert!(app.pending_download.is_none());
+    assert_eq!(app.quality_preference, QualityPreference::Standard);
+
+    app.shutdown();
+}
+
+#[test]
+fn test_smart_ranking_match_popularity_original_and_cross_source() {
+    use crate::table_utils::{compute_smart_ranked_indices, TableSortState};
+
+    // 0: Cover version
+    let mut cover = make_song("KuwoMusicClient", "晴天 (翻唱版)", "c1", "https://t/c.mp3");
+    cover.singers = Some("某翻唱歌手".to_string());
+    cover.duration_s = Some(260);
+    cover.ext = Some("mp3".to_string());
+
+    // 1: Instrumental accompaniment
+    let mut inst = make_song("NeteaseMusicClient", "晴天 (伴奏)", "i1", "https://t/i.mp3");
+    inst.singers = Some("周杰伦".to_string());
+    inst.duration_s = Some(269);
+    inst.ext = Some("flac".to_string());
+
+    // 2: 30s VIP preview clip
+    let mut clip = make_song("QQMusicClient", "晴天", "cl1", "https://t/cl.mp3");
+    clip.singers = Some("周杰伦".to_string());
+    clip.duration_s = Some(30);
+    clip.ext = Some("mp3".to_string());
+
+    // 3: Studio original with high NetEase pop=100 + lossless + cross-source consensus
+    let mut orig_wy = make_song("NeteaseMusicClient", "晴天", "w1", "https://t/w.flac");
+    orig_wy.singers = Some("周杰伦".to_string());
+    orig_wy.album = Some("叶惠美".to_string());
+    orig_wy.duration_s = Some(269);
+    orig_wy.ext = Some("flac".to_string());
+    orig_wy.raw_data = serde_json::json!({ "search": { "pop": 100 } });
+
+    // 4: Live version
+    let mut live = make_song("KuwoMusicClient", "晴天 (Live)", "l1", "https://t/l.flac");
+    live.singers = Some("周杰伦".to_string());
+    live.duration_s = Some(290);
+    live.ext = Some("flac".to_string());
+
+    // 5: Studio original on QQ (creates cross-source consensus with orig_wy)
+    let mut orig_qq = make_song("QQMusicClient", "晴天", "q1", "https://t/q.flac");
+    orig_qq.singers = Some("周杰伦".to_string());
+    orig_qq.album = Some("叶惠美".to_string());
+    orig_qq.duration_s = Some(269);
+    orig_qq.ext = Some("flac".to_string());
+
+    let songs = vec![cover, inst, clip, orig_wy, live, orig_qq];
+    let ranked = compute_smart_ranked_indices(&songs, "晴天", "", TableSortState::default());
+
+    // Studio originals (idx 3 & 5) must lead; Live (idx 4) above 30s clip / cover / instrumental!
+    assert_eq!(ranked[0], 3, "high-pop studio original should rank #1");
+    assert_eq!(ranked[1], 5, "cross-source studio original should rank #2");
+    assert_eq!(
+        ranked[2], 4,
+        "official Live should outrank 30s clip, cover & instrumental"
+    );
+    let pos_live = ranked.iter().position(|&i| i == 4).unwrap();
+    let pos_cover = ranked.iter().position(|&i| i == 0).unwrap();
+    let pos_inst = ranked.iter().position(|&i| i == 1).unwrap();
+    assert!(pos_live < pos_cover && pos_live < pos_inst);
+
+    // When the user explicitly searches for "晴天 伴奏", the accompaniment must jump to #1!
+    let ranked_inst =
+        compute_smart_ranked_indices(&songs, "晴天 伴奏", "", TableSortState::default());
+    assert_eq!(
+        ranked_inst[0], 1,
+        "explicit '伴奏' query should rank accompaniment #1"
+    );
 }

@@ -14,9 +14,9 @@ use uuid::Uuid;
 use zusic_core::{
     default_tools_dir, now_epoch_seconds, song_history_key, AccentColor, AppConfig, AppError,
     AppEvent, CookieInput, DownloadHistoryEntry, DownloadHistoryStore, DownloadTask,
-    EnvironmentReport, ErrorCode, EventBus, LogEntry, PlaybackSnapshot, PlaylistResult,
-    QualityPreference, RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo,
-    TaskStatus, ThemeMode,
+    EnvironmentReport, ErrorCode, EventBus, LocalPlaylist, LocalPlaylistStore, LogEntry,
+    PlaybackSnapshot, PlaylistResult, QualityPreference, RequestOverrides, RequestPhase,
+    RingBufferHandle, SearchRequest, SongInfo, TaskStatus, ThemeMode,
 };
 use zusic_download::{
     check_environment_with_verify, install_ffmpeg_with_options, DownloadCompletedCallback,
@@ -48,6 +48,7 @@ pub struct ZusicAppServiceBuilder {
     config: Option<AppConfig>,
     config_path: Option<PathBuf>,
     history_path: Option<PathBuf>,
+    playlists_path: Option<PathBuf>,
     event_bus: Option<Arc<EventBus>>,
     transport: Option<Arc<dyn HttpTransport>>,
     http_client: Option<Arc<HttpClient>>,
@@ -71,6 +72,7 @@ impl Default for ZusicAppServiceBuilder {
             config: None,
             config_path: None,
             history_path: None,
+            playlists_path: None,
             event_bus: None,
             transport: None,
             http_client: None,
@@ -107,6 +109,11 @@ impl ZusicAppServiceBuilder {
 
     pub fn history_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.history_path = Some(path.into());
+        self
+    }
+
+    pub fn playlists_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.playlists_path = Some(path.into());
         self
     }
 
@@ -237,6 +244,17 @@ impl ZusicAppServiceBuilder {
         };
         let history = Arc::new(Mutex::new(initial_history));
         let history_save_lock = Arc::new(Mutex::new(()));
+        let resolved_playlists_path = self.playlists_path.or_else(|| {
+            self.config_path
+                .as_ref()
+                .map(|p| p.with_file_name("playlists.json"))
+        });
+        let initial_playlists = match resolved_playlists_path.as_deref() {
+            Some(path) => LocalPlaylistStore::load(Some(path)),
+            None => LocalPlaylistStore::new(),
+        };
+        let playlists = Arc::new(Mutex::new(initial_playlists));
+        let playlists_save_lock = Arc::new(Mutex::new(()));
         let on_download_completed: DownloadCompletedCallback = {
             let history_store = Arc::clone(&history);
             let history_path = resolved_history_path.clone();
@@ -298,6 +316,9 @@ impl ZusicAppServiceBuilder {
             history_path: resolved_history_path,
             history,
             history_save_lock,
+            playlists_path: resolved_playlists_path,
+            playlists,
+            playlists_save_lock,
             event_bus,
             http_client,
             audio_probe,
@@ -339,6 +360,9 @@ pub struct ZusicAppService {
     history_path: Option<PathBuf>,
     history: Arc<Mutex<DownloadHistoryStore>>,
     history_save_lock: Arc<Mutex<()>>,
+    playlists_path: Option<PathBuf>,
+    playlists: Arc<Mutex<LocalPlaylistStore>>,
+    playlists_save_lock: Arc<Mutex<()>>,
     event_bus: Arc<EventBus>,
     http_client: Arc<HttpClient>,
     audio_probe: Arc<AudioProbe>,
@@ -1037,6 +1061,267 @@ impl ZusicAppService {
             .history_keys()
     }
 
+    fn persist_playlists_if_configured(&self) {
+        let Some(path) = self.playlists_path.as_deref() else {
+            return;
+        };
+        let _io_guard = self
+            .playlists_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshot = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Err(err) = snapshot.save(Some(path)) {
+            tracing::warn!(
+                "Failed to persist local playlists to {}: {}",
+                path.display(),
+                err
+            );
+        }
+    }
+
+    pub fn local_playlists(&self) -> Vec<LocalPlaylist> {
+        self.playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .playlists()
+            .to_vec()
+    }
+
+    pub fn favorite_song_keys(&self) -> HashSet<String> {
+        self.playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .favorite_keys()
+    }
+
+    pub fn is_favorite(&self, song: &SongInfo) -> bool {
+        self.playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_favorite(song)
+    }
+
+    pub fn toggle_favorite(&self, song: &SongInfo) -> bool {
+        let now = now_epoch_seconds();
+        let favorited = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .toggle_favorite(song, now);
+        self.persist_playlists_if_configured();
+        favorited
+    }
+
+    pub fn create_local_playlist(&self, name: &str) -> Option<LocalPlaylist> {
+        let now = now_epoch_seconds();
+        let created = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create_playlist(name, now);
+        if created.is_some() {
+            self.persist_playlists_if_configured();
+        }
+        created
+    }
+
+    pub fn rename_local_playlist(&self, id: &str, new_name: &str) -> bool {
+        let now = now_epoch_seconds();
+        let ok = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rename_playlist(id, new_name, now);
+        if ok {
+            self.persist_playlists_if_configured();
+        }
+        ok
+    }
+
+    pub fn delete_local_playlist(&self, id: &str) -> bool {
+        let ok = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete_playlist(id);
+        if ok {
+            self.persist_playlists_if_configured();
+        }
+        ok
+    }
+
+    pub fn add_song_to_local_playlist(&self, playlist_id: &str, song: &SongInfo) -> bool {
+        let now = now_epoch_seconds();
+        let ok = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_song(playlist_id, song, now);
+        if ok {
+            self.persist_playlists_if_configured();
+        }
+        ok
+    }
+
+    pub fn remove_song_from_local_playlist(&self, playlist_id: &str, track_key: &str) -> bool {
+        let now = now_epoch_seconds();
+        let ok = self
+            .playlists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_song(playlist_id, track_key, now);
+        if ok {
+            self.persist_playlists_if_configured();
+        }
+        ok
+    }
+
+    pub fn record_search_history(&self, keyword: &str) {
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut cfg = self.config();
+        cfg.search_history
+            .retain(|k| !k.eq_ignore_ascii_case(trimmed));
+        cfg.search_history.insert(0, trimmed.to_string());
+        cfg.search_history.truncate(12);
+        let _ = self.update_config(cfg, true);
+    }
+
+    pub fn remove_search_history(&self, keyword: &str) {
+        let mut cfg = self.config();
+        let before = cfg.search_history.len();
+        cfg.search_history.retain(|k| k != keyword);
+        if cfg.search_history.len() != before {
+            let _ = self.update_config(cfg, true);
+        }
+    }
+
+    pub fn clear_search_history(&self) {
+        let mut cfg = self.config();
+        if !cfg.search_history.is_empty() {
+            cfg.search_history.clear();
+            let _ = self.update_config(cfg, true);
+        }
+    }
+
+    /// Enqueue songs for download using the configured `quality_preference`.
+    pub fn start_resolve_and_enqueue_downloads(
+        &self,
+        songs: Vec<SongInfo>,
+        context_label: String,
+    ) -> Result<Vec<DownloadTask>, AppError> {
+        let quality = self.config().quality_preference;
+        self.start_resolve_and_enqueue_downloads_with_quality(songs, context_label, quality)
+    }
+
+    /// Enqueue songs for download at an explicit `QualityPreference` (e.g. chosen in the
+    /// download quality modal). Tracks whose current URL already matches the requested quality
+    /// enqueue immediately; missing or mismatched-quality tracks resolve concurrently in the
+    /// background via `resolve_playable(..., quality, ...)` with graceful fallback to any
+    /// pre-existing valid URL so tasks are never silently dropped.
+    pub fn start_resolve_and_enqueue_downloads_with_quality(
+        &self,
+        songs: Vec<SongInfo>,
+        context_label: String,
+        quality: QualityPreference,
+    ) -> Result<Vec<DownloadTask>, AppError> {
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+        }
+        let mut ready = Vec::new();
+        let mut need_resolve = Vec::new();
+        for s in songs {
+            let has_adapter = s
+                .source
+                .as_deref()
+                .or(s.root_source.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| self.registry.contains(id));
+            if s.with_valid_download_url()
+                && (!has_adapter || song_matches_download_quality(&s, quality))
+            {
+                ready.push(s);
+            } else {
+                need_resolve.push(s);
+            }
+        }
+        let immediate = if !ready.is_empty() {
+            self.enqueue_downloads(&ready, &context_label)?
+        } else {
+            Vec::new()
+        };
+        if !need_resolve.is_empty() {
+            let mut cfg = self.config();
+            cfg.quality_preference = quality;
+            let http_client = Arc::clone(&self.http_client);
+            let audio_probe = Arc::clone(&self.audio_probe);
+            let registry = Arc::clone(&self.registry);
+            let dm = Arc::clone(&self.download_manager);
+            let cancel = CancellationToken::new();
+            let label = context_label;
+            self.runtime_handle.spawn(async move {
+                let sem = Arc::new(Semaphore::new(4));
+                let mut join_set = JoinSet::new();
+                for song in need_resolve {
+                    let sem_c = Arc::clone(&sem);
+                    let cfg_c = cfg.clone();
+                    let http_c = Arc::clone(&http_client);
+                    let probe_c = Arc::clone(&audio_probe);
+                    let reg_c = Arc::clone(&registry);
+                    let dm_c = Arc::clone(&dm);
+                    let cancel_c = cancel.clone();
+                    let label_c = label.clone();
+                    join_set.spawn(async move {
+                        let Ok(_permit) = sem_c.acquire_owned().await else {
+                            return;
+                        };
+                        if cancel_c.is_cancelled() {
+                            return;
+                        }
+                        let resolved = match song
+                            .source
+                            .as_deref()
+                            .or(song.root_source.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|sid| reg_c.create(sid).ok())
+                        {
+                            Some(adapter) => {
+                                let ctx = AdapterContext::new(cfg_c, http_c, probe_c);
+                                match adapter
+                                    .resolve_playable(&ctx, &song, quality, None, cancel_c.clone())
+                                    .await
+                                {
+                                    Ok(fresh) if fresh.with_valid_download_url() => Some(fresh),
+                                    _ => song.with_valid_download_url().then_some(song),
+                                }
+                            }
+                            None => song.with_valid_download_url().then_some(song),
+                        };
+                        if let Some(target_song) = resolved {
+                            let _ = dm_c.enqueue(&[target_song], &label_c);
+                        }
+                    });
+                }
+                while join_set.join_next().await.is_some() {}
+            });
+        }
+        Ok(immediate)
+    }
+
     pub fn is_song_downloaded(&self, song: &SongInfo) -> bool {
         self.history
             .lock()
@@ -1244,7 +1529,7 @@ impl ZusicAppService {
         Ok(cfg)
     }
 
-    /// Update only the audio quality preference and optionally persist to `config.json`.
+    /// Update only the audio download quality preference and optionally persist to `config.json`.
     pub fn set_quality_preference(
         &self,
         quality: QualityPreference,
@@ -1252,6 +1537,18 @@ impl ZusicAppService {
     ) -> Result<AppConfig, AppError> {
         let mut cfg = self.config();
         cfg.quality_preference = quality;
+        self.update_config(cfg, save)
+    }
+
+    /// Update only the online preview quality preference (defaults to `Standard` / 128k)
+    /// and optionally persist to `config.json`.
+    pub fn set_preview_quality(
+        &self,
+        quality: QualityPreference,
+        save: bool,
+    ) -> Result<AppConfig, AppError> {
+        let mut cfg = self.config();
+        cfg.preview_quality = quality;
         self.update_config(cfg, save)
     }
 
@@ -2455,9 +2752,85 @@ async fn resolve_song_for_preview(
         Arc::clone(http_client),
         Arc::clone(audio_probe),
     );
+    let preview_quality = preview_quality_for_config(cfg);
     adapter
-        .resolve_playable(&ctx, song, cfg.quality_preference, None, cancel.clone())
+        .resolve_playable(&ctx, song, preview_quality, None, cancel.clone())
         .await
+}
+
+/// Online preview defaults to `Standard` (128 kbps) for instant buffering and minimal bandwidth,
+/// independently configurable via `cfg.preview_quality`, while downloads honor the quality chosen
+/// in the download dialog (defaulting to `cfg.quality_preference`).
+pub fn preview_quality_for_config(cfg: &AppConfig) -> QualityPreference {
+    cfg.preview_quality
+}
+
+fn song_is_lossless(song: &SongInfo) -> bool {
+    match song
+        .ext
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("flac" | "ape" | "alac" | "dsf" | "dff" | "mflac") => true,
+        Some("wav") => song.file_size_bytes.is_some_and(|b| b > 10 * 1024 * 1024),
+        _ => false,
+    }
+}
+
+fn url_hints_high_bitrate(song: &SongInfo) -> bool {
+    song.download_url.as_deref().is_some_and(|u| {
+        let lower = u.to_ascii_lowercase();
+        lower.contains("m800")
+            || lower.contains("320k")
+            || lower.contains("exhigh")
+            || lower.contains("lossless")
+            || lower.contains(".flac")
+    })
+}
+
+fn url_hints_standard_bitrate(song: &SongInfo) -> bool {
+    song.download_url.as_deref().is_some_and(|u| {
+        let lower = u.to_ascii_lowercase();
+        lower.contains("m500") || lower.contains("128k") || lower.contains("standard")
+    })
+}
+
+fn song_exceeds_preview_quality(song: &SongInfo, target: QualityPreference) -> bool {
+    const PREVIEW_MAX_320K_BYTES: u64 = 12 * 1024 * 1024;
+    const PREVIEW_MAX_STANDARD_BYTES: u64 = 5_500_000;
+    match target {
+        QualityPreference::LosslessFirst => false,
+        QualityPreference::High320k => {
+            song_is_lossless(song)
+                || song
+                    .file_size_bytes
+                    .is_some_and(|b| b > PREVIEW_MAX_320K_BYTES)
+        }
+        QualityPreference::Standard => {
+            song_is_lossless(song)
+                || song
+                    .file_size_bytes
+                    .is_some_and(|b| b > PREVIEW_MAX_STANDARD_BYTES)
+                || url_hints_high_bitrate(song)
+        }
+    }
+}
+
+fn song_matches_download_quality(song: &SongInfo, target: QualityPreference) -> bool {
+    if !song.with_valid_download_url() {
+        return false;
+    }
+    match target {
+        QualityPreference::LosslessFirst => true,
+        QualityPreference::High320k => {
+            !song_exceeds_preview_quality(song, QualityPreference::High320k)
+                && !url_hints_standard_bitrate(song)
+        }
+        QualityPreference::Standard => {
+            !song_exceeds_preview_quality(song, QualityPreference::Standard)
+        }
+    }
 }
 
 async fn resolve_and_fetch_preview_audio(
@@ -2473,6 +2846,7 @@ async fn resolve_and_fetch_preview_audio(
     }
 
     let mut current_song = song;
+    let mut fallback_original: Option<SongInfo> = None;
     let mut refreshed = false;
 
     let has_http_url = current_song
@@ -2481,6 +2855,7 @@ async fn resolve_and_fetch_preview_audio(
         .map(str::trim)
         .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
 
+    let preview_target = preview_quality_for_config(&cfg);
     if !has_http_url {
         current_song = resolve_song_for_preview(
             &cfg,
@@ -2492,11 +2867,54 @@ async fn resolve_and_fetch_preview_audio(
         )
         .await?;
         refreshed = true;
+    } else if song_exceeds_preview_quality(&current_song, preview_target) {
+        // Proactively downgrade oversized online streams to the configured preview quality
+        // (default `Standard` / 128k) for instant buffering; falls back gracefully on error.
+        match resolve_song_for_preview(
+            &cfg,
+            &http_client,
+            &audio_probe,
+            &registry,
+            &current_song,
+            cancel,
+        )
+        .await
+        {
+            Ok(downgraded)
+                if downgraded
+                    .download_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")) =>
+            {
+                let is_hls = downgraded
+                    .download_url
+                    .as_deref()
+                    .is_some_and(|u| u.to_ascii_lowercase().contains(".m3u8"));
+                if !is_hls {
+                    fallback_original = Some(current_song);
+                    current_song = downgraded;
+                    refreshed = true;
+                }
+            }
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            _ => {}
+        }
     }
 
     match fetch_preview_audio_bytes(&http_client, &current_song, cancel).await {
         Ok(bytes) => Ok((current_song, bytes)),
         Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+        Err(first_err) if fallback_original.is_some() => {
+            let orig = fallback_original.unwrap();
+            tracing::debug!(
+                "Downgraded 320k preview fetch failed ({}), falling back to original track URL",
+                first_err
+            );
+            fetch_preview_audio_bytes(&http_client, &orig, cancel)
+                .await
+                .map(|bytes| (orig, bytes))
+        }
         Err(first_err) if !refreshed => {
             tracing::debug!(
                 "Initial preview fetch failed ({}), refreshing playable URL via resolve_playable",
@@ -3984,5 +4402,215 @@ mod tests {
         );
 
         svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_preview_320k_cap_local_playlists_search_history_and_spectrum() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zusic_core::PlaybackStatus;
+
+        struct DowngradeSpyAdapter {
+            meta: SourceMetadata,
+            requested_qualities: Arc<Mutex<Vec<QualityPreference>>>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SourceAdapter for DowngradeSpyAdapter {
+            fn metadata(&self) -> &SourceMetadata {
+                &self.meta
+            }
+
+            async fn search(
+                &self,
+                _ctx: &AdapterContext,
+                _keyword: &str,
+                _opts: SearchOptions,
+                _cancel: CancellationToken,
+                _on_progress: Option<ProgressCallback>,
+            ) -> Result<Vec<SongInfo>, AppError> {
+                Ok(Vec::new())
+            }
+
+            async fn resolve_playable(
+                &self,
+                _ctx: &AdapterContext,
+                song: &SongInfo,
+                quality: QualityPreference,
+                _request_overrides: Option<&RequestOverrides>,
+                _cancel: CancellationToken,
+            ) -> Result<SongInfo, AppError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.requested_qualities
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(quality);
+                let mut out = song.clone();
+                out.download_url = Some("https://cdn.test/preview_320k.wav".to_string());
+                out.ext = Some("mp3".to_string());
+                out.file_size_bytes = Some(4_200_000);
+                Ok(out)
+            }
+        }
+
+        let wav = make_valid_pcm_wav_bytes(8_000, 30_000);
+        let wav_clone = wav.clone();
+        let transport = Arc::new(MockTransport::new(move |req| {
+            if req.url.contains("preview_320k.wav") {
+                return Ok(TransportResponse::from_bytes(
+                    200,
+                    &req.url,
+                    BTreeMap::new(),
+                    wav_clone.clone(),
+                ));
+            }
+            Ok(TransportResponse::from_bytes(
+                500,
+                &req.url,
+                BTreeMap::new(),
+                Vec::new(),
+            ))
+        }));
+
+        let requested = Arc::new(Mutex::new(Vec::<QualityPreference>::new()));
+        let req_clone = Arc::clone(&requested);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let registry = Arc::new(SourceRegistry::new(false));
+        let meta = SourceMetadata::new("SpySource", "Spy Source");
+        registry
+            .register(make_factory(meta.clone(), move || {
+                Arc::new(DowngradeSpyAdapter {
+                    meta: meta.clone(),
+                    requested_qualities: Arc::clone(&req_clone),
+                    calls: Arc::clone(&calls_clone),
+                })
+            }))
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let svc = ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                quality_preference: QualityPreference::LosslessFirst,
+                ..Default::default()
+            })
+            .transport(transport)
+            .registry(registry)
+            .mock_audio_player(true)
+            .build();
+
+        // 0. Default config uses the 3 core sources (Netease, QQ, Kuwo) and Standard preview quality.
+        let def_cfg = AppConfig::default();
+        assert_eq!(
+            def_cfg.enabled_sources,
+            vec![
+                "NeteaseMusicClient".to_string(),
+                "QQMusicClient".to_string(),
+                "KuwoMusicClient".to_string(),
+            ]
+        );
+        assert_eq!(def_cfg.preview_quality, QualityPreference::Standard);
+
+        // 1. Even with LosslessFirst configured for downloads, online preview defaults to Standard!
+        let flac_song = SongInfo {
+            source: Some("SpySource".to_string()),
+            identifier: Some("flac-01".to_string()),
+            song_name: Some("Lossless Track".to_string()),
+            singers: Some("Studio Band".to_string()),
+            ext: Some("flac".to_string()),
+            file_size_bytes: Some(42_000_000),
+            download_url: Some("https://cdn.test/huge_42mb.flac".to_string()),
+            ..Default::default()
+        };
+        svc.start_preview_play(flac_song.clone()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if svc.playback_snapshot().status == PlaybackStatus::Playing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let playing = svc.playback_snapshot();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *requested.lock().unwrap(),
+            vec![QualityPreference::Standard],
+            "online preview must default to Standard quality even when download quality is LosslessFirst"
+        );
+        // 1b. Download with explicit High320k resolves a mismatched FLAC track at High320k
+        let mut flac_valid = flac_song.clone();
+        flac_valid.download_url_status = Some(zusic_core::AudioProbeResult {
+            ok: true,
+            ..Default::default()
+        });
+        let _ = svc
+            .start_resolve_and_enqueue_downloads_with_quality(
+                vec![flac_valid],
+                "modal_dl".to_string(),
+                QualityPreference::High320k,
+            )
+            .unwrap();
+        let dl_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < dl_deadline {
+            if calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            *requested.lock().unwrap(),
+            vec![QualityPreference::Standard, QualityPreference::High320k],
+            "explicit download quality modal selection must resolve at the chosen quality"
+        );
+        // Live spectrum is active while playing and drops strictly to zero on pause!
+        assert!(
+            playing.spectrum.iter().any(|&v| v > 0.01),
+            "expected non-zero spectrum while playing"
+        );
+        let paused = svc.preview_pause();
+        assert!(
+            paused.spectrum.iter().all(|&v| v == 0.0),
+            "spectrum must reset to zero when paused"
+        );
+
+        // 2. Local playlists (favorites + custom) & search history persist cleanly and stay sanitized
+        assert!(svc.toggle_favorite(&flac_song));
+        assert!(svc.is_favorite(&flac_song));
+        let custom = svc
+            .create_local_playlist("深夜歌单")
+            .expect("create playlist");
+        assert!(svc.add_song_to_local_playlist(&custom.id, &flac_song));
+        assert!(svc.rename_local_playlist(&custom.id, "工作专注"));
+
+        svc.record_search_history("周杰伦");
+        svc.record_search_history("晴天");
+        svc.record_search_history("周杰伦"); // deduplicates to front
+        assert_eq!(svc.config().search_history, vec!["周杰伦", "晴天"]);
+
+        let pl_json = std::fs::read_to_string(tmp.path().join("playlists.json")).unwrap();
+        assert!(pl_json.contains("工作专注"));
+        assert!(
+            !pl_json.contains("huge_42mb.flac"),
+            "playlists.json must never persist signed download_url"
+        );
+        svc.shutdown(true);
+
+        // Reload from disk verifies persistence
+        let reloaded = ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .mock_audio_player(true)
+            .build();
+        assert!(reloaded.is_favorite(&flac_song));
+        let lists = reloaded.local_playlists();
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[1].name, "工作专注");
+        assert_eq!(lists[1].tracks.len(), 1);
+        assert_eq!(reloaded.config().search_history, vec!["周杰伦", "晴天"]);
+        reloaded.shutdown(true);
     }
 }

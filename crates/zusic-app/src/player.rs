@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -16,7 +17,170 @@ use zusic_core::{
     now_epoch_seconds, AppEvent, EventBus, PlaybackSnapshot, PlaybackStatus, SongInfo,
 };
 
-const PLAYING_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const PLAYING_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const SPECTRUM_BANDS: usize = 16;
+const SPECTRUM_WINDOW: usize = 256;
+const SPECTRUM_FREQS_HZ: [f32; SPECTRUM_BANDS] = [
+    65.0, 95.0, 140.0, 200.0, 290.0, 420.0, 600.0, 860.0, 1220.0, 1750.0, 2500.0, 3550.0, 5000.0,
+    7000.0, 9500.0, 12500.0,
+];
+
+type SharedSpectrum = Arc<[AtomicU32; SPECTRUM_BANDS]>;
+
+fn new_shared_spectrum() -> SharedSpectrum {
+    Arc::new(std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())))
+}
+
+fn clear_shared_spectrum(spec: &SharedSpectrum) {
+    let zero = 0.0_f32.to_bits();
+    for slot in spec.iter() {
+        slot.store(zero, Ordering::Relaxed);
+    }
+}
+
+fn read_shared_spectrum(spec: &SharedSpectrum) -> [f32; SPECTRUM_BANDS] {
+    std::array::from_fn(|i| f32::from_bits(spec[i].load(Ordering::Relaxed)).clamp(0.0, 1.0))
+}
+
+fn mock_spectrum_for_position(position_ms: u64) -> [f32; SPECTRUM_BANDS] {
+    let t = position_ms as f32 * 0.004;
+    std::array::from_fn(|i| {
+        let fi = i as f32;
+        let bass_bias = 1.0 - (fi / SPECTRUM_BANDS as f32) * 0.35;
+        let wave = ((t * (1.1 + fi * 0.23) + fi * 0.7).sin() * 0.5 + 0.5) * 0.65
+            + ((t * (0.65 + fi * 0.11) - fi * 0.4).cos() * 0.5 + 0.5) * 0.35;
+        (wave * bass_bias * 0.85).clamp(0.05, 0.95)
+    })
+}
+
+/// Zero-allocation real-time 16-band spectrum analyzer tap wrapping any `rodio::Source`.
+struct SpectrumTapSource<S>
+where
+    S: Source<Item = f32>,
+{
+    inner: S,
+    shared: SharedSpectrum,
+    channels: usize,
+    channel_idx: usize,
+    mono_acc: f32,
+    buf: [f32; SPECTRUM_WINDOW],
+    buf_len: usize,
+    coeffs: [f32; SPECTRUM_BANDS],
+    smoothed: [f32; SPECTRUM_BANDS],
+}
+
+impl<S> SpectrumTapSource<S>
+where
+    S: Source<Item = f32>,
+{
+    fn new(inner: S, shared: SharedSpectrum) -> Self {
+        let sr = inner.sample_rate().max(8_000) as f32;
+        let channels = usize::from(inner.channels().max(1));
+        let coeffs = std::array::from_fn(|i| {
+            let freq = SPECTRUM_FREQS_HZ[i].min(sr * 0.45);
+            let omega = 2.0 * std::f32::consts::PI * freq / sr;
+            2.0 * omega.cos()
+        });
+        Self {
+            inner,
+            shared,
+            channels,
+            channel_idx: 0,
+            mono_acc: 0.0,
+            buf: [0.0; SPECTRUM_WINDOW],
+            buf_len: 0,
+            coeffs,
+            smoothed: [0.0; SPECTRUM_BANDS],
+        }
+    }
+
+    fn flush_window(&mut self) {
+        let inv_n = 1.0 / (SPECTRUM_WINDOW as f32);
+        let half = (SPECTRUM_WINDOW as f32) * 0.5;
+        for band in 0..SPECTRUM_BANDS {
+            let coeff = self.coeffs[band];
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            for (k, &sample) in self.buf.iter().enumerate() {
+                let w = 1.0 - ((k as f32 - half) / half).abs();
+                let s0 = sample * w + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+            let mag = power.sqrt() * inv_n * 2.0;
+            let tilt = 1.0 + (band as f32 / SPECTRUM_BANDS as f32) * 1.65;
+            let norm = ((mag * 18.0 * tilt).ln_1p() / 2.45).clamp(0.0, 1.0);
+            let prev = self.smoothed[band];
+            let next = if norm > prev {
+                prev + (norm - prev) * 0.62
+            } else {
+                prev + (norm - prev) * 0.24
+            };
+            self.smoothed[band] = next;
+            self.shared[band].store(next.to_bits(), Ordering::Relaxed);
+        }
+        self.buf_len = 0;
+    }
+}
+
+impl<S> Iterator for SpectrumTapSource<S>
+where
+    S: Source<Item = f32>,
+{
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        self.mono_acc += sample;
+        self.channel_idx += 1;
+        if self.channel_idx >= self.channels {
+            let mono = self.mono_acc / (self.channels as f32);
+            self.mono_acc = 0.0;
+            self.channel_idx = 0;
+            self.buf[self.buf_len] = mono;
+            self.buf_len += 1;
+            if self.buf_len >= SPECTRUM_WINDOW {
+                self.flush_window();
+            }
+        }
+        Some(sample)
+    }
+}
+
+impl<S> Source for SpectrumTapSource<S>
+where
+    S: Source<Item = f32>,
+{
+    #[inline]
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    #[inline]
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    #[inline]
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.buf_len = 0;
+        self.channel_idx = 0;
+        self.mono_acc = 0.0;
+        self.inner.try_seek(pos)
+    }
+}
 
 /// Validate audio bytes using the pure-Rust `rodio`/`symphonia` decoder and probe duration.
 pub fn probe_audio_bytes(bytes: &[u8]) -> Result<Option<u64>, String> {
@@ -79,6 +243,7 @@ struct SharedState {
     snapshot: PlaybackSnapshot,
     generation: u64,
     mock_clock: Option<MockClockState>,
+    position_anchor: Option<(Instant, u64)>,
 }
 
 struct WorkerSlot {
@@ -90,6 +255,7 @@ struct WorkerSlot {
 pub struct AudioPlayer {
     event_bus: Arc<EventBus>,
     shared: Arc<Mutex<SharedState>>,
+    spectrum: SharedSpectrum,
     worker: Mutex<Option<WorkerSlot>>,
     mock_mode: bool,
 }
@@ -103,7 +269,9 @@ impl AudioPlayer {
                 snapshot: PlaybackSnapshot::default(),
                 generation: 0,
                 mock_clock: None,
+                position_anchor: None,
             })),
+            spectrum: new_shared_spectrum(),
             worker: Mutex::new(None),
             mock_mode: false,
         }
@@ -120,13 +288,16 @@ impl AudioPlayer {
                 snapshot: PlaybackSnapshot::default(),
                 generation: 0,
                 mock_clock: None,
+                position_anchor: None,
             })),
+            spectrum: new_shared_spectrum(),
             worker: Mutex::new(None),
             mock_mode: true,
         }
     }
 
-    /// Current playback snapshot. Refreshes mock playback clock when in mock mode.
+    /// Current playback snapshot. Interpolates millisecond-smooth playback position & live spectrum
+    /// while playing without blocking on the audio worker thread.
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let mut emit_ended: Option<PlaybackSnapshot> = None;
         let snap = {
@@ -145,6 +316,7 @@ impl AudioPlayer {
                         guard.snapshot.position_ms = 0;
                         guard.snapshot.can_seek = false;
                         guard.snapshot.ended_naturally = true;
+                        guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
                         if let Some(mc) = guard.mock_clock.as_mut() {
                             mc.started_at = None;
                             mc.accumulated_ms = 0;
@@ -152,8 +324,21 @@ impl AudioPlayer {
                         emit_ended = Some(guard.snapshot.clone());
                     } else {
                         guard.snapshot.position_ms = pos;
+                        guard.snapshot.spectrum = mock_spectrum_for_position(pos);
                     }
                 }
+            } else if !self.mock_mode && guard.snapshot.status == PlaybackStatus::Playing {
+                if let Some((anchor_at, anchor_ms)) = guard.position_anchor {
+                    let interp = anchor_ms.saturating_add(anchor_at.elapsed().as_millis() as u64);
+                    let capped = match guard.snapshot.duration_ms {
+                        Some(dur) if dur > 0 => interp.min(dur),
+                        _ => interp,
+                    };
+                    guard.snapshot.position_ms = capped;
+                }
+                guard.snapshot.spectrum = read_shared_spectrum(&self.spectrum);
+            } else {
+                guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
             }
             guard.snapshot.clone()
         };
@@ -177,10 +362,13 @@ impl AudioPlayer {
             guard.snapshot.duration_ms = duration_ms;
             guard.snapshot.can_seek = false;
             guard.snapshot.ended_naturally = false;
+            guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
             guard.snapshot.error = None;
             guard.mock_clock = None;
+            guard.position_anchor = None;
             (generation, guard.snapshot.clone())
         };
+        clear_shared_spectrum(&self.spectrum);
         if !self.mock_mode {
             self.send_if_running(PlayerCommand::Stop);
         }
@@ -320,11 +508,14 @@ impl AudioPlayer {
                     }
                 }
                 guard.snapshot.status = PlaybackStatus::Paused;
+                guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
+                guard.position_anchor = None;
                 changed = true;
             }
             guard.snapshot.clone()
         };
         if changed {
+            clear_shared_spectrum(&self.spectrum);
             if !self.mock_mode {
                 self.send_if_running(PlayerCommand::Pause);
             }
@@ -345,6 +536,8 @@ impl AudioPlayer {
                 }
                 guard.snapshot.status = PlaybackStatus::Playing;
                 guard.snapshot.error = None;
+                let cur_pos = guard.snapshot.position_ms;
+                guard.position_anchor = Some((Instant::now(), cur_pos));
                 changed = true;
             }
             guard.snapshot.clone()
@@ -512,9 +705,10 @@ impl AudioPlayer {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::clone(&self.shared);
         let event_bus = Arc::clone(&self.event_bus);
+        let spectrum = Arc::clone(&self.spectrum);
         let handle = thread::Builder::new()
             .name("zusic-audio".to_string())
-            .spawn(move || audio_worker_loop(rx, shared, event_bus))
+            .spawn(move || audio_worker_loop(rx, shared, event_bus, spectrum))
             .map_err(|err| format!("无法启动音频播放线程: {err}"))?;
         let cloned_tx = tx.clone();
         *guard = Some(WorkerSlot {
@@ -592,6 +786,7 @@ fn audio_worker_loop(
     rx: Receiver<PlayerCommand>,
     shared: Arc<Mutex<SharedState>>,
     event_bus: Arc<EventBus>,
+    spectrum: SharedSpectrum,
 ) {
     let mut output_stream: Option<(OutputStream, rodio::OutputStreamHandle)> = None;
     let mut active_sink: Option<Sink> = None;
@@ -628,6 +823,7 @@ fn audio_worker_loop(
                     if let Some(sink) = active_sink.take() {
                         sink.stop();
                     }
+                    clear_shared_spectrum(&spectrum);
                     // Release WASAPI output stream immediately when stopped (0% idle audio CPU).
                     drop(output_stream.take());
                 }
@@ -665,6 +861,11 @@ fn audio_worker_loop(
                         let snap = {
                             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                             guard.snapshot.position_ms = actual_pos_ms;
+                            if guard.snapshot.status == PlaybackStatus::Playing {
+                                guard.position_anchor = Some((Instant::now(), actual_pos_ms));
+                            } else {
+                                guard.position_anchor = None;
+                            }
                             if !seek_ok {
                                 guard.snapshot.can_seek = false;
                             }
@@ -727,7 +928,12 @@ fn audio_worker_loop(
                             guard.snapshot.volume,
                             guard.snapshot.muted,
                         ));
-                        sink.append(decoder);
+                        clear_shared_spectrum(&spectrum);
+                        let tapped = SpectrumTapSource::new(
+                            decoder.convert_samples::<f32>(),
+                            Arc::clone(&spectrum),
+                        );
+                        sink.append(tapped);
                         sink.play();
 
                         guard.snapshot.status = PlaybackStatus::Playing;
@@ -736,7 +942,9 @@ fn audio_worker_loop(
                         guard.snapshot.duration_ms = duration_ms;
                         guard.snapshot.can_seek = true;
                         guard.snapshot.ended_naturally = false;
+                        guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
                         guard.snapshot.error = None;
+                        guard.position_anchor = Some((Instant::now(), 0));
                         guard.snapshot.clone()
                     };
                     active_sink = Some(sink);
@@ -803,7 +1011,12 @@ fn audio_worker_loop(
                             guard.snapshot.volume,
                             guard.snapshot.muted,
                         ));
-                        sink.append(decoder);
+                        clear_shared_spectrum(&spectrum);
+                        let tapped = SpectrumTapSource::new(
+                            decoder.convert_samples::<f32>(),
+                            Arc::clone(&spectrum),
+                        );
+                        sink.append(tapped);
                         sink.play();
 
                         guard.snapshot.status = PlaybackStatus::Playing;
@@ -812,7 +1025,9 @@ fn audio_worker_loop(
                         guard.snapshot.duration_ms = duration_ms;
                         guard.snapshot.can_seek = true;
                         guard.snapshot.ended_naturally = false;
+                        guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
                         guard.snapshot.error = None;
+                        guard.position_anchor = Some((Instant::now(), 0));
                         guard.snapshot.clone()
                     };
                     active_sink = Some(sink);
@@ -826,6 +1041,7 @@ fn audio_worker_loop(
         if let Some(ref sink) = active_sink {
             if sink.empty() {
                 active_sink = None;
+                clear_shared_spectrum(&spectrum);
                 // Release WASAPI output stream once track completes naturally.
                 drop(output_stream.take());
                 let ended_snap = {
@@ -835,6 +1051,8 @@ fn audio_worker_loop(
                         guard.snapshot.position_ms = 0;
                         guard.snapshot.can_seek = false;
                         guard.snapshot.ended_naturally = true;
+                        guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
+                        guard.position_anchor = None;
                         Some(guard.snapshot.clone())
                     } else {
                         None
@@ -848,6 +1066,8 @@ fn audio_worker_loop(
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.snapshot.status == PlaybackStatus::Playing {
                     guard.snapshot.position_ms = pos_ms;
+                    guard.position_anchor = Some((Instant::now(), pos_ms));
+                    guard.snapshot.spectrum = read_shared_spectrum(&spectrum);
                 }
             }
         }

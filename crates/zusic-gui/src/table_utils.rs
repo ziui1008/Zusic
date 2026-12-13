@@ -1,6 +1,7 @@
 //! Reusable track table sorting, live keyword filtering, clipboard helpers, and playlist URL detection.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use zusic_app::ZusicAppService;
 use zusic_core::SongInfo;
@@ -141,6 +142,425 @@ pub fn compute_visible_track_indices(
             SortOrder::Desc => ord.reverse(),
         };
         ordered.then_with(|| a_idx.cmp(&b_idx))
+    });
+
+    indices
+}
+
+/// Normalize a song/query string to lowercase space-separated words for matching.
+fn normalize_match_words(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        let is_sep = ch.is_whitespace()
+            || matches!(
+                ch,
+                '-' | '_'
+                    | '('
+                    | ')'
+                    | '（'
+                    | '）'
+                    | '['
+                    | ']'
+                    | '【'
+                    | '】'
+                    | '/'
+                    | '\\'
+                    | ','
+                    | '，'
+                    | '、'
+                    | '·'
+                    | '•'
+                    | '.'
+                    | ':'
+                    | '：'
+                    | '|'
+                    | '&'
+            );
+        if is_sep {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(lower);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn compact_match_text(raw: &str) -> String {
+    normalize_match_words(raw).concat()
+}
+
+/// Split `"晴天 (Live)"` or `"晴天（伴奏）"` into `(base_title, suffix_tags)`.
+fn split_title_and_suffix(title: &str) -> (String, String) {
+    let trimmed = title.trim();
+    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
+        if let Some(start) = trimmed.find(open) {
+            if start > 0 {
+                let base = trimmed[..start].trim();
+                let rest = trimmed[start..]
+                    .trim_matches(|c| c == open || c == close)
+                    .trim();
+                if !base.is_empty() {
+                    return (base.to_string(), rest.to_string());
+                }
+            }
+        }
+    }
+    if let Some((base, rest)) = trimmed.split_once(" - ") {
+        if !base.trim().is_empty() {
+            return (base.trim().to_string(), rest.trim().to_string());
+        }
+    }
+    (trimmed.to_string(), String::new())
+}
+
+fn primary_artist_compact(singers: &str) -> String {
+    let first = singers
+        .split([',', '，', '/', '、', '&'])
+        .next()
+        .unwrap_or(singers);
+    compact_match_text(first)
+}
+
+fn contains_any_keyword(haystack_lower: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack_lower.contains(n))
+}
+
+fn json_number_at(val: &serde_json::Value, path: &[&str]) -> Option<f64> {
+    let mut cur = val;
+    for key in path {
+        cur = cur.get(*key)?;
+    }
+    if let Some(n) = cur.as_f64() {
+        return n.is_finite().then_some(n);
+    }
+    cur.as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+}
+
+/// Extract platform-native popularity/heat signals (0.0 ..= 28.0) from `song.raw_data`.
+fn extract_native_popularity_score(song: &SongInfo) -> f64 {
+    let raw = &song.raw_data;
+    // NetEase `pop` (0..=100)
+    if let Some(pop) = json_number_at(raw, &["search", "pop"])
+        .or_else(|| json_number_at(raw, &["search_result", "pop"]))
+        .or_else(|| json_number_at(raw, &["pop"]))
+    {
+        return (pop.clamp(0.0, 100.0) / 100.0) * 28.0;
+    }
+
+    // Kuwo `SCORE100` (0..=100) or `HOT`
+    if let Some(score100) =
+        json_number_at(raw, &["search", "SCORE100"]).or_else(|| json_number_at(raw, &["SCORE100"]))
+    {
+        return (score100.clamp(0.0, 100.0) / 100.0) * 24.0;
+    }
+    if let Some(hot) = json_number_at(raw, &["search", "HOT"])
+        .or_else(|| json_number_at(raw, &["HOT"]))
+        .or_else(|| json_number_at(raw, &["search", "hot"]))
+        .or_else(|| json_number_at(raw, &["hot"]))
+    {
+        if hot > 0.0 {
+            return ((hot + 1.0).log10() * 4.5).clamp(0.0, 24.0);
+        }
+    }
+
+    // QQ Music signals: official MV vid / album presence / hot rank
+    let mut qq_heat = 0.0_f64;
+    let mv_vid = raw
+        .get("search")
+        .and_then(|s| s.get("mv"))
+        .and_then(|m| m.get("vid"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            raw.get("mv")
+                .and_then(|m| m.get("vid"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+    if !mv_vid.trim().is_empty() {
+        qq_heat += 10.0;
+    }
+    if let Some(payplay) = json_number_at(raw, &["search", "pay", "pay_play"])
+        .or_else(|| json_number_at(raw, &["pay", "pay_play"]))
+    {
+        if payplay > 0.0 {
+            qq_heat += 4.0;
+        }
+    }
+    qq_heat.clamp(0.0, 20.0)
+}
+
+/// Compute a composite smart-ranking score combining keyword relevance, original-version boost,
+/// platform popularity / native rank, cross-source consensus, and stream/metadata quality.
+pub fn smart_rank_score(
+    song: &SongInfo,
+    query: &str,
+    source_rank_pos: usize,
+    cross_source_hits: usize,
+) -> f64 {
+    let raw_title = song.song_name.as_deref().unwrap_or("").trim();
+    let raw_artist = song.singers.as_deref().unwrap_or("").trim();
+    let raw_album = song.album.as_deref().unwrap_or("").trim();
+
+    let (base_title, title_suffix) = split_title_and_suffix(raw_title);
+    let title_compact = compact_match_text(raw_title);
+    let base_compact = compact_match_text(&base_title);
+    let artist_compact = compact_match_text(raw_artist);
+    let album_compact = compact_match_text(raw_album);
+    let combined_compact = format!("{title_compact}{artist_compact}");
+
+    let query_words = normalize_match_words(query);
+    let query_compact = query_words.concat();
+    let query_lower = query.to_ascii_lowercase();
+
+    let mut score = 0.0_f64;
+
+    // 1. Keyword relevance (up to ~125 pts)
+    if !query_compact.is_empty() {
+        if title_compact == query_compact {
+            score += 112.0;
+        } else if base_compact == query_compact {
+            score += 88.0;
+        } else if artist_compact == query_compact
+            || primary_artist_compact(raw_artist) == query_compact
+        {
+            score += 92.0;
+        } else if title_compact.starts_with(&query_compact)
+            || base_compact.starts_with(&query_compact)
+        {
+            score += 76.0;
+        } else if title_compact.contains(&query_compact) {
+            score += 64.0;
+        } else if artist_compact.contains(&query_compact) {
+            score += 54.0;
+        } else if query_words.len() >= 2 {
+            let mut matched = 0usize;
+            let mut hit_title = false;
+            let mut hit_artist = false;
+            for w in &query_words {
+                let in_t = title_compact.contains(w.as_str());
+                let in_a = artist_compact.contains(w.as_str());
+                let in_al = album_compact.contains(w.as_str());
+                if in_t || in_a || in_al {
+                    matched += 1;
+                }
+                if in_t {
+                    hit_title = true;
+                }
+                if in_a {
+                    hit_artist = true;
+                }
+            }
+            if matched == query_words.len() {
+                score += 104.0;
+                if hit_title && hit_artist {
+                    score += 18.0;
+                }
+            } else if matched > 0 {
+                score += 56.0 * (matched as f64 / query_words.len() as f64);
+            }
+        } else if album_compact.contains(&query_compact) {
+            score += 24.0;
+        } else {
+            // Character coverage fallback for partial queries
+            let q_chars: Vec<char> = query_compact.chars().collect();
+            if !q_chars.is_empty() {
+                let hits = q_chars
+                    .iter()
+                    .filter(|&&c| combined_compact.contains(c))
+                    .count();
+                score += 18.0 * (hits as f64 / q_chars.len() as f64);
+            }
+        }
+    }
+
+    // 2. Original version boost vs伴奏/DJ/翻唱/Live penalty (skipped if user explicitly asked for them)
+    let title_lower = raw_title.to_ascii_lowercase();
+    let suffix_lower = title_suffix.to_ascii_lowercase();
+    let meta_lower = format!("{title_lower} {}", raw_artist.to_ascii_lowercase());
+
+    const INST_TAGS: &[&str] = &[
+        "伴奏",
+        "消音",
+        "卡拉ok",
+        "karaoke",
+        "instrumental",
+        "backing track",
+        "纯伴奏",
+    ];
+    const DJ_TAGS: &[&str] = &[
+        "dj",
+        "慢摇",
+        "劲爆",
+        "串烧",
+        "喊麦",
+        "铃声",
+        "片段",
+        "变速",
+        "加速版",
+        "0.8x",
+        "1.2x",
+        "remix",
+    ];
+    const COVER_TAGS: &[&str] = &[
+        "翻唱",
+        "cover",
+        "吉他弹唱",
+        "钢琴版",
+        "翻弹",
+        "翻自",
+        "尤克里里",
+        "网友",
+    ];
+    const LIVE_TAGS: &[&str] = &["live", "现场", "演唱会", "巡演"];
+
+    let mut has_variant_tag = false;
+    if !contains_any_keyword(&query_lower, INST_TAGS)
+        && contains_any_keyword(&meta_lower, INST_TAGS)
+    {
+        score -= 55.0;
+        has_variant_tag = true;
+    } else if !contains_any_keyword(&query_lower, DJ_TAGS)
+        && contains_any_keyword(&meta_lower, DJ_TAGS)
+    {
+        score -= 48.0;
+        has_variant_tag = true;
+    } else if !contains_any_keyword(&query_lower, COVER_TAGS)
+        && contains_any_keyword(&meta_lower, COVER_TAGS)
+    {
+        score -= 36.0;
+        has_variant_tag = true;
+    } else if !contains_any_keyword(&query_lower, LIVE_TAGS)
+        && (contains_any_keyword(&title_lower, LIVE_TAGS)
+            || contains_any_keyword(&suffix_lower, LIVE_TAGS))
+    {
+        score -= 14.0;
+        has_variant_tag = true;
+    }
+
+    let dur_s = song_duration_secs(song);
+    let is_short_preview_clip = (1..=45).contains(&dur_s);
+    if !has_variant_tag
+        && !is_short_preview_clip
+        && suffix_lower.is_empty()
+        && !raw_title.is_empty()
+    {
+        score += 12.0;
+    }
+
+    // 3. Popularity, platform native search rank & cross-source consensus
+    score += 26.0 / (1.0 + 0.45 * source_rank_pos as f64);
+    score += extract_native_popularity_score(song);
+    if cross_source_hits >= 3 {
+        score += 24.0;
+    } else if cross_source_hits == 2 {
+        score += 14.0;
+    }
+
+    // 4. Playability, full duration & audio/metadata completeness
+    if song.with_valid_download_url() {
+        score += 14.0;
+    } else {
+        score -= 18.0;
+    }
+
+    if dur_s >= 60 {
+        score += 6.0;
+    } else if is_short_preview_clip {
+        // Penalize typical 30s VIP preview clips heavily so full official versions always lead
+        score -= 52.0;
+    }
+
+    match song
+        .ext
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("flac" | "wav" | "ape" | "alac") => score += 4.0,
+        Some("mp3" | "m4a" | "ogg") if song.file_size_bytes.is_some_and(|b| b >= 6_500_000) => {
+            score += 2.0
+        }
+        _ => {}
+    }
+    if song
+        .cover_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("http"))
+    {
+        score += 1.5;
+    }
+    if song.lyric.as_deref().is_some_and(|l| !l.trim().is_empty()) {
+        score += 1.5;
+    }
+    if !raw_album.is_empty() {
+        score += 1.0;
+    }
+
+    score
+}
+
+/// Filter and smart-rank search results when `sort.column == TrackSortColumn::Default`,
+/// falling back to explicit column sorting whenever the user clicks a table header.
+pub fn compute_smart_ranked_indices(
+    songs: &[SongInfo],
+    query: &str,
+    filter_text: &str,
+    sort: TableSortState,
+) -> Vec<usize> {
+    let mut indices = compute_visible_track_indices(songs, filter_text, sort);
+    if sort.column != TrackSortColumn::Default || indices.len() <= 1 {
+        return indices;
+    }
+
+    // Compute per-source original rank position (0, 1, 2...) across the full search list
+    let mut per_source_seen: HashMap<&str, usize> = HashMap::new();
+    let mut source_ranks = vec![0usize; songs.len()];
+    let mut consensus_sources: HashMap<(String, String), HashSet<&str>> = HashMap::new();
+
+    for (idx, song) in songs.iter().enumerate() {
+        let src = song.source.as_deref().unwrap_or("");
+        let pos = per_source_seen.entry(src).or_insert(0);
+        source_ranks[idx] = *pos;
+        *pos += 1;
+
+        let (base_title, _) = split_title_and_suffix(song.song_name.as_deref().unwrap_or(""));
+        let title_key = compact_match_text(&base_title);
+        let artist_key = primary_artist_compact(song.singers.as_deref().unwrap_or(""));
+        if !title_key.is_empty() {
+            consensus_sources
+                .entry((title_key, artist_key))
+                .or_default()
+                .insert(src);
+        }
+    }
+
+    let scores: Vec<f64> = songs
+        .iter()
+        .enumerate()
+        .map(|(idx, song)| {
+            let (base_title, _) = split_title_and_suffix(song.song_name.as_deref().unwrap_or(""));
+            let key = (
+                compact_match_text(&base_title),
+                primary_artist_compact(song.singers.as_deref().unwrap_or("")),
+            );
+            let hits = consensus_sources.get(&key).map_or(1, HashSet::len);
+            smart_rank_score(song, query, source_ranks[idx], hits)
+        })
+        .collect();
+
+    indices.sort_by(|&a_idx, &b_idx| {
+        scores[b_idx]
+            .total_cmp(&scores[a_idx])
+            .then_with(|| a_idx.cmp(&b_idx))
     });
 
     indices

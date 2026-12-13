@@ -3314,3 +3314,92 @@ async fn test_p0_resolve_playable_reads_search_key_and_kuwo_zlib_bomb_rejected()
         "Kugou resolve_playable must propagate AlbumID & MixSongID from raw_data.search, got: {urls:?}"
     );
 }
+
+#[tokio::test]
+async fn test_high320k_resolve_playable_skips_lossless_tiers_in_kugou_and_kuwo() {
+    let seen_kugou = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sk_clone = Arc::clone(&seen_kugou);
+    let (kg_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        sk_clone.lock().unwrap().push(req.url.clone());
+        Ok(TransportResponse::from_bytes(
+            404,
+            &req.url,
+            BTreeMap::new(),
+            Vec::new(),
+        ))
+    });
+    let kg_song = zusic_core::SongInfo {
+        source: Some("KugouMusicClient".to_string()),
+        identifier: Some("112233445566".to_string()),
+        song_name: Some("Cap Test".to_string()),
+        singers: Some("Artist".to_string()),
+        raw_data: json!({
+            "search": {
+                "FileHash": "112233445566",
+                "AlbumID": "1001",
+                "MixSongID": 2002
+            }
+        }),
+        ..Default::default()
+    };
+    let _ = KugouAdapter::new()
+        .resolve_playable(
+            &kg_ctx,
+            &kg_song,
+            zusic_core::QualityPreference::High320k,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    let kg_urls = seen_kugou.lock().unwrap().clone();
+    assert!(
+        !kg_urls.iter().any(|u| u.contains("quality=flac")
+            || u.contains("quality=viper_")
+            || u.contains("level=hires")
+            || u.contains("level=lossless")),
+        "Kugou High320k must skip lossless/hires/viper tiers, got: {kg_urls:?}"
+    );
+    assert!(
+        kg_urls
+            .iter()
+            .any(|u| u.contains("quality=320") || u.contains("level=exhigh")),
+        "Kugou High320k must request 320/exhigh tier, got: {kg_urls:?}"
+    );
+
+    let seen_kuwo = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let kw_clone = Arc::clone(&seen_kuwo);
+    let (kw_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        kw_clone.lock().unwrap().push(req.url.clone());
+        Ok(TransportResponse::from_bytes(
+            404,
+            &req.url,
+            BTreeMap::new(),
+            Vec::new(),
+        ))
+    });
+    let kw_song = zusic_core::SongInfo {
+        source: Some("KuwoMusicClient".to_string()),
+        identifier: Some("999888".to_string()),
+        song_name: Some("Kuwo Cap".to_string()),
+        raw_data: json!({ "search": { "MUSICRID": "MUSIC_999888" } }),
+        ..Default::default()
+    };
+    let _ = KuwoAdapter::new()
+        .resolve_playable(
+            &kw_ctx,
+            &kw_song,
+            zusic_core::QualityPreference::High320k,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    let kw_urls = seen_kuwo.lock().unwrap().clone();
+    assert!(
+        !kw_urls.iter().any(|u| u.contains("level=lossless")),
+        "Kuwo High320k must skip lossless tier, got: {kw_urls:?}"
+    );
+    assert!(
+        kw_urls.iter().any(|u| u.contains("level=exhigh")),
+        "Kuwo High320k must request exhigh tier, got: {kw_urls:?}"
+    );
+}

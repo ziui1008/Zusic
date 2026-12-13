@@ -26,7 +26,9 @@ use crate::base::{
     SourceAdapter, SourceMetadata,
 };
 use crate::crypto_qq::{
-    Credential, QQCryptoUtils, ENCRYPTED_SORTED_QUALITIES, SORTED_QUALITIES, VKEYS_QUALITIES,
+    Credential, QQCryptoUtils, ENCRYPTED_SORTED_QUALITIES, HIGH320K_SORTED_QUALITIES,
+    HIGH320K_VKEYS_QUALITIES, SORTED_QUALITIES, STANDARD_SORTED_QUALITIES,
+    STANDARD_VKEYS_QUALITIES, VKEYS_QUALITIES,
 };
 use crate::third_party::{
     fetch_chksz_raw, fetch_lzmhhh_raw, fetch_qqovo_raw, parse_duration_text_to_seconds,
@@ -333,6 +335,7 @@ impl QQAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -349,7 +352,13 @@ impl QQAdapter {
         let mut song_info = self.empty_song(&search_result, json!({}));
         let mut download_result = json!({});
 
-        for &q in VKEYS_QUALITIES {
+        let vkeys_qualities = match quality {
+            QualityPreference::LosslessFirst => VKEYS_QUALITIES,
+            QualityPreference::High320k => HIGH320K_VKEYS_QUALITIES,
+            QualityPreference::Standard => STANDARD_VKEYS_QUALITIES,
+        };
+        let mut found_dl_url: Option<String> = None;
+        for &q in vkeys_qualities {
             self.helper.check_cancelled(cancel)?;
             let opts = third_party_request_options(
                 &self.metadata.source_id,
@@ -373,10 +382,30 @@ impl QQAdapter {
             else {
                 continue;
             };
-            let probe = self
-                .helper
-                .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
-                .await?;
+            found_dl_url = Some(dl_url);
+            break;
+        }
+
+        if let Some(dl_url) = found_dl_url {
+            // Overlap audio probe and lyric fetch concurrently to save a full network RTT!
+            let mut lrc_opts = third_party_request_options(
+                &self.metadata.source_id,
+                headers.clone(),
+                request_overrides,
+            );
+            lrc_opts.timeout_read_s = Some(2.5);
+            let lrc_url = format!("https://api.vkeys.cn/v2/music/tencent/lyric?mid={song_id}");
+            let (probe_res, lrc_res) = tokio::join!(
+                self.helper.probe_audio(
+                    ctx,
+                    &dl_url,
+                    RequestPhase::Parse,
+                    request_overrides,
+                    cancel
+                ),
+                ctx.http_client.get(&lrc_url, lrc_opts, cancel.clone()),
+            );
+            let probe = probe_res?;
             song_info = self.build_song_from_meta(
                 &search_result,
                 download_result.clone(),
@@ -390,39 +419,29 @@ impl QQAdapter {
                 None,
                 None,
             );
-            if BaseAdapterHelper::is_valid_song(&song_info) {
-                break;
+            song_info = self.apply_lossless_guard(song_info, &search_result, download_result);
+            if !BaseAdapterHelper::is_valid_song(&song_info) {
+                return Ok(song_info);
             }
-        }
-
-        song_info = self.apply_lossless_guard(song_info, &search_result, download_result);
-        if !BaseAdapterHelper::is_valid_song(&song_info) {
+            if let Ok(lrc_resp) = lrc_res {
+                if let Ok(lrc_bytes) = lrc_resp.bytes().await {
+                    let lrc_json = resp2json(&lrc_bytes);
+                    let lrc_txt = clean_lrc(
+                        json_as_string(safe_extract_from_dict(&lrc_json, &["data", "lrc"]))
+                            .as_deref(),
+                    );
+                    if let Some(obj) = song_info.raw_data.as_object_mut() {
+                        obj.insert("lyric".to_string(), lrc_json);
+                    }
+                    if !lrc_txt.is_empty() && lrc_txt != "NULL" {
+                        song_info.lyric = Some(lrc_txt);
+                    }
+                }
+            }
             return Ok(song_info);
         }
 
-        let lrc_opts =
-            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
-        if let Ok(lrc_resp) = ctx
-            .http_client
-            .get(
-                &format!("https://api.vkeys.cn/v2/music/tencent/lyric?mid={song_id}"),
-                lrc_opts,
-                cancel.clone(),
-            )
-            .await
-        {
-            let lrc_json = resp2json(&lrc_resp.bytes().await?);
-            let lrc_txt = clean_lrc(
-                json_as_string(safe_extract_from_dict(&lrc_json, &["data", "lrc"])).as_deref(),
-            );
-            if let Some(obj) = song_info.raw_data.as_object_mut() {
-                obj.insert("lyric".to_string(), lrc_json);
-            }
-            if !lrc_txt.is_empty() && lrc_txt != "NULL" {
-                song_info.lyric = Some(lrc_txt);
-            }
-        }
-        Ok(song_info)
+        Ok(self.apply_lossless_guard(song_info, &search_result, download_result))
     }
 
     async fn parse_with_xcvts_api(
@@ -790,6 +809,24 @@ impl QQAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_third_party_apis_for_quality(
+            ctx,
+            search_result,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_third_party_apis_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
         if self
             .helper
@@ -801,18 +838,27 @@ impl QQAdapter {
             });
         }
 
+        // Ordered by live availability & latency: vkeys (~120-340ms) then tang (~900ms).
         const ENDPOINTS: &[(&str, usize)] = &[
             ("qq:vkeys", 0),
+            ("qq:tang", 4),
+            ("third_party:qqovo", 3),
             ("qq:xcvts", 1),
             ("third_party:chksz", 2),
-            ("third_party:qqovo", 3),
-            ("qq:tang", 4),
             ("third_party:lzmhhh", 5),
             ("qq:lxmusic", 6),
         ];
 
         let mut attempted_any = false;
-        for &(key, idx) in ENDPOINTS {
+        let chain_started = std::time::Instant::now();
+        const FALLBACK_CHAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2600);
+        for (pos, &(key, idx)) in ENDPOINTS.iter().enumerate() {
+            if pos > 0 && chain_started.elapsed() >= FALLBACK_CHAIN_BUDGET {
+                break;
+            }
+            if idx == 1 && quality != QualityPreference::LosslessFirst {
+                continue;
+            }
             self.helper.check_cancelled(cancel)?;
             let outcome = run_endpoint_attempt(
                 ctx,
@@ -822,8 +868,14 @@ impl QQAdapter {
                 || async move {
                     match idx {
                         0 => {
-                            self.parse_with_vkeys_api(ctx, search_result, request_overrides, cancel)
-                                .await
+                            self.parse_with_vkeys_api(
+                                ctx,
+                                search_result,
+                                quality,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
                         }
                         1 => {
                             self.parse_with_xcvts_api(ctx, search_result, request_overrides, cancel)
@@ -879,7 +931,15 @@ impl QQAdapter {
                 ENDPOINTS[0].0,
                 true,
                 BaseAdapterHelper::is_valid_song,
-                || self.parse_with_vkeys_api(ctx, search_result, request_overrides, cancel),
+                || {
+                    self.parse_with_vkeys_api(
+                        ctx,
+                        search_result,
+                        quality,
+                        request_overrides,
+                        cancel,
+                    )
+                },
             )
             .await?
             {
@@ -895,6 +955,29 @@ impl QQAdapter {
         search_result: &Value,
         song_info_flac: SongInfo,
         lossless_quality_is_sufficient: bool,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.parse_with_official_api_for_quality(
+            ctx,
+            search_result,
+            song_info_flac,
+            lossless_quality_is_sufficient,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn parse_with_official_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        song_info_flac: SongInfo,
+        lossless_quality_is_sufficient: bool,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -936,8 +1019,13 @@ impl QQAdapter {
                     QQCryptoUtils::ENC_ENDPOINT,
                 )
             } else {
+                let q = match quality {
+                    QualityPreference::LosslessFirst => SORTED_QUALITIES,
+                    QualityPreference::High320k => HIGH320K_SORTED_QUALITIES,
+                    QualityPreference::Standard => STANDARD_SORTED_QUALITIES,
+                };
                 (
-                    SORTED_QUALITIES,
+                    q,
                     "music.vkey.GetVkey",
                     "UrlGetVkey",
                     QQCryptoUtils::ENDPOINT,
@@ -1369,13 +1457,13 @@ impl SourceAdapter for QQAdapter {
                                 Some(&extra_headers),
                                 None,
                                 req_ov.as_ref(),
-                                Some(body),
+                                Some(body.clone()),
                                 &cancel,
                             )
                             .await?;
 
-                        let json_val = resp2json(&resp.bytes().await?);
-                        let songs = safe_extract_from_dict(
+                        let mut json_val = resp2json(&resp.bytes().await?);
+                        let mut songs = safe_extract_from_dict(
                             &json_val,
                             &[
                                 "music.search.SearchCgiService.DoSearchForQQMusicMobile",
@@ -1387,6 +1475,59 @@ impl SourceAdapter for QQAdapter {
                         .and_then(|v| v.as_array())
                         .cloned()
                         .unwrap_or_default();
+
+                        // If QQ encrypted search transiently returns empty (e.g. cold QIMEI or
+                        // per-request rate filter), re-sign once with a fresh `searchid`.
+                        if songs.is_empty() && use_enc {
+                            if let Ok(mut retry_payload) = serde_json::from_slice::<Value>(&body) {
+                                if let Some(param) = retry_payload
+                                    .pointer_mut(
+                                        "/music.search.SearchCgiService.DoSearchForQQMusicMobile/param",
+                                    )
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    param.insert(
+                                        "searchid".to_string(),
+                                        json!(QQCryptoUtils::random_search_id()),
+                                    );
+                                }
+                                let retry_sign = QQCryptoUtils::sign(&retry_payload);
+                                let retry_url =
+                                    format!("{}?sign={retry_sign}", QQCryptoUtils::ENC_ENDPOINT);
+                                let retry_body = serde_json::to_string(&retry_payload)
+                                    .unwrap_or_default()
+                                    .into_bytes();
+                                if let Ok(fallback_resp) = helper
+                                    .post(
+                                        &ctx,
+                                        &retry_url,
+                                        RequestPhase::Search,
+                                        Some(&extra_headers),
+                                        None,
+                                        req_ov.as_ref(),
+                                        Some(retry_body),
+                                        &cancel,
+                                    )
+                                    .await
+                                {
+                                    if let Ok(fb_bytes) = fallback_resp.bytes().await {
+                                        json_val = resp2json(&fb_bytes);
+                                        songs = safe_extract_from_dict(
+                                            &json_val,
+                                            &[
+                                                "music.search.SearchCgiService.DoSearchForQQMusicMobile",
+                                                "data",
+                                                "body",
+                                                "item_song",
+                                            ],
+                                        )
+                                        .and_then(|v| v.as_array())
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    }
+                                }
+                            }
+                        }
 
                         let mut candidates = Vec::new();
                         let mut cand_ids = HashSet::new();
@@ -1608,11 +1749,12 @@ impl SourceAdapter for QQAdapter {
                 };
                 mark_meta_checked(&mut enriched);
                 let official = match self
-                    .parse_with_official_api(
+                    .parse_with_official_api_for_quality(
                         ctx,
                         &enriched,
                         self.empty_song(&enriched, json!({})),
                         false,
+                        quality,
                         request_overrides,
                         &cancel,
                     )
@@ -1625,8 +1767,14 @@ impl SourceAdapter for QQAdapter {
                 match official {
                     Some(s) => s,
                     None => {
-                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
-                            .await?
+                        self.parse_with_third_party_apis_for_quality(
+                            ctx,
+                            &enriched,
+                            quality,
+                            request_overrides,
+                            &cancel,
+                        )
+                        .await?
                     }
                 }
             }

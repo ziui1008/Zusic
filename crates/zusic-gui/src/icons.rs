@@ -33,6 +33,17 @@ pub enum Icon {
     ChevronLeft,
     MusicNote,
     Retry,
+    HeartOutline,
+    HeartFilled,
+    Plus,
+    Trash,
+    PlayNext,
+    DesktopLyrics,
+    Lock,
+    Unlock,
+    Copy,
+    Edit,
+    SwapSource,
 }
 
 /// Paint a crisp anti-aliased vector icon centered inside `rect`.
@@ -444,6 +455,250 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 painter.line_segment([tip, tip + vec2(-r * 0.04, -r * 0.32)], stroke);
             }
         }
+        Icon::HeartOutline | Icon::HeartFilled => {
+            let pts = vec![
+                pos2(c.x, c.y + r * 0.64),
+                pos2(c.x - r * 0.64, c.y + r * 0.04),
+                pos2(c.x - r * 0.68, c.y - r * 0.34),
+                pos2(c.x - r * 0.36, c.y - r * 0.60),
+                pos2(c.x, c.y - r * 0.30),
+                pos2(c.x + r * 0.36, c.y - r * 0.60),
+                pos2(c.x + r * 0.68, c.y - r * 0.34),
+                pos2(c.x + r * 0.64, c.y + r * 0.04),
+            ];
+            if matches!(icon, Icon::HeartFilled) {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(c.x, c.y + r * 0.64),
+                        pos2(c.x - r * 0.66, c.y - r * 0.04),
+                        pos2(c.x, c.y - r * 0.26),
+                        pos2(c.x + r * 0.66, c.y - r * 0.04),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+                painter.circle_filled(pos2(c.x - r * 0.34, c.y - r * 0.22), r * 0.36, color);
+                painter.circle_filled(pos2(c.x + r * 0.34, c.y - r * 0.22), r * 0.36, color);
+            } else {
+                painter.add(egui::Shape::closed_line(pts, stroke));
+            }
+        }
+        Icon::Plus => {
+            painter.line_segment(
+                [pos2(c.x - r * 0.56, c.y), pos2(c.x + r * 0.56, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x, c.y - r * 0.56), pos2(c.x, c.y + r * 0.56)],
+                stroke,
+            );
+        }
+        Icon::Trash => {
+            let y_top = c.y - r * 0.44;
+            painter.line_segment(
+                [pos2(c.x - r * 0.60, y_top), pos2(c.x + r * 0.60, y_top)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.22, y_top - r * 0.22),
+                    pos2(c.x + r * 0.22, y_top - r * 0.22),
+                ],
+                stroke,
+            );
+            let body = Rect::from_min_max(
+                pos2(c.x - r * 0.44, y_top),
+                pos2(c.x + r * 0.44, c.y + r * 0.62),
+            );
+            painter.rect_stroke(
+                body,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.15, y_top + r * 0.22),
+                    pos2(c.x - r * 0.15, c.y + r * 0.42),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.15, y_top + r * 0.22),
+                    pos2(c.x + r * 0.15, c.y + r * 0.42),
+                ],
+                stroke,
+            );
+        }
+        Icon::PlayNext => {
+            // Queue lines + small play triangle
+            let x0 = c.x - r * 0.68;
+            let x1 = c.x + r * 0.16;
+            for dy in [-0.46_f32, 0.0, 0.46] {
+                painter.line_segment([pos2(x0, c.y + r * dy), pos2(x1, c.y + r * dy)], stroke);
+            }
+            let tri = vec![
+                pos2(c.x + r * 0.34, c.y - r * 0.36),
+                pos2(c.x + r * 0.78, c.y),
+                pos2(c.x + r * 0.34, c.y + r * 0.36),
+            ];
+            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        Icon::DesktopLyrics => {
+            // Rounded monitor frame with "词" lyric wave lines inside
+            let box_r = Rect::from_center_size(c, vec2(s * 0.84, s * 0.68));
+            painter.rect_stroke(
+                box_r,
+                CornerRadius::same(3),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.42, c.y - r * 0.12),
+                    pos2(c.x + r * 0.42, c.y - r * 0.12),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.28, c.y + r * 0.20),
+                    pos2(c.x + r * 0.28, c.y + r * 0.20),
+                ],
+                stroke,
+            );
+        }
+        Icon::Lock | Icon::Unlock => {
+            let body = Rect::from_min_max(
+                pos2(c.x - r * 0.50, c.y - r * 0.05),
+                pos2(c.x + r * 0.50, c.y + r * 0.62),
+            );
+            painter.rect_stroke(
+                body,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let shackle_x = if matches!(icon, Icon::Unlock) {
+                r * 0.18
+            } else {
+                0.0
+            };
+            let arc: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+                    pos2(
+                        c.x + shackle_x + a.cos() * r * 0.30,
+                        c.y - r * 0.08 + a.sin() * r * 0.34,
+                    )
+                })
+                .collect();
+            for pair in arc.windows(2) {
+                painter.line_segment([pair[0], pair[1]], stroke);
+            }
+        }
+        Icon::Copy => {
+            let back = Rect::from_min_max(
+                pos2(c.x - r * 0.22, c.y - r * 0.60),
+                pos2(c.x + r * 0.58, c.y + r * 0.26),
+            );
+            let front = Rect::from_min_max(
+                pos2(c.x - r * 0.58, c.y - r * 0.24),
+                pos2(c.x + r * 0.22, c.y + r * 0.60),
+            );
+            painter.rect_stroke(
+                back,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                front,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Edit => {
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.46, c.y + r * 0.46),
+                    pos2(c.x + r * 0.42, c.y - r * 0.42),
+                ],
+                Stroke::new(sw * 1.25, color),
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.56, c.y + r * 0.56),
+                    pos2(c.x + r * 0.56, c.y + r * 0.56),
+                ],
+                stroke,
+            );
+        }
+        Icon::SwapSource => {
+            // Double opposing arrows
+            let y1 = c.y - r * 0.26;
+            let y2 = c.y + r * 0.26;
+            painter.line_segment([pos2(c.x - r * 0.58, y1), pos2(c.x + r * 0.58, y1)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.28, y1 - r * 0.24),
+                    pos2(c.x + r * 0.58, y1),
+                ],
+                stroke,
+            );
+            painter.line_segment([pos2(c.x + r * 0.58, y2), pos2(c.x - r * 0.58, y2)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.28, y2 + r * 0.24),
+                    pos2(c.x - r * 0.58, y2),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+/// Icon button with an explicit active/custom foreground color (e.g. rose favorite heart).
+pub fn icon_button_colored(
+    ui: &mut Ui,
+    icon: Icon,
+    box_size: f32,
+    icon_size: f32,
+    fg_override: Option<Color32>,
+    active_bg: bool,
+    tooltip: &str,
+) -> Response {
+    let t = active_theme();
+    let (rect, response) = ui.allocate_exact_size(vec2(box_size, box_size), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if active_bg {
+            t.accent_soft
+        } else if response.is_pointer_button_down_on() {
+            t.selected_bg
+        } else if response.hovered() {
+            t.row_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same((box_size * 0.28) as u8), bg);
+        }
+        let fg = fg_override.unwrap_or(if response.hovered() {
+            t.text_primary
+        } else {
+            t.text_secondary
+        });
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(icon_size, icon_size));
+        paint_icon(ui.painter(), icon_rect, icon, fg);
+    }
+    let resp = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
     }
 }
 

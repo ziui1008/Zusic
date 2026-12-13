@@ -115,6 +115,12 @@ pub fn default_history_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("history.json"))
 }
 
+pub fn default_playlists_path() -> PathBuf {
+    BaseDirs::new()
+        .map(|b| b.config_dir().join("zusic").join("playlists.json"))
+        .unwrap_or_else(|| PathBuf::from("playlists.json"))
+}
+
 pub fn default_log_dir() -> PathBuf {
     BaseDirs::new()
         .map(|b| b.data_local_dir().join("zusic").join("Logs"))
@@ -187,11 +193,12 @@ pub fn default_enabled_sources() -> Vec<String> {
     vec![
         "NeteaseMusicClient".to_string(),
         "QQMusicClient".to_string(),
-        "KugouMusicClient".to_string(),
         "KuwoMusicClient".to_string(),
-        "MiguMusicClient".to_string(),
-        "QianqianMusicClient".to_string(),
     ]
+}
+
+pub fn default_preview_quality() -> crate::models::QualityPreference {
+    crate::models::QualityPreference::Standard
 }
 
 pub fn default_source_search_timeout_s() -> f64 {
@@ -223,10 +230,14 @@ pub struct AppConfig {
     pub overwrite_tags: bool,
     #[serde(default)]
     pub quality_preference: crate::models::QualityPreference,
+    #[serde(default = "default_preview_quality")]
+    pub preview_quality: crate::models::QualityPreference,
     #[serde(default)]
     pub theme_mode: crate::models::ThemeMode,
     #[serde(default)]
     pub accent_color: crate::models::AccentColor,
+    #[serde(default)]
+    pub search_history: Vec<String>,
     pub auto_check_env_on_startup: bool,
     pub auto_install_missing_deps: bool,
     pub proxy: ProxyConfig,
@@ -258,8 +269,10 @@ impl Default for AppConfig {
             auto_supplement_tags: true,
             overwrite_tags: false,
             quality_preference: crate::models::QualityPreference::LosslessFirst,
+            preview_quality: default_preview_quality(),
             theme_mode: crate::models::ThemeMode::Light,
             accent_color: crate::models::AccentColor::Ocean,
+            search_history: Vec::new(),
             auto_check_env_on_startup: true,
             auto_install_missing_deps: true,
             proxy: ProxyConfig::default(),

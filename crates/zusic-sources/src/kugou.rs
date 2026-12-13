@@ -27,7 +27,9 @@ use crate::base::{
     json_as_string, mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
     ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata, BOOTSTRAP_CACHE_TTL,
 };
-use crate::crypto_kugou::{KugouCryptoUtils, MUSIC_QUALITIES};
+use crate::crypto_kugou::{
+    KugouCryptoUtils, HIGH320K_QUALITIES, MUSIC_QUALITIES, STANDARD_QUALITIES,
+};
 use crate::third_party::{
     fetch_chksz_raw, fetch_haitangw_json, fetch_lzmhhh_raw, fetch_qqovo_raw, parse_json_payload,
     run_endpoint_attempt, third_party_request_options, EndpointAttempt,
@@ -612,6 +614,7 @@ impl KugouAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -626,7 +629,11 @@ impl KugouAdapter {
         let mut song_info = self.empty_song(&search_result, json!({}));
         let mut download_result = json!({});
 
-        for q in ["hires", "lossless", "exhigh"] {
+        let levels: &[&str] = match quality {
+            QualityPreference::LosslessFirst => &["hires", "lossless", "exhigh"],
+            QualityPreference::High320k | QualityPreference::Standard => &["exhigh"],
+        };
+        for &q in levels {
             self.helper.check_cancelled(cancel)?;
             let urls = [
                 format!(
@@ -918,6 +925,24 @@ impl KugouAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_third_party_apis_for_quality(
+            ctx,
+            search_result,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_third_party_apis_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
         if self
             .helper
@@ -992,6 +1017,7 @@ impl KugouAdapter {
                             self.parse_with_haitangw_api(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
@@ -1036,6 +1062,29 @@ impl KugouAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_official_api_for_quality(
+            ctx,
+            search_result,
+            song_info_flac,
+            lossless_quality_is_sufficient,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn parse_with_official_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        song_info_flac: SongInfo,
+        lossless_quality_is_sufficient: bool,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
         let Some(song_id) = json_as_string(search_result.get("hash"))
             .or_else(|| json_as_string(search_result.get("FileHash")))
@@ -1074,7 +1123,12 @@ impl KugouAdapter {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
 
-            for &music_quality in MUSIC_QUALITIES {
+            let qualities = match quality {
+                QualityPreference::LosslessFirst => MUSIC_QUALITIES,
+                QualityPreference::High320k => HIGH320K_QUALITIES,
+                QualityPreference::Standard => STANDARD_QUALITIES,
+            };
+            for &music_quality in qualities {
                 self.helper.check_cancelled(cancel)?;
                 let mut download_result = match KugouCryptoUtils::get_song_url(
                     &ctx.http_client,
@@ -1754,11 +1808,12 @@ impl SourceAdapter for KugouAdapter {
                 };
                 mark_meta_checked(&mut enriched);
                 let official = match self
-                    .parse_with_official_api(
+                    .parse_with_official_api_for_quality(
                         ctx,
                         &enriched,
                         self.empty_song(&enriched, json!({})),
                         false,
+                        quality,
                         request_overrides,
                         &cancel,
                     )
@@ -1771,8 +1826,14 @@ impl SourceAdapter for KugouAdapter {
                 match official {
                     Some(s) => s,
                     None => {
-                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
-                            .await?
+                        self.parse_with_third_party_apis_for_quality(
+                            ctx,
+                            &enriched,
+                            quality,
+                            request_overrides,
+                            &cancel,
+                        )
+                        .await?
                     }
                 }
             }

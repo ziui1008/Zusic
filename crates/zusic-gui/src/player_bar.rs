@@ -1,5 +1,6 @@
 //! Persistent unified bottom player bar (LX Music / Apple Music inspired) with playback queue,
-//! play modes, top-edge hairline seek bar, custom thin volume control, and immersive lyrics stage.
+//! play-next insertion, smooth hover animations, real-time 16-band audio spectrum, cover-tinted
+//! ambient glow, damped smooth lyrics scrolling, and desktop lyrics controls.
 
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
 use zusic_app::ZusicAppService;
@@ -8,8 +9,14 @@ use zusic_core::{
     PlaybackStatus, SongInfo,
 };
 
-use crate::icons::{circle_play_button, icon_button, paint_icon, Icon};
-use crate::theme::{active_theme, glass_elevated_frame, micro_badge, source_short_name_zh};
+use crate::icons::{circle_play_button, icon_button, icon_button_colored, paint_icon, Icon};
+use crate::motion::{
+    ease_out_cubic, lerp_color, lerp_f32, paint_ambient_cover_backdrop, paint_dancing_eq_bars,
+    paint_spectrum_visualizer, paint_vertical_edge_fade, with_alpha, SmoothValue, UiMotionState,
+};
+use crate::theme::{
+    active_theme, active_theme_mode, glass_elevated_frame, micro_badge, source_short_name_zh,
+};
 
 /// Playback queue ordering mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,10 +60,13 @@ pub enum PlayerBarAction {
     PlaySong(SongInfo),
     DownloadSong(SongInfo),
     OpenTrackDetail(SongInfo),
+    ToggleFavorite(SongInfo),
+    ToggleDesktopLyrics,
+    UnlockDesktopLyrics,
+    Status(String),
 }
 
 /// Stateful UI controller for the persistent bottom player bar, queue, and immersive lyrics stage.
-#[derive(Default)]
 pub struct PlayerBar {
     pub snapshot: PlaybackSnapshot,
     pub parsed_lrc: Vec<LrcLine>,
@@ -64,15 +74,51 @@ pub struct PlayerBar {
     cached_lyric_len: usize,
     pub lyrics_panel_open: bool,
     pub queue_popup_open: bool,
+    queue_btn_rect: Option<Rect>,
+    queue_opened_this_frame: bool,
     pub play_mode: PlayMode,
     pub queue: Vec<SongInfo>,
     pub queue_index: Option<usize>,
+    pub lyrics_offset_ms: i64,
+    pub lyrics_font_size: f32,
     last_scrolled_lrc_idx: Option<usize>,
+    manual_scroll_until_s: f64,
+    lyrics_scroll_smooth: SmoothValue,
+    lyrics_scroll_initialized: bool,
     dragging_seek_ms: Option<u64>,
     previous_status: PlaybackStatus,
     user_stopped: bool,
     pending_auto_advance: bool,
     shuffle_counter: u64,
+}
+
+impl Default for PlayerBar {
+    fn default() -> Self {
+        Self {
+            snapshot: PlaybackSnapshot::default(),
+            parsed_lrc: Vec::new(),
+            cached_song_key: None,
+            cached_lyric_len: 0,
+            lyrics_panel_open: false,
+            queue_popup_open: false,
+            queue_btn_rect: None,
+            queue_opened_this_frame: false,
+            play_mode: PlayMode::ListLoop,
+            queue: Vec::new(),
+            queue_index: None,
+            lyrics_offset_ms: 0,
+            lyrics_font_size: 15.0,
+            last_scrolled_lrc_idx: None,
+            manual_scroll_until_s: 0.0,
+            lyrics_scroll_smooth: SmoothValue::new(0.0, 10.0).with_epsilon(0.5),
+            lyrics_scroll_initialized: false,
+            dragging_seek_ms: None,
+            previous_status: PlaybackStatus::Idle,
+            user_stopped: false,
+            pending_auto_advance: false,
+            shuffle_counter: 0,
+        }
+    }
 }
 
 impl PlayerBar {
@@ -101,12 +147,58 @@ impl PlayerBar {
         }
     }
 
+    /// LX Music style "稍后播放 / 下一首播放": insert `song` directly after the currently
+    /// playing track (moving it if already elsewhere in the queue).
+    pub fn insert_play_next(&mut self, song: SongInfo) {
+        if self.queue.is_empty() {
+            self.queue.push(song);
+            self.queue_index = Some(0);
+            return;
+        }
+        let mut cur = self.queue_index.unwrap_or(0).min(self.queue.len() - 1);
+        if let Some(existing) = self.queue.iter().position(|s| songs_match(s, &song)) {
+            if existing == cur {
+                return;
+            }
+            self.queue.remove(existing);
+            if existing < cur {
+                cur = cur.saturating_sub(1);
+                self.queue_index = Some(cur);
+            }
+        }
+        let insert_pos = (cur + 1).min(self.queue.len());
+        self.queue.insert(insert_pos, song);
+    }
+
+    /// Remove a single track at `idx` from the playback queue while preserving `queue_index`.
+    pub fn remove_from_queue(&mut self, idx: usize) {
+        if idx >= self.queue.len() {
+            return;
+        }
+        self.queue.remove(idx);
+        if self.queue.is_empty() {
+            self.queue_index = None;
+            return;
+        }
+        if let Some(cur) = self.queue_index {
+            if idx < cur {
+                self.queue_index = Some(cur - 1);
+            } else if cur >= self.queue.len() {
+                self.queue_index = Some(self.queue.len() - 1);
+            }
+        }
+    }
+
     pub fn cycle_play_mode(&mut self) {
         self.play_mode = self.play_mode.next();
     }
 
     pub fn mark_user_stopped(&mut self) {
         self.user_stopped = true;
+    }
+
+    pub fn is_lyrics_scroll_animating(&self) -> bool {
+        self.lyrics_scroll_smooth.is_moving()
     }
 
     pub fn next_song(&mut self, manual: bool) -> Option<SongInfo> {
@@ -166,6 +258,9 @@ impl PlayerBar {
             self.cached_song_key = next_key;
             self.cached_lyric_len = next_lyric_len;
             self.last_scrolled_lrc_idx = None;
+            self.lyrics_scroll_initialized = false;
+            self.lyrics_offset_ms = 0;
+            self.manual_scroll_until_s = 0.0;
             self.dragging_seek_ms = None;
         }
 
@@ -225,23 +320,59 @@ impl PlayerBar {
         self.snapshot.status == PlaybackStatus::Playing && self.is_same_song(song)
     }
 
+    pub fn effective_lyric_pos_ms(&self) -> u64 {
+        let base = self.snapshot.position_ms as i64 + self.lyrics_offset_ms;
+        base.max(0) as u64
+    }
+
     pub fn active_lrc_line(&self) -> Option<(usize, &LrcLine)> {
-        let idx = active_lrc_index(&self.parsed_lrc, self.snapshot.position_ms)?;
+        let idx = active_lrc_index(&self.parsed_lrc, self.effective_lyric_pos_ms())?;
         self.parsed_lrc.get(idx).map(|line| (idx, line))
+    }
+
+    pub fn next_lrc_line(&self) -> Option<&LrcLine> {
+        let idx = active_lrc_index(&self.parsed_lrc, self.effective_lyric_pos_ms())?;
+        self.parsed_lrc.get(idx + 1)
     }
 
     /// Compatibility wrapper without cover texture (used by existing headless tests).
     pub fn show_bottom_bar(&mut self, ctx: &egui::Context, service: &ZusicAppService) {
-        let _ = self.show_unified_bar(ctx, service, None);
+        let mut motion = UiMotionState::new();
+        let _ =
+            self.show_unified_bar_with_state(ctx, service, None, &mut motion, false, false, false);
     }
 
-    /// Render the persistent unified bottom player bar with top-edge hairline progress scrubber,
-    /// rounded album art, centered transport + queue controls, and sleek volume slider.
+    /// Compatibility wrapper preserving original 3-argument signature.
     pub fn show_unified_bar(
         &mut self,
         ctx: &egui::Context,
         service: &ZusicAppService,
         cover_texture: Option<&egui::TextureHandle>,
+    ) -> PlayerBarAction {
+        let mut motion = UiMotionState::new();
+        self.show_unified_bar_with_state(
+            ctx,
+            service,
+            cover_texture,
+            &mut motion,
+            false,
+            false,
+            false,
+        )
+    }
+
+    /// Full-featured unified bottom player bar with smooth hover animations, heart favorite toggle,
+    /// desktop lyrics controls, and animated slide-up Play Queue drawer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_unified_bar_with_state(
+        &mut self,
+        ctx: &egui::Context,
+        service: &ZusicAppService,
+        cover_texture: Option<&egui::TextureHandle>,
+        motion: &mut UiMotionState,
+        is_current_favorite: bool,
+        desktop_lyrics_open: bool,
+        desktop_lyrics_locked: bool,
     ) -> PlayerBarAction {
         let mut action = PlayerBarAction::None;
         let t = active_theme();
@@ -272,7 +403,7 @@ impl PlayerBar {
             .exact_height(74.0)
             .frame(egui::Frame::NONE.fill(t.player_bg))
             .show(ctx, |ui| {
-                // 1. Full-width ultra-sleek top-edge interactive seek scrubber (LX / Spotify style)
+                // 1. Full-width ultra-sleek animated top-edge interactive seek scrubber
                 let full_w = ui.available_width().max(120.0);
                 let (bar_rect, bar_resp) = ui.allocate_exact_size(
                     vec2(full_w, 10.0),
@@ -282,9 +413,14 @@ impl PlayerBar {
                         Sense::hover()
                     },
                 );
+                let hovered_or_dragged = can_seek && (bar_resp.hovered() || bar_resp.dragged());
+                motion
+                    .seek_hover
+                    .set_target(if hovered_or_dragged { 1.0 } else { 0.0 });
+                let seek_k = motion.seek_hover.value();
+
                 if ui.is_rect_visible(bar_rect) {
-                    let hovered_or_dragged = can_seek && (bar_resp.hovered() || bar_resp.dragged());
-                    let track_h = if hovered_or_dragged { 5.0 } else { 2.5 };
+                    let track_h = lerp_f32(2.5, 5.5, seek_k);
                     let track_rect = Rect::from_min_size(
                         pos2(bar_rect.left(), bar_rect.top()),
                         vec2(bar_rect.width(), track_h),
@@ -300,16 +436,32 @@ impl PlayerBar {
                             t.accent,
                         );
                     }
-                    if hovered_or_dragged {
+                    if seek_k > 0.02 {
                         let knob_x = (track_rect.left() + track_rect.width() * progress_frac)
-                            .clamp(track_rect.left() + 5.0, track_rect.right() - 5.0);
+                            .clamp(track_rect.left() + 6.0, track_rect.right() - 6.0);
                         let knob_c = pos2(knob_x, track_rect.center().y);
-                        painter.circle_filled(knob_c, 5.5, t.accent);
-                        painter.circle_stroke(knob_c, 5.5, Stroke::new(1.5_f32, t.bg));
+                        let r = 6.0 * seek_k;
+                        painter.circle_filled(knob_c, r + 2.5, with_alpha(t.accent, 0.22 * seek_k));
+                        painter.circle_filled(knob_c, r, t.accent);
+                        painter.circle_stroke(knob_c, r, Stroke::new(1.5_f32, t.bg));
                     }
                 }
                 if can_seek {
+                    let hover_tip = bar_resp
+                        .hover_pos()
+                        .map(|p| {
+                            let ratio = ((p.x - bar_rect.left()) / bar_rect.width().max(1.0))
+                                .clamp(0.0, 1.0);
+                            let target_ms = (ratio as f64 * duration_ms as f64).round() as u64;
+                            format_duration_ms(target_ms)
+                        })
+                        .unwrap_or_default();
                     let bar_resp = bar_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let bar_resp = if !hover_tip.is_empty() {
+                        bar_resp.on_hover_text(hover_tip)
+                    } else {
+                        bar_resp
+                    };
                     if let Some(pointer) = bar_resp.interact_pointer_pos() {
                         let ratio = ((pointer.x - bar_rect.left()) / bar_rect.width().max(1.0))
                             .clamp(0.0, 1.0);
@@ -340,14 +492,14 @@ impl PlayerBar {
                     .show(ui, |ui| {
                         let body_rect = ui.available_rect_before_wrap();
                         let total_w = body_rect.width().max(320.0);
-                        let left_w = (total_w * 0.34).clamp(180.0, 340.0);
-                        let right_w = (total_w * 0.34).clamp(190.0, 340.0);
-                        let center_w = (total_w - left_w - right_w).max(160.0);
+                        let left_w = (total_w * 0.34).clamp(185.0, 350.0);
+                        let right_w = (total_w * 0.36).clamp(215.0, 365.0);
+                        let center_w = (total_w - left_w - right_w).max(150.0);
 
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
 
-                            // === LEFT: 48x48 Album Art + Title / Artist / Badge ===
+                            // === LEFT: 48x48 Album Art + Title / Heart / Badge / Live Lyric ===
                             ui.allocate_ui_with_layout(
                                 vec2(left_w, 50.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -359,6 +511,7 @@ impl PlayerBar {
                                         8,
                                         cover_texture,
                                         song_opt.is_some(),
+                                        false,
                                     );
                                     if song_opt.is_some() && cover_resp.clicked() {
                                         self.lyrics_panel_open = !self.lyrics_panel_open;
@@ -376,7 +529,7 @@ impl PlayerBar {
                                                 .map(|(_, line)| line.text.clone());
 
                                             ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.spacing_mut().item_spacing.x = 5.0;
                                                 let title_resp = ui
                                                     .add(
                                                         egui::Label::new(
@@ -395,6 +548,35 @@ impl PlayerBar {
                                                         !self.lyrics_panel_open;
                                                 }
 
+                                                let heart_color = if is_current_favorite {
+                                                    Some(Color32::from_rgb(244, 63, 94))
+                                                } else {
+                                                    None
+                                                };
+                                                if icon_button_colored(
+                                                    ui,
+                                                    if is_current_favorite {
+                                                        Icon::HeartFilled
+                                                    } else {
+                                                        Icon::HeartOutline
+                                                    },
+                                                    22.0,
+                                                    13.0,
+                                                    heart_color,
+                                                    false,
+                                                    if is_current_favorite {
+                                                        "取消喜欢"
+                                                    } else {
+                                                        "添加到我喜欢的音乐"
+                                                    },
+                                                )
+                                                .clicked()
+                                                {
+                                                    action = PlayerBarAction::ToggleFavorite(
+                                                        song.clone(),
+                                                    );
+                                                }
+
                                                 if let Some(ext) = song
                                                     .ext
                                                     .as_deref()
@@ -411,12 +593,11 @@ impl PlayerBar {
                                                 }
                                             });
 
-                                            // Subtitle row: status error/loading OR live lyric line OR artist + source
                                             match status {
                                                 PlaybackStatus::Loading => {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new("正在缓冲解码...")
+                                                            RichText::new("正在缓冲 320k 音流...")
                                                                 .size(11.5)
                                                                 .color(t.accent),
                                                         )
@@ -560,37 +741,41 @@ impl PlayerBar {
 
                                         let queue_tip =
                                             format!("播放队列（{} 首）", self.queue.len());
-                                        if icon_button(
+                                        let queue_resp = icon_button(
                                             ui,
                                             Icon::Queue,
                                             30.0,
                                             15.0,
                                             self.queue_popup_open,
                                             &queue_tip,
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        self.queue_btn_rect = Some(queue_resp.rect);
+                                        self.queue_opened_this_frame = false;
+                                        if queue_resp.clicked() {
                                             self.queue_popup_open = !self.queue_popup_open;
+                                            if self.queue_popup_open {
+                                                self.queue_opened_this_frame = true;
+                                            }
                                         }
                                     });
                                 },
                             );
 
-                            // === RIGHT: Time · Volume · Lyrics · Download Current ===
+                            // === RIGHT: Time · Volume · Desktop Lyrics · Immersive Lyrics · Download ===
                             ui.allocate_ui_with_layout(
                                 vec2(right_w, 50.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.spacing_mut().item_spacing.x = 5.0;
 
                                     if let Some(ref song) = song_opt {
                                         if icon_button(
                                             ui,
                                             Icon::Download,
-                                            30.0,
+                                            28.0,
                                             15.0,
                                             false,
-                                            "下载当前歌曲",
+                                            "下载当前歌曲（按设置音质）",
                                         )
                                         .clicked()
                                         {
@@ -601,10 +786,10 @@ impl PlayerBar {
                                     if icon_button(
                                         ui,
                                         Icon::Lyrics,
-                                        30.0,
+                                        28.0,
                                         15.0,
                                         self.lyrics_panel_open,
-                                        "展开 / 收起沉浸歌词页",
+                                        "展开 / 收起沉浸播放详情页",
                                     )
                                     .clicked()
                                         && song_opt.is_some()
@@ -612,15 +797,51 @@ impl PlayerBar {
                                         self.lyrics_panel_open = !self.lyrics_panel_open;
                                     }
 
-                                    // Custom sleek thin volume slider
+                                    if desktop_lyrics_open
+                                        && desktop_lyrics_locked
+                                        && icon_button_colored(
+                                            ui,
+                                            Icon::Unlock,
+                                            26.0,
+                                            14.0,
+                                            Some(t.warning),
+                                            true,
+                                            "桌面歌词已锁定穿透，点击解锁",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = PlayerBarAction::UnlockDesktopLyrics;
+                                    }
+
+                                    if icon_button(
+                                        ui,
+                                        Icon::DesktopLyrics,
+                                        28.0,
+                                        15.0,
+                                        desktop_lyrics_open,
+                                        if desktop_lyrics_open {
+                                            "关闭桌面悬浮歌词"
+                                        } else {
+                                            "打开桌面悬浮歌词（透明置顶）"
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        action = PlayerBarAction::ToggleDesktopLyrics;
+                                    }
+
+                                    // Smoothly animated thin volume slider
                                     let vol_frac = if self.snapshot.muted {
                                         0.0
                                     } else {
                                         self.snapshot.volume.clamp(0.0, 1.0)
                                     };
-                                    if let Some(new_vol) =
-                                        paint_thin_volume_slider(ui, vol_frac, 70.0)
-                                    {
+                                    if let Some(new_vol) = paint_thin_volume_slider(
+                                        ui,
+                                        vol_frac,
+                                        64.0,
+                                        &mut motion.volume_hover,
+                                    ) {
                                         let snap = service.preview_set_volume(new_vol);
                                         self.sync_snapshot(snap);
                                     }
@@ -634,7 +855,7 @@ impl PlayerBar {
                                     if icon_button(
                                         ui,
                                         vol_icon,
-                                        28.0,
+                                        26.0,
                                         15.0,
                                         false,
                                         "静音 / 取消静音",
@@ -645,7 +866,7 @@ impl PlayerBar {
                                         self.sync_snapshot(snap);
                                     }
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(2.0);
                                     let time_label = if duration_ms > 0 {
                                         format!(
                                             "{} / {}",
@@ -669,9 +890,13 @@ impl PlayerBar {
                     });
             });
 
-        // Floating sleek Play Queue drawer anchored above the bottom player bar
-        if self.queue_popup_open {
-            if let Some(chosen) = self.show_queue_drawer(ctx) {
+        // Smooth slide-up Play Queue drawer anchored above the bottom player bar
+        motion
+            .queue_drawer
+            .set_target(if self.queue_popup_open { 1.0 } else { 0.0 });
+        let drawer_p = ease_out_cubic(motion.queue_drawer.value());
+        if drawer_p > 0.01 {
+            if let Some(chosen) = self.show_queue_drawer(ctx, drawer_p) {
                 action = PlayerBarAction::PlaySong(chosen);
             }
         }
@@ -679,26 +904,32 @@ impl PlayerBar {
         action
     }
 
-    fn show_queue_drawer(&mut self, ctx: &egui::Context) -> Option<SongInfo> {
+    fn show_queue_drawer(&mut self, ctx: &egui::Context, anim_p: f32) -> Option<SongInfo> {
         let mut chosen: Option<SongInfo> = None;
         let t = active_theme();
         let mut open = self.queue_popup_open;
         let screen = ctx.screen_rect();
+        let slide_y = (1.0 - anim_p) * 28.0;
         let pos = pos2(
-            (screen.right() - 348.0).max(20.0),
-            (screen.bottom() - 448.0).max(56.0),
+            (screen.right() - 362.0).max(20.0),
+            (screen.bottom() - 462.0 + slide_y).max(56.0),
         );
 
-        egui::Window::new("播放队列")
+        let mut frame = glass_elevated_frame();
+        frame.fill = with_alpha(frame.fill, anim_p);
+        frame.stroke.color = with_alpha(frame.stroke.color, anim_p);
+
+        let win_resp = egui::Window::new("播放队列")
             .id(egui::Id::new("zusic_play_queue_drawer"))
-            .open(&mut open)
+            .order(egui::Order::Foreground)
             .fixed_pos(pos)
-            .fixed_size(vec2(332.0, 360.0))
+            .fixed_size(vec2(346.0, 376.0))
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
-            .frame(glass_elevated_frame())
+            .frame(frame)
             .show(ctx, |ui| {
+                ui.multiply_opacity(anim_p);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("播放队列 ({})", self.queue.len()))
@@ -706,10 +937,11 @@ impl PlayerBar {
                             .strong()
                             .color(t.text_primary),
                     );
+                    micro_badge(ui, self.play_mode.label_zh(), t.accent, t.accent_soft);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, Icon::Close, 24.0, 12.0, false, "关闭队列").clicked()
                         {
-                            self.queue_popup_open = false;
+                            open = false;
                         }
                         if !self.queue.is_empty()
                             && ui
@@ -719,6 +951,7 @@ impl PlayerBar {
                                     )
                                     .fill(Color32::TRANSPARENT),
                                 )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                         {
                             self.queue.clear();
@@ -732,7 +965,7 @@ impl PlayerBar {
 
                 if self.queue.is_empty() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(100.0);
+                        ui.add_space(106.0);
                         ui.label(
                             RichText::new("当前队列为空，双击列表歌曲即可加入播放")
                                 .size(12.0)
@@ -740,12 +973,16 @@ impl PlayerBar {
                         );
                     });
                 } else {
-                    let row_h = 40.0_f32;
+                    let row_h = 42.0_f32;
+                    let is_playing_now = self.is_playing();
+                    let spectrum = self.snapshot.spectrum;
+                    let mut remove_idx: Option<usize> = None;
+                    let mut clicked_idx: Option<usize> = None;
+
                     egui::ScrollArea::vertical()
                         .id_salt("play_queue_scroll")
                         .show_rows(ui, row_h, self.queue.len(), |ui, range| {
                             ui.set_width(ui.available_width());
-                            let mut clicked_idx: Option<usize> = None;
                             for idx in range {
                                 if let Some(song) = self.queue.get(idx) {
                                     let is_cur = self
@@ -757,6 +994,8 @@ impl PlayerBar {
                                             vec2(ui.available_width(), row_h),
                                             Sense::click(),
                                         );
+                                        let row_hovered =
+                                            resp.hovered() || ui.rect_contains_pointer(rect);
                                         if ui.is_rect_visible(rect) {
                                             if is_cur {
                                                 ui.painter().rect_filled(
@@ -764,7 +1003,7 @@ impl PlayerBar {
                                                     CornerRadius::same(8),
                                                     t.accent_soft,
                                                 );
-                                            } else if resp.hovered() {
+                                            } else if row_hovered {
                                                 ui.painter().rect_filled(
                                                     rect,
                                                     CornerRadius::same(8),
@@ -777,10 +1016,39 @@ impl PlayerBar {
                                                 song.singers.as_deref().unwrap_or("未知歌手");
                                             let title_color =
                                                 if is_cur { t.accent } else { t.text_primary };
+
+                                            let mut text_left = rect.left() + 10.0;
+                                            if is_cur {
+                                                let eq_rect = Rect::from_center_size(
+                                                    pos2(rect.left() + 16.0, rect.center().y),
+                                                    vec2(14.0, 14.0),
+                                                );
+                                                paint_dancing_eq_bars(
+                                                    ui.painter(),
+                                                    eq_rect,
+                                                    &spectrum,
+                                                    t.accent,
+                                                    is_playing_now,
+                                                );
+                                                text_left = rect.left() + 28.0;
+                                            }
+
+                                            let text_right = if row_hovered {
+                                                rect.right() - 34.0
+                                            } else {
+                                                rect.right() - 10.0
+                                            };
+                                            let text_rect = Rect::from_min_max(
+                                                pos2(text_left, rect.top() + 4.0),
+                                                pos2(
+                                                    text_right.max(text_left + 40.0),
+                                                    rect.bottom() - 4.0,
+                                                ),
+                                            );
                                             let mut child_ui = ui.new_child(
                                                 egui::UiBuilder::new()
                                                     .id_salt(("queue_row_inner", idx))
-                                                    .max_rect(rect.shrink2(vec2(10.0, 4.0)))
+                                                    .max_rect(text_rect)
                                                     .layout(egui::Layout::top_down(
                                                         egui::Align::LEFT,
                                                     )),
@@ -803,10 +1071,40 @@ impl PlayerBar {
                                                 )
                                                 .truncate(),
                                             );
+
+                                            if row_hovered {
+                                                let del_rect = Rect::from_center_size(
+                                                    pos2(rect.right() - 16.0, rect.center().y),
+                                                    vec2(24.0, 24.0),
+                                                );
+                                                let mut del_ui = ui.new_child(
+                                                    egui::UiBuilder::new()
+                                                        .id_salt(("queue_del", idx))
+                                                        .max_rect(del_rect)
+                                                        .layout(
+                                                            egui::Layout::centered_and_justified(
+                                                                egui::Direction::LeftToRight,
+                                                            ),
+                                                        ),
+                                                );
+                                                if icon_button(
+                                                    &mut del_ui,
+                                                    Icon::Close,
+                                                    22.0,
+                                                    11.0,
+                                                    false,
+                                                    "从队列移除",
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            }
                                         }
-                                        if resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
+                                        if remove_idx != Some(idx)
+                                            && resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
                                         {
                                             clicked_idx = Some(idx);
                                             chosen = Some(song.clone());
@@ -814,23 +1112,75 @@ impl PlayerBar {
                                     });
                                 }
                             }
-                            if let Some(ci) = clicked_idx {
-                                self.queue_index = Some(ci);
-                            }
                         });
+                    if let Some(ri) = remove_idx {
+                        self.remove_from_queue(ri);
+                    } else if let Some(ci) = clicked_idx {
+                        self.queue_index = Some(ci);
+                    }
                 }
             });
 
-        self.queue_popup_open = open && self.queue_popup_open;
+        if open && !self.queue_opened_this_frame {
+            if let Some(ref inner) = win_resp {
+                let drawer_rect = inner.response.rect;
+                let clicked_outside = ctx.input(|i| {
+                    if !i.pointer.any_pressed() {
+                        return false;
+                    }
+                    let pos = i
+                        .pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos());
+                    pos.is_some_and(|p| {
+                        !drawer_rect.contains(p)
+                            && !self.queue_btn_rect.is_some_and(|br| br.contains(p))
+                    })
+                });
+                if clicked_outside {
+                    open = false;
+                }
+            }
+        }
+        self.queue_opened_this_frame = false;
+        self.queue_popup_open = open;
         chosen
     }
 
-    /// Render the full-stage Immersive Now Playing & Synced Lyrics view inside the CentralPanel.
+    /// Compatibility signature for headless tests.
     pub fn show_immersive_view(
         &mut self,
         ui: &mut egui::Ui,
         service: &ZusicAppService,
         cover_texture: Option<&egui::TextureHandle>,
+    ) -> PlayerBarAction {
+        let t = active_theme();
+        self.show_immersive_view_animated(
+            ui,
+            service,
+            cover_texture,
+            (t.accent, t.accent_hover),
+            1.0,
+            0.016,
+            false,
+            false,
+        )
+    }
+
+    /// Render the full-stage Immersive Now Playing & Synced Lyrics view with cover-tinted ambient
+    /// glow, floating elevated album art, real-time 16-band audio spectrum, smooth damped lyrics
+    /// scrolling, edge fade masks, and lyrics offset/font/copy controls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_immersive_view_animated(
+        &mut self,
+        ui: &mut egui::Ui,
+        service: &ZusicAppService,
+        cover_texture: Option<&egui::TextureHandle>,
+        ambient_palette: (Color32, Color32),
+        anim_p: f32,
+        dt_s: f32,
+        is_current_favorite: bool,
+        desktop_lyrics_open: bool,
     ) -> PlayerBarAction {
         let mut action = PlayerBarAction::None;
         let Some(song) = self.snapshot.song.clone() else {
@@ -838,6 +1188,20 @@ impl PlayerBar {
             return action;
         };
         let t = active_theme();
+        let stage_rect = ui.max_rect();
+        let slide_offset_y = (1.0 - anim_p) * 34.0;
+
+        let is_dark = active_theme_mode() == zusic_core::ThemeMode::Dark;
+        // 1. Cover-dominant-color ambient atmospheric backdrop
+        paint_ambient_cover_backdrop(
+            ui.painter(),
+            stage_rect,
+            ambient_palette.0,
+            ambient_palette.1,
+            is_dark,
+            anim_p,
+        );
+
         let title = song.song_name.as_deref().unwrap_or("未知歌曲");
         let artist = song.singers.as_deref().unwrap_or("未知歌手");
         let album = song.album.as_deref().filter(|a| !a.trim().is_empty());
@@ -847,11 +1211,10 @@ impl PlayerBar {
             .map(|sid| source_short_name_zh(sid, sid))
             .unwrap_or("未知音源");
 
-        let active_idx = active_lrc_index(&self.parsed_lrc, self.snapshot.position_ms);
-        let should_auto_scroll = active_idx.is_some() && active_idx != self.last_scrolled_lrc_idx;
-        if should_auto_scroll {
-            self.last_scrolled_lrc_idx = active_idx;
-        }
+        let effective_pos = self.effective_lyric_pos_ms();
+        let active_idx = active_lrc_index(&self.parsed_lrc, effective_pos);
+        let now_s = ui.ctx().input(|i| i.time);
+        let manual_paused = now_s < self.manual_scroll_until_s;
         let can_seek = self.snapshot.can_seek
             && matches!(
                 self.snapshot.status,
@@ -860,11 +1223,23 @@ impl PlayerBar {
 
         let mut seek_target_ms: Option<u64> = None;
 
-        // Top action strip inside immersive stage
-        ui.horizontal(|ui| {
+        let inner_rect = stage_rect
+            .shrink2(vec2(22.0, 14.0))
+            .translate(vec2(0.0, slide_offset_y));
+        let mut stage_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("immersive_stage_content")
+                .max_rect(inner_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        stage_ui.multiply_opacity(anim_p);
+
+        // Top action strip inside immersive stage (Back + Lyrics Tools + Actions)
+        stage_ui.horizontal(|ui| {
             let back_btn =
                 egui::Button::new(RichText::new("← 返回列表").size(13.0).color(t.text_primary))
-                    .fill(t.input_bg)
+                    .fill(with_alpha(t.surface, 0.85))
+                    .stroke(Stroke::new(1.0_f32, t.divider))
                     .corner_radius(CornerRadius::same(18));
             if ui
                 .add(back_btn)
@@ -874,60 +1249,212 @@ impl PlayerBar {
                 self.lyrics_panel_open = false;
             }
 
+            if manual_paused && !self.parsed_lrc.is_empty() {
+                ui.add_space(6.0);
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("恢复歌词跟随").size(12.0).color(t.accent))
+                            .fill(t.accent_soft)
+                            .corner_radius(CornerRadius::same(14)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.manual_scroll_until_s = 0.0;
+                }
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("下载此曲").size(12.5).color(t.accent_text),
+                            RichText::new("下载此曲").size(12.0).color(t.accent_text),
                         )
                         .fill(t.accent)
-                        .corner_radius(CornerRadius::same(18)),
+                        .corner_radius(CornerRadius::same(16)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     action = PlayerBarAction::DownloadSong(song.clone());
                 }
+
+                if icon_button_colored(
+                    ui,
+                    if is_current_favorite {
+                        Icon::HeartFilled
+                    } else {
+                        Icon::HeartOutline
+                    },
+                    30.0,
+                    15.0,
+                    if is_current_favorite {
+                        Some(Color32::from_rgb(244, 63, 94))
+                    } else {
+                        None
+                    },
+                    is_current_favorite,
+                    if is_current_favorite {
+                        "取消喜欢"
+                    } else {
+                        "收藏到我喜欢的音乐"
+                    },
+                )
+                .clicked()
+                {
+                    action = PlayerBarAction::ToggleFavorite(song.clone());
+                }
+
+                if icon_button(
+                    ui,
+                    Icon::DesktopLyrics,
+                    30.0,
+                    15.0,
+                    desktop_lyrics_open,
+                    "开关桌面悬浮歌词",
+                )
+                .clicked()
+                {
+                    action = PlayerBarAction::ToggleDesktopLyrics;
+                }
+
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("曲目详情").size(12.5).color(t.text_secondary),
+                            RichText::new("曲目详情").size(12.0).color(t.text_secondary),
                         )
-                        .fill(t.input_bg)
-                        .corner_radius(CornerRadius::same(18)),
+                        .fill(with_alpha(t.surface, 0.80))
+                        .stroke(Stroke::new(1.0_f32, t.divider))
+                        .corner_radius(CornerRadius::same(16)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     action = PlayerBarAction::OpenTrackDetail(song.clone());
                 }
+
+                // Copy lyrics
+                if !self.parsed_lrc.is_empty()
+                    && icon_button(ui, Icon::Copy, 28.0, 14.0, false, "复制纯文本歌词").clicked()
+                {
+                    let plain = self
+                        .parsed_lrc
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(plain);
+                    action = PlayerBarAction::Status("已复制歌词到剪贴板".to_string());
+                }
+
+                // Font size controls (A+ / A-)
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("A+").size(11.5).color(t.text_secondary))
+                            .fill(with_alpha(t.surface, 0.72))
+                            .corner_radius(CornerRadius::same(12)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("增大歌词字号")
+                    .clicked()
+                {
+                    self.lyrics_font_size = (self.lyrics_font_size + 1.5).min(22.0);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("A-").size(11.5).color(t.text_secondary))
+                            .fill(with_alpha(t.surface, 0.72))
+                            .corner_radius(CornerRadius::same(12)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("减小歌词字号")
+                    .clicked()
+                {
+                    self.lyrics_font_size = (self.lyrics_font_size - 1.5).max(12.5);
+                }
+
+                // Lyrics timing offset controls (+0.5s / offset / -0.5s)
+                if !self.parsed_lrc.is_empty() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("+0.5s").size(11.0).color(t.text_secondary),
+                            )
+                            .fill(with_alpha(t.surface, 0.72))
+                            .corner_radius(CornerRadius::same(12)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("歌词提前 0.5 秒")
+                        .clicked()
+                    {
+                        self.lyrics_offset_ms = (self.lyrics_offset_ms + 500).min(15_000);
+                    }
+                    if self.lyrics_offset_ms != 0 {
+                        let off_s = self.lyrics_offset_ms as f64 / 1000.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{off_s:+.1}s"))
+                                        .size(11.0)
+                                        .color(t.accent),
+                                )
+                                .fill(t.accent_soft)
+                                .corner_radius(CornerRadius::same(12)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("点击重置歌词偏移")
+                            .clicked()
+                        {
+                            self.lyrics_offset_ms = 0;
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("-0.5s").size(11.0).color(t.text_secondary),
+                            )
+                            .fill(with_alpha(t.surface, 0.72))
+                            .corner_radius(CornerRadius::same(12)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("歌词延后 0.5 秒")
+                        .clicked()
+                    {
+                        self.lyrics_offset_ms = (self.lyrics_offset_ms - 500).max(-15_000);
+                    }
+                }
             });
         });
 
-        ui.add_space(16.0);
+        stage_ui.add_space(14.0);
 
-        let avail = ui.available_size();
-        let left_w = (avail.x * 0.40).clamp(240.0, 360.0);
-        let right_w = (avail.x - left_w - 28.0).max(260.0);
-        let stage_h = (avail.y - 8.0).max(260.0);
+        let avail = stage_ui.available_size();
+        let left_w = (avail.x * 0.40).clamp(248.0, 380.0);
+        let right_w = (avail.x - left_w - 30.0).max(260.0);
+        let stage_h = (avail.y - 6.0).max(260.0);
 
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 28.0;
+        let playing_now = self.is_playing();
+        let spectrum = self.snapshot.spectrum;
 
-            // Left column: Generous 240x240 album cover + track metadata
+        stage_ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 30.0;
+
+            // Left column: Floating elevated rounded album art + metadata + live 16-bar spectrum
             ui.allocate_ui_with_layout(
                 vec2(left_w, stage_h),
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
-                    ui.add_space(((stage_h - 340.0) * 0.35).max(8.0));
-                    let cover_dim = (left_w - 32.0).clamp(180.0, 248.0);
-                    let _ = paint_album_cover_tile(ui, cover_dim, 16, cover_texture, true);
+                    ui.add_space(((stage_h - 420.0) * 0.34).max(6.0));
+                    let cover_dim = (left_w - 36.0).clamp(188.0, 256.0);
+                    let _ = paint_album_cover_tile(ui, cover_dim, 18, cover_texture, false, true);
 
                     ui.add_space(18.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(title)
-                                .size(20.0)
+                                .size(21.0)
                                 .strong()
                                 .color(t.text_primary),
                         )
@@ -951,10 +1478,8 @@ impl PlayerBar {
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let badge_count = 1 + usize::from(
-                            song.ext.as_deref().is_some_and(|e| !e.trim().is_empty()),
-                        );
-                        let est_w = badge_count as f32 * 56.0;
+                        let has_ext = song.ext.as_deref().is_some_and(|e| !e.trim().is_empty());
+                        let est_w = if has_ext { 126.0 } else { 64.0 };
                         ui.add_space(((ui.available_width() - est_w) * 0.5).max(0.0));
                         micro_badge(ui, src_label, t.accent, t.accent_soft);
                         if let Some(ext) = song.ext.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -962,39 +1487,225 @@ impl PlayerBar {
                                 ui,
                                 &ext.to_ascii_uppercase(),
                                 t.text_secondary,
-                                t.input_bg,
+                                with_alpha(t.surface, 0.8),
                             );
                         }
                     });
+
+                    // Real-time 16-band audio spectrum directly below album metadata
+                    ui.add_space(18.0);
+                    let spec_w = (cover_dim * 0.92).clamp(160.0, 240.0);
+                    let (spec_rect, _) = ui.allocate_exact_size(vec2(spec_w, 42.0), Sense::hover());
+                    if ui.is_rect_visible(spec_rect) {
+                        paint_spectrum_visualizer(
+                            ui.painter(),
+                            spec_rect,
+                            &spectrum,
+                            lerp_color(t.accent, ambient_palette.0, 0.45),
+                            ambient_palette.1,
+                            playing_now,
+                        );
+                    }
                 },
             );
 
-            // Right column: Large centered synced LRC lyrics stage
+            // Right column: Smooth damped synchronized LRC lyrics stage with edge fade masks
             ui.allocate_ui_with_layout(
                 vec2(right_w, stage_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     let raw_lyric = song.lyric.as_deref().unwrap_or("");
-                    seek_target_ms = render_immersive_lrc_view(
+                    let (clicked_ms, user_scrolled) = self.render_smooth_immersive_lrc(
                         ui,
-                        "immersive_synced_lyrics_scroll",
                         stage_h,
-                        &self.parsed_lrc,
                         raw_lyric,
                         active_idx,
-                        should_auto_scroll,
+                        manual_paused,
                         can_seek,
+                        dt_s,
                     );
+                    if user_scrolled {
+                        self.manual_scroll_until_s = now_s + 4.0;
+                    }
+                    seek_target_ms = clicked_ms;
                 },
             );
         });
 
         if let Some(target_ms) = seek_target_ms {
+            self.manual_scroll_until_s = 0.0;
             let snap = service.preview_seek(target_ms);
             self.sync_snapshot(snap);
         }
 
         action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_smooth_immersive_lrc(
+        &mut self,
+        ui: &mut egui::Ui,
+        max_height: f32,
+        raw_lyric: &str,
+        active_idx: Option<usize>,
+        manual_paused: bool,
+        can_seek: bool,
+        dt_s: f32,
+    ) -> (Option<u64>, bool) {
+        let t = active_theme();
+        let mut clicked_seek_ms: Option<u64> = None;
+        let mut user_scrolled = false;
+
+        if self.parsed_lrc.is_empty() {
+            let text = if raw_lyric.trim().is_empty() {
+                "暂无同步歌词\n\n部分曲目未提供歌词或纯音乐无歌词"
+            } else {
+                raw_lyric
+            };
+            egui::ScrollArea::vertical()
+                .id_salt("immersive_synced_lyrics_empty")
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_space(max_height * 0.28);
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .size(self.lyrics_font_size)
+                                    .color(t.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            return (None, false);
+        }
+
+        let viewport_top = ui.cursor().top();
+        let viewport_left = ui.cursor().left();
+        let viewport_w = ui.available_width();
+        let viewport_rect = Rect::from_min_size(
+            pos2(viewport_left, viewport_top),
+            vec2(viewport_w, max_height),
+        );
+
+        // Detect manual scroll wheel inside the lyrics area so we never fight the user.
+        if ui.rect_contains_pointer(viewport_rect) {
+            let wheel_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+            if wheel_y.abs() > 0.5 {
+                user_scrolled = true;
+            }
+        }
+
+        let top_pad = (max_height * 0.32).max(40.0);
+        let base_font = self.lyrics_font_size;
+        let active_font = base_font + 5.5;
+        let mut active_line_center_in_content: Option<f32> = None;
+
+        let mut scroll_area = egui::ScrollArea::vertical()
+            .id_salt("immersive_synced_lyrics_scroll")
+            .max_height(max_height)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+
+        if !manual_paused && !user_scrolled && self.lyrics_scroll_initialized {
+            scroll_area =
+                scroll_area.vertical_scroll_offset(self.lyrics_scroll_smooth.value().max(0.0));
+        }
+
+        let out = scroll_area.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let content_top = ui.cursor().top();
+            ui.add_space(top_pad);
+
+            for (idx, line) in self.parsed_lrc.iter().enumerate() {
+                let is_active = active_idx == Some(idx);
+                let dist = active_idx.map(|a| a.abs_diff(idx)).unwrap_or(99);
+                let is_past = active_idx.is_some_and(|a| idx < a);
+
+                let line_top = ui.cursor().top();
+                let frame = if is_active {
+                    egui::Frame::NONE
+                        .fill(with_alpha(t.accent_soft, 0.85))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(16, 10))
+                } else {
+                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 7))
+                };
+
+                let frame_resp = frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let color = if is_active {
+                        t.accent
+                    } else if dist == 1 {
+                        t.text_primary
+                    } else if is_past {
+                        with_alpha(t.text_muted, 0.72)
+                    } else {
+                        with_alpha(t.text_secondary, 0.82)
+                    };
+                    let size = if is_active {
+                        active_font
+                    } else if dist == 1 {
+                        base_font + 0.8
+                    } else {
+                        base_font
+                    };
+                    let mut rt = RichText::new(&line.text).size(size).color(color);
+                    if is_active {
+                        rt = rt.strong();
+                    }
+                    let mut label = ui.add(egui::Label::new(rt).wrap().sense(if can_seek {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    }));
+                    if can_seek {
+                        label = label
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("跳转到 {}", format_duration_ms(line.time_ms)));
+                        if label.clicked() {
+                            clicked_seek_ms = Some(line.time_ms);
+                        }
+                    }
+                });
+
+                if is_active {
+                    let line_mid =
+                        (line_top + frame_resp.response.rect.bottom()) * 0.5 - content_top;
+                    active_line_center_in_content = Some(line_mid);
+                }
+            }
+
+            ui.add_space((max_height * 0.42).max(56.0));
+        });
+
+        let current_offset = out.state.offset.y;
+        let max_scroll = (out.content_size.y - max_height).max(0.0);
+
+        if manual_paused || user_scrolled {
+            self.lyrics_scroll_smooth.snap(current_offset);
+            self.lyrics_scroll_initialized = true;
+        } else if let Some(center_y) = active_line_center_in_content {
+            let desired = (center_y - max_height * 0.44).clamp(0.0, max_scroll);
+            if !self.lyrics_scroll_initialized {
+                self.lyrics_scroll_smooth.snap(desired);
+                self.lyrics_scroll_initialized = true;
+            } else {
+                self.lyrics_scroll_smooth.set_target(desired);
+                self.lyrics_scroll_smooth.step(dt_s);
+            }
+        }
+
+        // Soft gradient top & bottom fade masks (Apple Music / LX Music lyrics viewport finish)
+        let fade_base = if active_theme_mode() == zusic_core::ThemeMode::Dark {
+            Color32::from_rgb(16, 17, 22)
+        } else {
+            Color32::from_rgb(249, 250, 253)
+        };
+        paint_vertical_edge_fade(ui.painter(), out.inner_rect, fade_base, 44.0);
+
+        (clicked_seek_ms, user_scrolled)
     }
 
     /// Compatibility floating lyrics window (used only if invoked directly outside CentralPanel).
@@ -1009,7 +1720,7 @@ impl PlayerBar {
 
         let mut open = self.lyrics_panel_open;
         let title = song.song_name.as_deref().unwrap_or("同步歌词");
-        let active_idx = active_lrc_index(&self.parsed_lrc, self.snapshot.position_ms);
+        let active_idx = active_lrc_index(&self.parsed_lrc, self.effective_lyric_pos_ms());
         let should_auto_scroll = active_idx.is_some() && active_idx != self.last_scrolled_lrc_idx;
         if should_auto_scroll {
             self.last_scrolled_lrc_idx = active_idx;
@@ -1058,13 +1769,14 @@ fn songs_match(a: &SongInfo, b: &SongInfo) -> bool {
     }
 }
 
-/// Paint a rounded album cover artwork tile (or sleek tinted music-note placeholder).
+/// Paint a rounded album cover artwork tile with optional multi-layer floating elevation shadow.
 fn paint_album_cover_tile(
     ui: &mut egui::Ui,
     size: f32,
     radius: u8,
     cover_texture: Option<&egui::TextureHandle>,
     clickable: bool,
+    elevated_shadow: bool,
 ) -> egui::Response {
     let t = active_theme();
     let sense = if clickable {
@@ -1076,6 +1788,20 @@ fn paint_album_cover_tile(
     if ui.is_rect_visible(rect) {
         let cr = CornerRadius::same(radius);
         let painter = ui.painter();
+
+        let is_dark = active_theme_mode() == zusic_core::ThemeMode::Dark;
+        if elevated_shadow {
+            for (expand, dy, alpha) in [(16.0_f32, 12.0_f32, 14_u8), (9.0, 7.0, 22), (4.0, 3.0, 30)]
+            {
+                let sh_rect = rect.expand(expand).translate(vec2(0.0, dy));
+                painter.rect_filled(
+                    sh_rect,
+                    CornerRadius::same(radius.saturating_add(expand as u8 / 2)),
+                    Color32::from_black_alpha(if is_dark { alpha + 18 } else { alpha }),
+                );
+            }
+        }
+
         if let Some(tex) = cover_texture {
             painter.rect_filled(rect, cr, t.input_bg);
             painter.image(
@@ -1087,7 +1813,14 @@ fn paint_album_cover_tile(
             painter.rect_stroke(
                 rect,
                 cr,
-                Stroke::new(1.0_f32, t.divider),
+                Stroke::new(
+                    1.0_f32,
+                    if elevated_shadow {
+                        Color32::from_white_alpha(if is_dark { 30 } else { 90 })
+                    } else {
+                        t.divider
+                    },
+                ),
                 egui::StrokeKind::Inside,
             );
         } else {
@@ -1101,20 +1834,27 @@ fn paint_album_cover_tile(
     }
     if clickable {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("展开 / 收起沉浸歌词页")
+            .on_hover_text("展开 / 收起沉浸播放详情页")
     } else {
         resp
     }
 }
 
-/// Custom sleek thin volume slider (no bulky default egui slider).
-fn paint_thin_volume_slider(ui: &mut egui::Ui, volume: f32, width: f32) -> Option<f32> {
+/// Custom sleek thin volume slider with smooth hover expansion.
+fn paint_thin_volume_slider(
+    ui: &mut egui::Ui,
+    volume: f32,
+    width: f32,
+    hover_anim: &mut SmoothValue,
+) -> Option<f32> {
     let t = active_theme();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click_and_drag());
     let hovered = resp.hovered() || resp.dragged();
+    hover_anim.set_target(if hovered { 1.0 } else { 0.0 });
+    let k = hover_anim.value();
 
     if ui.is_rect_visible(rect) {
-        let track_h = if hovered { 5.0 } else { 3.5 };
+        let track_h = lerp_f32(3.2, 5.2, k);
         let track = Rect::from_center_size(rect.center(), vec2(width, track_h));
         let cr = CornerRadius::same(3);
         let painter = ui.painter();
@@ -1128,10 +1868,10 @@ fn paint_thin_volume_slider(ui: &mut egui::Ui, volume: f32, width: f32) -> Optio
                 t.accent,
             );
         }
-        if hovered {
+        if k > 0.02 {
             let kx =
-                (track.left() + width * clamped).clamp(track.left() + 4.0, track.right() - 4.0);
-            painter.circle_filled(pos2(kx, track.center().y), 5.0, t.accent);
+                (track.left() + width * clamped).clamp(track.left() + 4.5, track.right() - 4.5);
+            painter.circle_filled(pos2(kx, track.center().y), 5.0 * k, t.accent);
         }
     }
 
@@ -1142,101 +1882,6 @@ fn paint_thin_volume_slider(ui: &mut egui::Ui, volume: f32, width: f32) -> Optio
         return Some(next);
     }
     None
-}
-
-/// Large-typography synchronized lyrics stage for the Immersive Now Playing view.
-#[allow(clippy::too_many_arguments)]
-fn render_immersive_lrc_view(
-    ui: &mut egui::Ui,
-    scroll_id: &str,
-    max_height: f32,
-    lines: &[LrcLine],
-    raw_lyric: &str,
-    active_idx: Option<usize>,
-    auto_scroll: bool,
-    can_seek: bool,
-) -> Option<u64> {
-    let t = active_theme();
-    let mut clicked_seek_ms: Option<u64> = None;
-
-    if lines.is_empty() {
-        let text = if raw_lyric.trim().is_empty() {
-            "暂无同步歌词\n\n部分曲目未提供歌词或纯音乐无歌词"
-        } else {
-            raw_lyric
-        };
-        egui::ScrollArea::vertical()
-            .id_salt(scroll_id)
-            .max_height(max_height)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_space(40.0);
-                ui.vertical_centered(|ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(text).size(14.5).color(t.text_secondary))
-                            .wrap(),
-                    );
-                });
-            });
-        return None;
-    }
-
-    egui::ScrollArea::vertical()
-        .id_salt(scroll_id)
-        .max_height(max_height)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add_space((max_height * 0.22).max(24.0));
-            for (idx, line) in lines.iter().enumerate() {
-                let is_active = active_idx == Some(idx);
-                let is_past = active_idx.is_some_and(|a| idx < a);
-
-                let frame = if is_active {
-                    egui::Frame::NONE
-                        .fill(t.accent_soft)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(14, 9))
-                } else {
-                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 6))
-                };
-
-                let frame_resp = frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let color = if is_active {
-                        t.accent
-                    } else if is_past {
-                        t.text_muted
-                    } else {
-                        t.text_secondary
-                    };
-                    let rt = if is_active {
-                        RichText::new(&line.text).size(19.0).strong().color(color)
-                    } else {
-                        RichText::new(&line.text).size(14.5).color(color)
-                    };
-                    let mut label = ui.add(egui::Label::new(rt).wrap().sense(if can_seek {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    }));
-                    if can_seek {
-                        label = label
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("跳转到 {}", format_duration_ms(line.time_ms)));
-                        if label.clicked() {
-                            clicked_seek_ms = Some(line.time_ms);
-                        }
-                    }
-                });
-
-                if is_active && auto_scroll {
-                    frame_resp.response.scroll_to_me(Some(egui::Align::Center));
-                }
-            }
-            ui.add_space((max_height * 0.30).max(40.0));
-        });
-
-    clicked_seek_ms
 }
 
 /// Compact reusable synchronized LRC view (retained for dialogs/inline previews).

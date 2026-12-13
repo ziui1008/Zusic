@@ -1,15 +1,17 @@
 //! Headless-testable `GuiApp` state machine and `eframe::App` implementation.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
 use zusic_app::{SourceMetadata, ZusicAppService, MAINSTREAM_FIVE_IDS};
 use zusic_core::{
-    AccentColor, AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, PlaybackStatus,
-    QualityPreference, SearchRequest, SongInfo, ThemeMode,
+    default_enabled_sources, song_history_key, AccentColor, AppConfig, AppError, AppEvent,
+    DownloadTask, EnvironmentReport, LocalPlaylist, PlaybackStatus, QualityPreference,
+    SearchRequest, SongInfo, ThemeMode,
 };
 
+use crate::desktop_lyrics::{DesktopLyricsAction, DesktopLyricsState};
 pub use crate::dialogs::StartupPrepState;
 use crate::dialogs::{
     CookieHelpDialog, EnvCheckDialog, EnvCheckDialogAction, EnvInstallViewState,
@@ -17,6 +19,8 @@ use crate::dialogs::{
 };
 use crate::downloads_tab::DownloadsTab;
 use crate::icons::{icon_button, paint_icon, Icon};
+use crate::local_playlists_tab::{LocalPlaylistTab, LocalPlaylistTabAction};
+use crate::motion::{ease_out_cubic, UiMotionState};
 use crate::player_bar::{PlayerBar, PlayerBarAction};
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
@@ -57,6 +61,16 @@ impl ActiveTab {
     ];
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingDownloadRequest {
+    pub songs: Vec<SongInfo>,
+    pub context_label: String,
+    pub selected_quality: QualityPreference,
+    pub clear_search_selection: bool,
+    pub clear_playlist_selection: bool,
+    opened_this_frame: bool,
+}
+
 pub struct GuiApp {
     pub service: Arc<ZusicAppService>,
     pub withdraw_mode: bool,
@@ -73,13 +87,27 @@ pub struct GuiApp {
     dismissed_playlist_url: Option<String>,
     focus_keyword_next_frame: bool,
     pub(crate) source_picker_open: bool,
+    source_picker_trigger_rect: Option<Rect>,
+    source_picker_opened_this_frame: bool,
     pub source_metadata: Vec<SourceMetadata>,
     pub source_checks: BTreeMap<String, bool>,
     pub active_search_id: Option<String>,
     superseded_search_ids: VecDeque<String>,
 
-    // Audio preview player bar
+    // Audio preview player bar, smooth motion engine & desktop floating lyrics
     pub player_bar: PlayerBar,
+    pub motion: UiMotionState,
+    pub desktop_lyrics: DesktopLyricsState,
+
+    // LX Music "我的列表" local playlists & search history caches
+    pub active_local_playlist_id: Option<String>,
+    pub local_playlists_cache: Vec<LocalPlaylist>,
+    pub favorite_keys_cache: HashSet<String>,
+    pub search_history_cache: Vec<String>,
+    pub local_playlist_tab: LocalPlaylistTab,
+    pub new_playlist_dialog_open: bool,
+    new_playlist_opened_this_frame: bool,
+    pub new_playlist_name: String,
 
     // Tabs
     pub active_tab: ActiveTab,
@@ -89,6 +117,7 @@ pub struct GuiApp {
     pub settings_tab: SettingsTab,
 
     // Modal dialogs
+    pub pending_download: Option<PendingDownloadRequest>,
     pub episode_picker: Option<EpisodePickerDialog>,
     pub track_detail: Option<TrackDetailDialog>,
     pub cookie_help_open: bool,
@@ -141,15 +170,28 @@ impl GuiApp {
             dismissed_playlist_url: None,
             focus_keyword_next_frame: false,
             source_picker_open: false,
+            source_picker_trigger_rect: None,
+            source_picker_opened_this_frame: false,
             source_metadata,
             source_checks,
             active_search_id: None,
             superseded_search_ids: VecDeque::new(),
             player_bar: PlayerBar::new(),
+            motion: UiMotionState::new(),
+            desktop_lyrics: DesktopLyricsState::default(),
+            active_local_playlist_id: None,
+            local_playlists_cache: Vec::new(),
+            favorite_keys_cache: HashSet::new(),
+            search_history_cache: cfg.search_history.clone(),
+            local_playlist_tab: LocalPlaylistTab::new(),
+            new_playlist_dialog_open: false,
+            new_playlist_opened_this_frame: false,
+            new_playlist_name: String::new(),
             active_tab: ActiveTab::Search,
             search_tab: SearchTab::new(),
             playlist_tab: PlaylistTab::new(),
             downloads_tab: DownloadsTab::new(),
+            pending_download: None,
             episode_picker: None,
             track_detail: None,
             cookie_help_open: false,
@@ -166,9 +208,62 @@ impl GuiApp {
         };
         app.load_initial_logs();
         app.refresh_download_history_cache();
+        app.refresh_local_playlists_cache();
         set_active_theme_mode(app.theme_mode);
         set_active_accent_color(app.accent_color);
         app
+    }
+
+    pub fn refresh_local_playlists_cache(&mut self) {
+        self.local_playlists_cache = self.service.local_playlists();
+        self.favorite_keys_cache = self.service.favorite_song_keys();
+        if let Some(ref cur_id) = self.active_local_playlist_id {
+            if !self.local_playlists_cache.iter().any(|p| p.id == *cur_id) {
+                self.active_local_playlist_id = None;
+            }
+        }
+    }
+
+    pub fn refresh_search_history_cache(&mut self) {
+        self.search_history_cache = self.service.config().search_history;
+    }
+
+    pub fn toggle_favorite_song(&mut self, song: &SongInfo) -> bool {
+        let fav = self.service.toggle_favorite(song);
+        self.refresh_local_playlists_cache();
+        let title = song.song_name.as_deref().unwrap_or("曲目");
+        self.status_text = if fav {
+            format!("已收藏到「我喜欢的音乐」：{title}")
+        } else {
+            format!("已取消喜欢：{title}")
+        };
+        fav
+    }
+
+    pub fn enqueue_play_next(&mut self, song: SongInfo) {
+        let title = song
+            .song_name
+            .clone()
+            .unwrap_or_else(|| "未知歌曲".to_string());
+        if self.player_bar.queue.is_empty() && self.player_bar.snapshot.song.is_none() {
+            self.start_preview_song(song);
+            return;
+        }
+        self.player_bar.insert_play_next(song);
+        self.status_text = format!("已加入下一首播放：{title}");
+    }
+
+    pub fn trigger_cross_source_search(&mut self, query: String) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.keyword = q;
+        self.active_local_playlist_id = None;
+        self.player_bar.lyrics_panel_open = false;
+        self.active_tab = ActiveTab::Search;
+        self.motion.trigger_tab_fade();
+        self.trigger_search();
     }
 
     pub fn refresh_download_history_cache(&mut self) {
@@ -241,6 +336,15 @@ impl GuiApp {
     pub fn select_all_sources(&mut self) {
         for val in self.source_checks.values_mut() {
             *val = true;
+        }
+        self.sync_enabled_sources_to_config();
+    }
+
+    pub fn select_default_three(&mut self) {
+        let three: Vec<String> = default_enabled_sources();
+        let set: BTreeSet<&str> = three.iter().map(String::as_str).collect();
+        for (sid, val) in &mut self.source_checks {
+            *val = set.contains(sid.as_str());
         }
         self.sync_enabled_sources_to_config();
     }
@@ -329,8 +433,11 @@ impl GuiApp {
         };
         match self.service.start_search(req) {
             Ok(op_id) => {
+                self.service.record_search_history(&kw);
+                self.refresh_search_history_cache();
                 self.active_search_id = Some(op_id.clone());
                 self.is_busy = true;
+                self.active_local_playlist_id = None;
                 self.search_tab.begin_new_search(&op_id, &kw, &sources);
                 self.status_text = format!("正在 {} 个音源中搜索“{kw}”...", sources.len());
                 self.active_tab = ActiveTab::Search;
@@ -422,7 +529,74 @@ impl GuiApp {
         self.cookie_help_open = true;
     }
 
+    pub fn request_download_with_quality_dialog(
+        &mut self,
+        songs: Vec<SongInfo>,
+        context_label: String,
+        clear_search_selection: bool,
+        clear_playlist_selection: bool,
+    ) {
+        if songs.is_empty() {
+            return;
+        }
+        self.source_picker_open = false;
+        self.player_bar.queue_popup_open = false;
+        self.pending_download = Some(PendingDownloadRequest {
+            songs,
+            context_label,
+            selected_quality: self.quality_preference,
+            clear_search_selection,
+            clear_playlist_selection,
+            opened_this_frame: true,
+        });
+    }
+
+    pub fn cancel_pending_download(&mut self) {
+        self.pending_download = None;
+    }
+
+    pub fn confirm_pending_download(&mut self) {
+        let Some(req) = self.pending_download.take() else {
+            return;
+        };
+        let count = req.songs.len();
+        let quality = req.selected_quality;
+        self.set_quality_preference(quality);
+        if req.clear_search_selection {
+            self.search_tab.clear_selection();
+        }
+        if req.clear_playlist_selection {
+            self.playlist_tab.clear_selection();
+        }
+        match self
+            .service
+            .start_resolve_and_enqueue_downloads_with_quality(req.songs, req.context_label, quality)
+        {
+            Ok(tasks) if !tasks.is_empty() => {
+                let immediate_cnt = tasks.len();
+                self.on_tasks_enqueued(&tasks);
+                if immediate_cnt < count {
+                    let pending = count - immediate_cnt;
+                    self.status_text = format!(
+                        "已加入 {immediate_cnt} 个任务，另 {pending} 首正在按「{}」解析直链...",
+                        quality_preference_zh(quality)
+                    );
+                }
+            }
+            Ok(_) => {
+                self.status_text = format!(
+                    "正在按「{}」解析 {count} 首歌曲直链并加入下载队列...",
+                    quality_preference_zh(quality)
+                );
+            }
+            Err(err) => {
+                self.status_text = format!("加入下载队列失败: {err}");
+            }
+        }
+    }
+
     pub fn close_dialogs(&mut self) {
+        self.pending_download = None;
         self.episode_picker = None;
         self.track_detail = None;
         self.cookie_help_open = false;
@@ -638,10 +812,12 @@ impl GuiApp {
             }
         }
 
-        let has_modal = self.episode_picker.is_some()
+        let has_modal = self.pending_download.is_some()
+            || self.episode_picker.is_some()
             || self.track_detail.is_some()
             || self.cookie_help_open
-            || self.env_dialog_open;
+            || self.env_dialog_open
+            || self.new_playlist_dialog_open;
 
         if ctrl_f && !has_modal {
             self.focus_keyword_next_frame = true;
@@ -673,6 +849,7 @@ impl GuiApp {
             if has_modal {
                 self.close_dialogs();
                 self.env_dialog_open = false;
+                self.new_playlist_dialog_open = false;
             } else if self.player_bar.queue_popup_open {
                 self.player_bar.queue_popup_open = false;
             } else if self.source_picker_open {
@@ -1112,6 +1289,10 @@ impl GuiApp {
             || self.player_bar.is_active()
     }
 
+    pub fn is_animating_ui(&self) -> bool {
+        self.motion.is_animating() || self.player_bar.is_lyrics_scroll_animating()
+    }
+
     pub fn next_repaint_hint(&self) -> Option<std::time::Duration> {
         let has_fast_work = self.active_search_id.is_some()
             || self.playlist_tab.active_request_id.is_some()
@@ -1123,10 +1304,15 @@ impl GuiApp {
 
         if self.service.event_bus().qsize() > 0 {
             Some(std::time::Duration::ZERO)
+        } else if self.is_animating_ui() {
+            // Silky 60 FPS only during brief active UI transitions (~250ms), auto-settling to 0 Hz.
+            Some(std::time::Duration::from_millis(16))
         } else if has_fast_work {
             Some(std::time::Duration::from_millis(100))
         } else if self.player_bar.is_playing() {
-            Some(std::time::Duration::from_millis(150))
+            // Smooth 30 FPS for live 16-band spectrum, dancing equalizer, and synced lyrics;
+            // drops immediately to 0 Hz on Pause / Stop / Idle.
+            Some(std::time::Duration::from_millis(33))
         } else {
             None
         }
@@ -1186,6 +1372,9 @@ impl eframe::App for GuiApp {
         }
         self.handle_global_shortcuts(ctx);
 
+        let now_s = ctx.input(|i| i.time);
+        let dt_s = self.motion.advance(now_s);
+
         // Auto-load album cover art for the currently playing track (feeds both bottom player & lyrics stage)
         if let Some(playing_song) = self.player_bar.snapshot.song.clone() {
             let _ = self
@@ -1201,14 +1390,37 @@ impl eframe::App for GuiApp {
             .cloned();
 
         let t = active_theme();
+        let (amb_p, amb_s) = self
+            .player_bar
+            .snapshot
+            .song
+            .as_ref()
+            .and_then(|s| self.search_tab.cover_palette_for_song(s))
+            .unwrap_or((t.accent, t.accent_hover));
+        self.motion.set_ambient_targets(amb_p, amb_s);
+
+        let is_cur_fav = self
+            .player_bar
+            .snapshot
+            .song
+            .as_ref()
+            .and_then(song_history_key)
+            .is_some_and(|k| self.favorite_keys_cache.contains(&k));
+
         paint_liquid_backdrop(ctx);
 
         // ====================================================================
         // 1. PERSISTENT FULL-WIDTH UNIFIED BOTTOM PLAYER BAR (LX / Apple style)
         // ====================================================================
-        let player_bar_action =
-            self.player_bar
-                .show_unified_bar(ctx, &self.service, playing_cover_tex.as_ref());
+        let player_bar_action = self.player_bar.show_unified_bar_with_state(
+            ctx,
+            &self.service,
+            playing_cover_tex.as_ref(),
+            &mut self.motion,
+            is_cur_fav,
+            self.desktop_lyrics.open,
+            self.desktop_lyrics.locked,
+        );
         self.handle_player_bar_action(player_bar_action);
 
         // Optional sleek collapsible log drawer anchored right above the bottom player bar
@@ -1309,10 +1521,14 @@ impl eframe::App for GuiApp {
 
                 ui.add_space(20.0);
 
-                // Primary navigation items
+                // Primary navigation items + smooth gliding accent indicator pill
+                let sidebar_left = ui.cursor().left();
+                let mut active_pill_center_y: Option<f32> = None;
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for tab in ActiveTab::ALL {
-                    let selected = !self.player_bar.lyrics_panel_open && self.active_tab == tab;
+                    let selected = !self.player_bar.lyrics_panel_open
+                        && self.active_local_playlist_id.is_none()
+                        && self.active_tab == tab;
                     let icon = match tab {
                         ActiveTab::Search => Icon::Search,
                         ActiveTab::Playlist => Icon::Playlist,
@@ -1330,12 +1546,108 @@ impl eframe::App for GuiApp {
                         } else {
                             None
                         };
-                    if render_sidebar_nav_item(ui, icon, tab.title(), badge.as_deref(), selected)
-                        .clicked()
-                    {
-                        self.player_bar.lyrics_panel_open = false;
-                        self.active_tab = tab;
+                    let nav_resp =
+                        render_sidebar_nav_item(ui, icon, tab.title(), badge.as_deref(), selected);
+                    if selected {
+                        active_pill_center_y = Some(nav_resp.rect.center().y);
                     }
+                    if nav_resp.clicked() {
+                        let changed = self.active_tab != tab
+                            || self.active_local_playlist_id.is_some()
+                            || self.player_bar.lyrics_panel_open;
+                        self.player_bar.lyrics_panel_open = false;
+                        self.active_local_playlist_id = None;
+                        self.active_tab = tab;
+                        if changed {
+                            self.motion.trigger_tab_fade();
+                        }
+                    }
+                }
+
+                // LX Music "我的列表" section (Favorites + Custom Local Playlists)
+                ui.add_space(10.0);
+                let (pl_div, _) = ui.allocate_exact_size(vec2(160.0, 1.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(pl_div, CornerRadius::ZERO, t.divider);
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("我的列表")
+                            .size(11.0)
+                            .strong()
+                            .color(t.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, Icon::Plus, 20.0, 11.0, false, "新建本地歌单").clicked()
+                        {
+                            self.new_playlist_dialog_open = true;
+                            self.new_playlist_opened_this_frame = true;
+                            self.new_playlist_name.clear();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                let playlists_snapshot = self.local_playlists_cache.clone();
+                let mut select_pl_id: Option<String> = None;
+                let pl_area_max_h = (ui.available_height() - 150.0).clamp(64.0, 260.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_local_playlists_scroll")
+                    .max_height(pl_area_max_h)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for pl in &playlists_snapshot {
+                            let selected = !self.player_bar.lyrics_panel_open
+                                && self.active_local_playlist_id.as_deref() == Some(pl.id.as_str());
+                            let icon = if pl.is_favorites() {
+                                Icon::HeartFilled
+                            } else {
+                                Icon::Playlist
+                            };
+                            let cnt_badge = if pl.tracks.is_empty() {
+                                None
+                            } else {
+                                Some(pl.tracks.len().to_string())
+                            };
+                            let resp = render_sidebar_nav_item(
+                                ui,
+                                icon,
+                                &pl.name,
+                                cnt_badge.as_deref(),
+                                selected,
+                            );
+                            if selected {
+                                active_pill_center_y = Some(resp.rect.center().y);
+                            }
+                            if resp.clicked() {
+                                select_pl_id = Some(pl.id.clone());
+                            }
+                        }
+                    });
+
+                if let Some(pid) = select_pl_id {
+                    let changed = self.active_local_playlist_id.as_deref() != Some(pid.as_str())
+                        || self.player_bar.lyrics_panel_open;
+                    self.player_bar.lyrics_panel_open = false;
+                    self.active_local_playlist_id = Some(pid);
+                    self.local_playlist_tab.clear_transient_state();
+                    if changed {
+                        self.motion.trigger_tab_fade();
+                    }
+                }
+
+                // Paint the single smoothly gliding vertical accent pill
+                if let Some(target_y) = active_pill_center_y {
+                    self.motion.set_sidebar_pill_target(target_y);
+                    let pill_y = self.motion.sidebar_pill_y.value();
+                    let pill_h = 20.0_f32;
+                    let pill = Rect::from_min_size(
+                        pos2(sidebar_left + 2.0, pill_y - pill_h * 0.5),
+                        vec2(3.0, pill_h),
+                    );
+                    ui.painter()
+                        .rect_filled(pill, CornerRadius::same(2), t.accent);
                 }
 
                 // Bottom anchored utility controls (Theme Mode, 5 Accent Swatches, Logs, Env Status)
@@ -1599,28 +1911,11 @@ impl eframe::App for GuiApp {
                         self.trigger_search();
                     }
 
-                    // Right side: Clean Source Selector Popover + Quality Preference Pill
+                    // Right side: Clean Source Selector Popover (download quality is chosen per-download in modal)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        let mut selected_quality = self.quality_preference;
-                        egui::ComboBox::from_id_salt("top_quality_preference")
-                            .width(96.0)
-                            .selected_text(quality_preference_zh(selected_quality))
-                            .show_ui(ui, |ui| {
-                                for pref in QualityPreference::ALL {
-                                    ui.selectable_value(
-                                        &mut selected_quality,
-                                        pref,
-                                        quality_preference_zh(pref),
-                                    );
-                                }
-                            });
-                        if selected_quality != self.quality_preference {
-                            self.set_quality_preference(selected_quality);
-                        }
-
-                        // Source Picker Popover Trigger (replaces noisy 10-checkbox row!)
+                        // Source Picker Popover Trigger
                         let src_btn_text =
                             format!("音源 {checked_sources_cnt}/{total_sources_cnt} ▾");
                         let src_btn =
@@ -1637,14 +1932,20 @@ impl eframe::App for GuiApp {
                                 t.input_bg
                             })
                             .corner_radius(CornerRadius::same(14))
-                            .min_size(vec2(92.0, 28.0));
-                        if ui
+                            .min_size(vec2(96.0, 28.0));
+                        let src_resp = ui
                             .add(src_btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("选择参与聚合搜索的音乐平台")
-                            .clicked()
-                        {
+                            .on_hover_text(
+                                "选择参与并发搜索的音乐平台（默认：网易云 / QQ / 酷我）",
+                            );
+                        self.source_picker_trigger_rect = Some(src_resp.rect);
+                        self.source_picker_opened_this_frame = false;
+                        if src_resp.clicked() {
                             self.source_picker_open = !self.source_picker_open;
+                            if self.source_picker_open {
+                                self.source_picker_opened_this_frame = true;
+                            }
                         }
                     });
                 });
@@ -1709,173 +2010,351 @@ impl eframe::App for GuiApp {
                 ui.painter().rect_filled(hr, CornerRadius::ZERO, t.divider);
             });
 
-        // Clean Source Picker Popover Window (only shown when user clicks "音源 N/M ▾")
-        if self.source_picker_open {
-            let mut open = self.source_picker_open;
-            let screen = ctx.screen_rect();
-            let pop_pos = pos2((screen.right() - 360.0).max(200.0), 54.0);
-            egui::Window::new("聚合搜索音源")
-                .id(egui::Id::new("zusic_source_picker_popover"))
-                .open(&mut open)
-                .fixed_pos(pop_pos)
-                .fixed_size(vec2(336.0, 210.0))
-                .collapsible(false)
-                .resizable(false)
-                .title_bar(false)
-                .frame(crate::theme::glass_elevated_frame())
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("选择聚合搜索音源")
-                                .size(13.5)
-                                .strong()
-                                .color(t.text_primary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, Icon::Close, 22.0, 11.0, false, "关闭").clicked() {
-                                self.source_picker_open = false;
-                            }
-                            if ui.small_button("主流 5 源").clicked() {
-                                self.select_mainstream_five();
-                            }
-                            if ui.small_button("全选").clicked() {
-                                self.select_all_sources();
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                    let mut changed_id: Option<(String, bool)> = None;
-                    egui::Grid::new("source_picker_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 8.0])
-                        .show(ui, |ui| {
-                            for (i, meta) in self.source_metadata.iter().enumerate() {
-                                let mut val = self
-                                    .source_checks
-                                    .get(&meta.source_id)
-                                    .copied()
-                                    .unwrap_or(false);
-                                let label =
-                                    source_display_name_zh(&meta.source_id, &meta.display_name);
-                                if ui.checkbox(&mut val, label).changed() {
-                                    changed_id = Some((meta.source_id.clone(), val));
-                                }
-                                if i % 2 == 1 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                    if let Some((sid, val)) = changed_id {
-                        self.set_source_checked(&sid, val);
-                    }
-                });
-            self.source_picker_open = open && self.source_picker_open;
-        }
+        // Clean Source Picker Popover Window (clicks anywhere outside immediately dismiss it)
+        self.show_source_picker_popover(ctx);
 
         // ====================================================================
-        // 4. CENTRAL CONTENT STAGE (Immersive Lyrics Stage OR Active Tab)
+        // 4. CENTRAL CONTENT STAGE (Animated Immersive Lyrics Stage OR Active View)
         // ====================================================================
+        let immersive_target =
+            if self.player_bar.lyrics_panel_open && self.player_bar.snapshot.song.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+        self.motion.immersive.set_target(immersive_target);
+        let immersive_p = ease_out_cubic(self.motion.immersive.value());
+        let tab_opacity = ease_out_cubic(self.motion.tab_fade.value()).clamp(0.15, 1.0);
+        let ambient_colors = self.motion.ambient_colors();
+
         let mut immersive_action = PlayerBarAction::None;
+        let mut local_pl_action = LocalPlaylistTabAction::None;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(t.bg)
-                    .inner_margin(egui::Margin::symmetric(20, 12)),
-            )
+            .frame(egui::Frame::NONE.fill(t.bg))
             .show(ctx, |ui| {
-                if self.player_bar.lyrics_panel_open && self.player_bar.snapshot.song.is_some() {
-                    immersive_action = self.player_bar.show_immersive_view(
+                // Render underlying list/settings view whenever immersive stage is not fully opaque
+                if immersive_p < 0.99 {
+                    let content_rect = ui.max_rect().shrink2(vec2(20.0, 12.0));
+                    let mut content_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("central_main_view")
+                            .max_rect(content_rect)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    content_ui.multiply_opacity(tab_opacity * (1.0 - immersive_p * 0.65));
+
+                    if let Some(active_pl) = self
+                        .active_local_playlist_id
+                        .as_deref()
+                        .and_then(|id| self.local_playlists_cache.iter().find(|p| p.id == id))
+                        .cloned()
+                    {
+                        local_pl_action = self.local_playlist_tab.ui(
+                            &mut content_ui,
+                            &active_pl,
+                            &self.local_playlists_cache,
+                            &self.favorite_keys_cache,
+                            &self.search_tab.downloaded_keys,
+                            Some(&self.player_bar),
+                        );
+                    } else {
+                        match self.active_tab {
+                            ActiveTab::Search => {
+                                match self.search_tab.ui_full(
+                                    &mut content_ui,
+                                    &self.service,
+                                    Some(&self.player_bar),
+                                    &self.favorite_keys_cache,
+                                    &self.local_playlists_cache,
+                                    &self.search_history_cache,
+                                ) {
+                                    SearchTabAction::None => {}
+                                    SearchTabAction::OpenEpisodePicker(song) => {
+                                        self.episode_picker = Some(EpisodePickerDialog::new(song));
+                                    }
+                                    SearchTabAction::OpenTrackDetail(song) => {
+                                        self.track_detail = Some(TrackDetailDialog::new(song));
+                                    }
+                                    SearchTabAction::PreviewPlay(song) => {
+                                        let queue = self.search_tab.visible_songs();
+                                        self.start_preview_from_queue(queue, song);
+                                    }
+                                    SearchTabAction::PreviewTogglePause => {
+                                        self.toggle_preview_pause();
+                                    }
+                                    SearchTabAction::PreviewSeek(ms) => {
+                                        self.seek_preview(ms);
+                                    }
+                                    SearchTabAction::PlayNext(song) => {
+                                        self.enqueue_play_next(song);
+                                    }
+                                    SearchTabAction::ToggleFavorite(song) => {
+                                        self.toggle_favorite_song(&song);
+                                    }
+                                    SearchTabAction::AddToLocalPlaylist { playlist_id, song } => {
+                                        if self
+                                            .service
+                                            .add_song_to_local_playlist(&playlist_id, &song)
+                                        {
+                                            self.refresh_local_playlists_cache();
+                                            let title = song.song_name.as_deref().unwrap_or("曲目");
+                                            self.status_text = format!("已添加到歌单：{title}");
+                                        }
+                                    }
+                                    SearchTabAction::CrossSourceSearch(q) => {
+                                        self.trigger_cross_source_search(q);
+                                    }
+                                    SearchTabAction::SearchHistoryClick(term) => {
+                                        self.trigger_cross_source_search(term);
+                                    }
+                                    SearchTabAction::RemoveSearchHistory(term) => {
+                                        self.service.remove_search_history(&term);
+                                        self.refresh_search_history_cache();
+                                    }
+                                    SearchTabAction::ClearSearchHistory => {
+                                        self.service.clear_search_history();
+                                        self.refresh_search_history_cache();
+                                    }
+                                    SearchTabAction::RequestDownload {
+                                        songs,
+                                        clear_selection,
+                                    } => {
+                                        let label = self.search_tab.current_keyword.clone();
+                                        self.request_download_with_quality_dialog(
+                                            songs,
+                                            label,
+                                            clear_selection,
+                                            false,
+                                        );
+                                    }
+                                    SearchTabAction::TasksEnqueued(tasks) => {
+                                        self.on_tasks_enqueued(&tasks);
+                                    }
+                                    SearchTabAction::Status(msg) => {
+                                        self.status_text = msg;
+                                    }
+                                }
+                            }
+                            ActiveTab::Playlist => {
+                                match self.playlist_tab.ui_full(
+                                    &mut content_ui,
+                                    &self.service,
+                                    Some(&self.player_bar),
+                                    &self.favorite_keys_cache,
+                                    &self.local_playlists_cache,
+                                ) {
+                                    PlaylistTabAction::None => {}
+                                    PlaylistTabAction::OpenTrackDetail(song) => {
+                                        self.track_detail = Some(TrackDetailDialog::new(*song));
+                                    }
+                                    PlaylistTabAction::PreviewPlay(song) => {
+                                        let queue = self.playlist_tab.visible_songs();
+                                        self.start_preview_from_queue(queue, *song);
+                                    }
+                                    PlaylistTabAction::PreviewTogglePause => {
+                                        self.toggle_preview_pause();
+                                    }
+                                    PlaylistTabAction::PlayNext(song) => {
+                                        self.enqueue_play_next(*song);
+                                    }
+                                    PlaylistTabAction::ToggleFavorite(song) => {
+                                        self.toggle_favorite_song(&song);
+                                    }
+                                    PlaylistTabAction::AddToLocalPlaylist { playlist_id, song } => {
+                                        if self
+                                            .service
+                                            .add_song_to_local_playlist(&playlist_id, &song)
+                                        {
+                                            self.refresh_local_playlists_cache();
+                                            let title = song.song_name.as_deref().unwrap_or("曲目");
+                                            self.status_text = format!("已添加到歌单：{title}");
+                                        }
+                                    }
+                                    PlaylistTabAction::CrossSourceSearch(q) => {
+                                        self.trigger_cross_source_search(q);
+                                    }
+                                    PlaylistTabAction::RequestDownload {
+                                        songs,
+                                        clear_selection,
+                                    } => {
+                                        let label =
+                                            if self.playlist_tab.playlist_name.trim().is_empty() {
+                                                "playlist".to_string()
+                                            } else {
+                                                self.playlist_tab.playlist_name.clone()
+                                            };
+                                        self.request_download_with_quality_dialog(
+                                            songs,
+                                            label,
+                                            false,
+                                            clear_selection,
+                                        );
+                                    }
+                                    PlaylistTabAction::TasksEnqueued(tasks) => {
+                                        self.on_tasks_enqueued(&tasks);
+                                    }
+                                    PlaylistTabAction::Status(msg) => {
+                                        self.status_text = msg;
+                                    }
+                                }
+                            }
+                            ActiveTab::Downloads => {
+                                self.downloads_tab.ui(&mut content_ui, &self.service);
+                                if let Some((song, path)) =
+                                    self.downloads_tab.take_pending_preview()
+                                {
+                                    self.start_preview_file(song, path);
+                                }
+                                if self.downloads_tab.history_dirty {
+                                    self.refresh_download_history_cache();
+                                }
+                            }
+                            ActiveTab::Settings => {
+                                match self.settings_tab.ui(&mut content_ui, &self.service) {
+                                    SettingsTabAction::None => {}
+                                    SettingsTabAction::OpenCookieHelp => {
+                                        self.cookie_help_open = true;
+                                    }
+                                    SettingsTabAction::OpenEnvDialog => {
+                                        self.trigger_env_check(true);
+                                    }
+                                    SettingsTabAction::ConfigSaved => {
+                                        let cfg = self.service.config();
+                                        self.on_config_saved(Some(ctx), &cfg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Animated Slide-Up Immersive Now Playing Stage Overlay
+                if immersive_p > 0.01 && self.player_bar.snapshot.song.is_some() {
+                    immersive_action = self.player_bar.show_immersive_view_animated(
                         ui,
                         &self.service,
                         playing_cover_tex.as_ref(),
+                        ambient_colors,
+                        immersive_p,
+                        dt_s,
+                        is_cur_fav,
+                        self.desktop_lyrics.open,
                     );
-                    return;
-                }
-
-                match self.active_tab {
-                    ActiveTab::Search => {
-                        match self.search_tab.ui_with_player(
-                            ui,
-                            &self.service,
-                            Some(&self.player_bar),
-                        ) {
-                            SearchTabAction::None => {}
-                            SearchTabAction::OpenEpisodePicker(song) => {
-                                self.episode_picker = Some(EpisodePickerDialog::new(song));
-                            }
-                            SearchTabAction::OpenTrackDetail(song) => {
-                                self.track_detail = Some(TrackDetailDialog::new(song));
-                            }
-                            SearchTabAction::PreviewPlay(song) => {
-                                let queue = self.search_tab.visible_songs();
-                                self.start_preview_from_queue(queue, song);
-                            }
-                            SearchTabAction::PreviewTogglePause => {
-                                self.toggle_preview_pause();
-                            }
-                            SearchTabAction::PreviewSeek(ms) => {
-                                self.seek_preview(ms);
-                            }
-                            SearchTabAction::TasksEnqueued(tasks) => {
-                                self.on_tasks_enqueued(&tasks);
-                            }
-                            SearchTabAction::Status(msg) => {
-                                self.status_text = msg;
-                            }
-                        }
-                    }
-                    ActiveTab::Playlist => {
-                        match self.playlist_tab.ui_with_player(
-                            ui,
-                            &self.service,
-                            Some(&self.player_bar),
-                        ) {
-                            PlaylistTabAction::None => {}
-                            PlaylistTabAction::OpenTrackDetail(song) => {
-                                self.track_detail = Some(TrackDetailDialog::new(*song));
-                            }
-                            PlaylistTabAction::PreviewPlay(song) => {
-                                let queue = self.playlist_tab.visible_songs();
-                                self.start_preview_from_queue(queue, *song);
-                            }
-                            PlaylistTabAction::PreviewTogglePause => {
-                                self.toggle_preview_pause();
-                            }
-                            PlaylistTabAction::TasksEnqueued(tasks) => {
-                                self.on_tasks_enqueued(&tasks);
-                            }
-                            PlaylistTabAction::Status(msg) => {
-                                self.status_text = msg;
-                            }
-                        }
-                    }
-                    ActiveTab::Downloads => {
-                        self.downloads_tab.ui(ui, &self.service);
-                        if let Some((song, path)) = self.downloads_tab.take_pending_preview() {
-                            self.start_preview_file(song, path);
-                        }
-                        if self.downloads_tab.history_dirty {
-                            self.refresh_download_history_cache();
-                        }
-                    }
-                    ActiveTab::Settings => match self.settings_tab.ui(ui, &self.service) {
-                        SettingsTabAction::None => {}
-                        SettingsTabAction::OpenCookieHelp => {
-                            self.cookie_help_open = true;
-                        }
-                        SettingsTabAction::OpenEnvDialog => {
-                            self.trigger_env_check(true);
-                        }
-                        SettingsTabAction::ConfigSaved => {
-                            let cfg = self.service.config();
-                            self.on_config_saved(Some(ctx), &cfg);
-                        }
-                    },
                 }
             });
         self.handle_player_bar_action(immersive_action);
+        self.handle_local_playlist_action(local_pl_action);
+
+        // Download Quality Selection Modal Dialog (opened per download; click outside to dismiss)
+        self.show_download_quality_dialog(ctx);
+
+        // New Local Playlist Modal Dialog (click outside to dismiss)
+        if self.new_playlist_dialog_open {
+            let mut open = self.new_playlist_dialog_open;
+            let mut create_now = false;
+            let mut cancel_now = false;
+            let win_resp = egui::Window::new("新建本地歌单")
+                .id(egui::Id::new("zusic_new_playlist_modal"))
+                .order(egui::Order::Foreground)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .fixed_size(vec2(320.0, 120.0))
+                .frame(crate::theme::glass_elevated_frame())
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("为新歌单起一个名字：")
+                            .size(12.5)
+                            .color(t.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_playlist_name)
+                            .hint_text("例如：深夜工作、运动歌单...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        create_now = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ok_btn =
+                            egui::Button::new(RichText::new("创建").strong().color(t.accent_text))
+                                .fill(t.accent)
+                                .corner_radius(CornerRadius::same(8));
+                        if ui.add(ok_btn).clicked() {
+                            create_now = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel_now = true;
+                        }
+                    });
+                });
+            if open && !self.new_playlist_opened_this_frame {
+                if let Some(ref inner) = win_resp {
+                    let modal_rect = inner.response.rect;
+                    let clicked_outside = ctx.input(|i| {
+                        if !i.pointer.any_pressed() {
+                            return false;
+                        }
+                        let pos = i
+                            .pointer
+                            .press_origin()
+                            .or_else(|| i.pointer.interact_pos());
+                        pos.is_some_and(|p| !modal_rect.contains(p))
+                    });
+                    if clicked_outside {
+                        cancel_now = true;
+                    }
+                }
+            }
+            self.new_playlist_opened_this_frame = false;
+            if cancel_now {
+                open = false;
+            }
+            if create_now {
+                let name = self.new_playlist_name.trim().to_string();
+                if let Some(created) = self.service.create_local_playlist(&name) {
+                    self.refresh_local_playlists_cache();
+                    self.active_local_playlist_id = Some(created.id);
+                    self.player_bar.lyrics_panel_open = false;
+                    self.motion.trigger_tab_fade();
+                    self.status_text = format!("已新建歌单：{}", created.name);
+                }
+                open = false;
+                self.new_playlist_name.clear();
+            }
+            self.new_playlist_dialog_open = open;
+        }
+
+        // Native Transparent Always-On-Top Desktop Floating Lyrics Viewport
+        match self.desktop_lyrics.show(ctx, &self.player_bar) {
+            DesktopLyricsAction::None => {}
+            DesktopLyricsAction::Prev => {
+                if let Some(prev) = self.player_bar.prev_song() {
+                    self.start_preview_song(prev);
+                }
+            }
+            DesktopLyricsAction::TogglePause => {
+                self.toggle_preview_pause();
+            }
+            DesktopLyricsAction::Next => {
+                if let Some(next) = self.player_bar.next_song(true) {
+                    self.start_preview_song(next);
+                }
+            }
+            DesktopLyricsAction::Close => {
+                self.status_text = "已关闭桌面悬浮歌词".to_string();
+            }
+            DesktopLyricsAction::ToggleLock => {
+                self.status_text = if self.desktop_lyrics.locked {
+                    "桌面歌词已锁定穿透（可在底栏点击解锁）".to_string()
+                } else {
+                    "桌面歌词已解锁".to_string()
+                };
+            }
+        }
 
         // Modal Dialogs
         if let Some(mut picker) = self.episode_picker.take() {
@@ -1886,15 +2365,8 @@ impl eframe::App for GuiApp {
                 Some(true) => {
                     let chosen = picker.build_prepared_episodes();
                     if !chosen.is_empty() {
-                        match self
-                            .service
-                            .enqueue_downloads(&chosen, &self.search_tab.current_keyword)
-                        {
-                            Ok(tasks) => self.on_tasks_enqueued(&tasks),
-                            Err(err) => {
-                                self.status_text = format!("剧集下载加入队列失败: {err}");
-                            }
-                        }
+                        let label = self.search_tab.current_keyword.clone();
+                        self.request_download_with_quality_dialog(chosen, label, false, false);
                     }
                 }
                 Some(false) => {}
@@ -1963,22 +2435,431 @@ impl GuiApp {
                 } else {
                     "preview".to_string()
                 };
-                match self
-                    .service
-                    .enqueue_downloads(std::slice::from_ref(&song), &query)
-                {
-                    Ok(tasks) if !tasks.is_empty() => {
-                        self.on_tasks_enqueued(&tasks);
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        self.status_text = format!("加入下载队列失败: {err}");
-                    }
-                }
+                self.request_download_with_quality_dialog(vec![song], query, false, false);
             }
             PlayerBarAction::OpenTrackDetail(song) => {
                 self.track_detail = Some(TrackDetailDialog::new(song));
             }
+            PlayerBarAction::ToggleFavorite(song) => {
+                self.toggle_favorite_song(&song);
+            }
+            PlayerBarAction::ToggleDesktopLyrics => {
+                self.desktop_lyrics.open = !self.desktop_lyrics.open;
+                if !self.desktop_lyrics.open {
+                    self.desktop_lyrics.locked = false;
+                }
+                self.status_text = if self.desktop_lyrics.open {
+                    "已打开桌面悬浮歌词（透明置顶，悬停可拖动或锁定穿透）".to_string()
+                } else {
+                    "已关闭桌面悬浮歌词".to_string()
+                };
+            }
+            PlayerBarAction::UnlockDesktopLyrics => {
+                self.desktop_lyrics.locked = false;
+                self.status_text = "已解锁桌面悬浮歌词".to_string();
+            }
+            PlayerBarAction::Status(msg) => {
+                self.status_text = msg;
+            }
+        }
+    }
+
+    fn handle_local_playlist_action(&mut self, action: LocalPlaylistTabAction) {
+        match action {
+            LocalPlaylistTabAction::None => {}
+            LocalPlaylistTabAction::PlayFromQueue { queue, song } => {
+                self.start_preview_from_queue(queue, song);
+            }
+            LocalPlaylistTabAction::PreviewTogglePause => {
+                self.toggle_preview_pause();
+            }
+            LocalPlaylistTabAction::PlayNext(song) => {
+                self.enqueue_play_next(song);
+            }
+            LocalPlaylistTabAction::DownloadSongs { songs, label } => {
+                self.request_download_with_quality_dialog(songs, label, false, false);
+            }
+            LocalPlaylistTabAction::CrossSourceSearch(q) => {
+                self.trigger_cross_source_search(q);
+            }
+            LocalPlaylistTabAction::ToggleFavorite(song) => {
+                self.toggle_favorite_song(&song);
+            }
+            LocalPlaylistTabAction::AddSongToPlaylist { playlist_id, song } => {
+                if self.service.add_song_to_local_playlist(&playlist_id, &song) {
+                    self.refresh_local_playlists_cache();
+                    let title = song.song_name.as_deref().unwrap_or("曲目");
+                    self.status_text = format!("已添加到歌单：{title}");
+                }
+            }
+            LocalPlaylistTabAction::RemoveTrack {
+                playlist_id,
+                track_key,
+            } => {
+                if self
+                    .service
+                    .remove_song_from_local_playlist(&playlist_id, &track_key)
+                {
+                    self.refresh_local_playlists_cache();
+                    self.status_text = "已从歌单移除曲目".to_string();
+                }
+            }
+            LocalPlaylistTabAction::RenamePlaylist {
+                playlist_id,
+                new_name,
+            } => {
+                if self.service.rename_local_playlist(&playlist_id, &new_name) {
+                    self.refresh_local_playlists_cache();
+                    self.status_text = format!("已重命名歌单为：{new_name}");
+                }
+            }
+            LocalPlaylistTabAction::DeletePlaylist(playlist_id) => {
+                if self.service.delete_local_playlist(&playlist_id) {
+                    if self.active_local_playlist_id.as_deref() == Some(playlist_id.as_str()) {
+                        self.active_local_playlist_id = None;
+                    }
+                    self.refresh_local_playlists_cache();
+                    self.status_text = "已删除本地歌单".to_string();
+                }
+            }
+            LocalPlaylistTabAction::Status(msg) => {
+                self.status_text = msg;
+            }
+        }
+    }
+
+    pub(crate) fn show_source_picker_popover(&mut self, ctx: &egui::Context) {
+        if !self.source_picker_open {
+            return;
+        }
+        let t = active_theme();
+        let mut open = self.source_picker_open;
+        let screen = ctx.screen_rect();
+        let pop_pos = pos2((screen.right() - 376.0).max(200.0), 54.0);
+        let win_resp = egui::Window::new("聚合搜索音源")
+            .id(egui::Id::new("zusic_source_picker_popover"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .fixed_pos(pop_pos)
+            .fixed_size(vec2(356.0, 214.0))
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .frame(crate::theme::glass_elevated_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("并发搜索音源")
+                            .size(13.5)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, Icon::Close, 22.0, 11.0, false, "关闭").clicked() {
+                            self.source_picker_open = false;
+                        }
+                        if ui.small_button("全选").clicked() {
+                            self.select_all_sources();
+                        }
+                        if ui.small_button("主流 5 源").clicked() {
+                            self.select_mainstream_five();
+                        }
+                        if ui.small_button("默认三源").clicked() {
+                            self.select_default_three();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+                let mut changed_id: Option<(String, bool)> = None;
+                egui::Grid::new("source_picker_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        for (i, meta) in self.source_metadata.iter().enumerate() {
+                            let mut val = self
+                                .source_checks
+                                .get(&meta.source_id)
+                                .copied()
+                                .unwrap_or(false);
+                            let label = source_display_name_zh(&meta.source_id, &meta.display_name);
+                            if ui.checkbox(&mut val, label).changed() {
+                                changed_id = Some((meta.source_id.clone(), val));
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                if let Some((sid, val)) = changed_id {
+                    self.set_source_checked(&sid, val);
+                }
+            });
+        let mut dismiss_outside = false;
+        if open && self.source_picker_open && !self.source_picker_opened_this_frame {
+            if let Some(ref inner) = win_resp {
+                let pop_rect = inner.response.rect;
+                dismiss_outside = ctx.input(|i| {
+                    if !i.pointer.any_pressed() {
+                        return false;
+                    }
+                    let pos = i
+                        .pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos());
+                    pos.is_some_and(|p| {
+                        !pop_rect.contains(p)
+                            && !self
+                                .source_picker_trigger_rect
+                                .is_some_and(|tr| tr.contains(p))
+                    })
+                });
+            }
+        }
+        self.source_picker_opened_this_frame = false;
+        self.source_picker_open = open && self.source_picker_open && !dismiss_outside;
+    }
+
+    pub(crate) fn show_download_quality_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ref mut req) = self.pending_download else {
+            return;
+        };
+        let t = active_theme();
+        let count = req.songs.len();
+        let summary = if count == 1 {
+            let s = &req.songs[0];
+            let title = s.song_name.as_deref().unwrap_or("未知歌曲");
+            let artist = s.singers.as_deref().unwrap_or("");
+            if artist.trim().is_empty() {
+                title.to_string()
+            } else {
+                format!("{title} - {artist}")
+            }
+        } else {
+            format!("共 {count} 首曲目将按所选音质并发解析并加入下载")
+        };
+
+        let mut selected = req.selected_quality;
+        let mut confirm_now = false;
+        let mut cancel_now = false;
+        let opened_this_frame = req.opened_this_frame;
+        req.opened_this_frame = false;
+
+        let win_resp = egui::Window::new("选择下载音质")
+            .id(egui::Id::new("zusic_download_quality_modal"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(368.0, 276.0))
+            .frame(crate::theme::glass_elevated_frame())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("选择下载音质")
+                            .size(15.0)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, Icon::Close, 24.0, 12.0, false, "关闭").clicked() {
+                            cancel_now = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&summary).size(12.0).color(t.text_secondary))
+                        .truncate(),
+                );
+                ui.add_space(10.0);
+
+                let options = [
+                    (
+                        QualityPreference::LosslessFirst,
+                        "无损优先",
+                        "FLAC",
+                        "优先下载无损原盘，缺失时自动回退高品",
+                    ),
+                    (
+                        QualityPreference::High320k,
+                        "高品质 320k",
+                        "320k",
+                        "高码率 MP3，兼顾细节听感与存储体积",
+                    ),
+                    (
+                        QualityPreference::Standard,
+                        "标准 128k",
+                        "128k",
+                        "体积小巧，极速下载最省空间",
+                    ),
+                ];
+
+                for (pref, title, badge, desc) in options {
+                    let is_sel = selected == pref;
+                    let (card_rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+                    if ui.is_rect_visible(card_rect) {
+                        let bg = if is_sel {
+                            t.accent_soft
+                        } else if resp.hovered() {
+                            t.row_hover
+                        } else {
+                            t.input_bg
+                        };
+                        let border = if is_sel {
+                            Stroke::new(1.5_f32, t.accent)
+                        } else {
+                            Stroke::new(1.0_f32, t.divider)
+                        };
+                        ui.painter().rect(
+                            card_rect,
+                            CornerRadius::same(10),
+                            bg,
+                            border,
+                            egui::StrokeKind::Inside,
+                        );
+
+                        // Radio indicator circle
+                        let dot_c = pos2(card_rect.left() + 18.0, card_rect.center().y);
+                        ui.painter().circle_stroke(
+                            dot_c,
+                            7.0,
+                            Stroke::new(1.5_f32, if is_sel { t.accent } else { t.text_muted }),
+                        );
+                        if is_sel {
+                            ui.painter().circle_filled(dot_c, 3.8, t.accent);
+                        }
+
+                        // Title + badge + subtitle
+                        let title_pos = pos2(card_rect.left() + 36.0, card_rect.top() + 15.0);
+                        let title_galley = ui.painter().layout_no_wrap(
+                            title.to_string(),
+                            egui::FontId::proportional(13.5),
+                            if is_sel { t.accent } else { t.text_primary },
+                        );
+                        let title_w = title_galley.size().x;
+                        ui.painter().galley(
+                            pos2(title_pos.x, title_pos.y - title_galley.size().y * 0.5),
+                            title_galley,
+                            if is_sel { t.accent } else { t.text_primary },
+                        );
+
+                        // Quality badge pill
+                        let badge_galley = ui.painter().layout_no_wrap(
+                            badge.to_string(),
+                            egui::FontId::proportional(10.0),
+                            if is_sel { t.accent_text } else { t.accent },
+                        );
+                        let bw = badge_galley.size().x + 10.0;
+                        let bh = 16.0;
+                        let br = Rect::from_min_size(
+                            pos2(title_pos.x + title_w + 8.0, title_pos.y - bh * 0.5),
+                            vec2(bw, bh),
+                        );
+                        ui.painter().rect_filled(
+                            br,
+                            CornerRadius::same(8),
+                            if is_sel { t.accent } else { t.accent_soft },
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                br.center().x - badge_galley.size().x * 0.5,
+                                br.center().y - badge_galley.size().y * 0.5,
+                            ),
+                            badge_galley,
+                            if is_sel { t.accent_text } else { t.accent },
+                        );
+
+                        ui.painter().text(
+                            pos2(card_rect.left() + 36.0, card_rect.bottom() - 14.0),
+                            egui::Align2::LEFT_CENTER,
+                            desc,
+                            egui::FontId::proportional(11.0),
+                            t.text_secondary,
+                        );
+                    }
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        selected = pref;
+                    }
+                    if resp.double_clicked() {
+                        selected = pref;
+                        confirm_now = true;
+                    }
+                    ui.add_space(6.0);
+                }
+
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let confirm_text = if count > 1 {
+                        format!("开始下载 ({count} 首)")
+                    } else {
+                        "开始下载".to_string()
+                    };
+                    let ok_btn = egui::Button::new(
+                        RichText::new(confirm_text)
+                            .size(12.5)
+                            .strong()
+                            .color(t.accent_text),
+                    )
+                    .fill(t.accent)
+                    .corner_radius(CornerRadius::same(10))
+                    .min_size(vec2(96.0, 30.0));
+                    if ui
+                        .add(ok_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        confirm_now = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("取消").size(12.5).color(t.text_secondary),
+                            )
+                            .fill(t.input_bg)
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(vec2(66.0, 30.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        cancel_now = true;
+                    }
+                });
+            });
+
+        if !opened_this_frame {
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                confirm_now = true;
+            } else if let Some(ref inner) = win_resp {
+                let modal_rect = inner.response.rect;
+                let clicked_outside = ctx.input(|i| {
+                    if !i.pointer.any_pressed() {
+                        return false;
+                    }
+                    let pos = i
+                        .pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos());
+                    pos.is_some_and(|p| !modal_rect.contains(p))
+                });
+                if clicked_outside {
+                    cancel_now = true;
+                }
+            }
+        }
+
+        if let Some(ref mut pending) = self.pending_download {
+            pending.selected_quality = selected;
+        }
+        if cancel_now {
+            self.cancel_pending_download();
+        } else if confirm_now {
+            self.confirm_pending_download();
         }
     }
 }
@@ -2002,14 +2883,6 @@ fn render_sidebar_nav_item(
         };
         if bg != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
-        }
-        if selected {
-            let pill = Rect::from_min_size(
-                pos2(rect.left() + 2.0, rect.top() + 9.0),
-                vec2(3.0, rect.height() - 18.0),
-            );
-            ui.painter()
-                .rect_filled(pill, CornerRadius::same(2), t.accent);
         }
 
         let fg = if selected {

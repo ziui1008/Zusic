@@ -228,6 +228,8 @@ pub struct PlaybackSnapshot {
     pub can_seek: bool,
     #[serde(default)]
     pub ended_naturally: bool,
+    #[serde(default)]
+    pub spectrum: [f32; 16],
     pub error: Option<String>,
 }
 
@@ -242,6 +244,7 @@ impl Default for PlaybackSnapshot {
             muted: false,
             can_seek: false,
             ended_naturally: false,
+            spectrum: [0.0; 16],
             error: None,
         }
     }

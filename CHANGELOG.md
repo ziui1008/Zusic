@@ -5,6 +5,27 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- **Smart Default Ranking for Search Results (`zusic-gui`)**: Added a multi-factor Smart Ranking engine (`smart_rank_score` & `compute_smart_ranked_indices`) as the default sort order for search results, scoring keyword match precision (exact title, base title, multi-token title+artist, artist, prefix, album), studio-original boost vs. instrumental/DJ/cover/Live downranking (automatically skipped when explicitly queried), platform-native popularity & rank (`pop`, `SCORE100`, `HOT`, `mv`, per-source rank position), cross-source consensus across platforms, full-length vs. 30s VIP preview clip filtering, and stream/metadata quality. Added a one-click `智能排序` / `恢复智能排序` pill in the search toolbar.
+- **LX Music–Inspired Features & Smooth Native Motion Engine (`zusic-core`, `zusic-app`, `zusic-gui`)**:
+  - Added sanitized local playlist persistence (`%APPDATA%\zusic\playlists.json`) with built-in **我喜欢的音乐** (`favorites`), custom local playlists (create/rename/delete/filter/batch-download), and persistent **Search History** pills (`AppConfig::search_history`).
+  - Added **Play Next (`下一首播放`)**, per-item queue removal, and **Cross-Source Swap Search (`跨源换源搜索`)** across Search, Playlist, and Local Playlist views.
+  - Added a **Native Transparent Always-On-Top Desktop Floating Lyrics** viewport (`desktop_lyrics.rs`) supporting drag-to-move, hover transport & font-size controls, and mouse-passthrough lock mode (with unlock shortcut in the bottom bar).
+  - Added a zero-idle-CPU (`0 Hz` settled) damped motion engine (`motion.rs`), real-time lock-free **16-band Goertzel audio spectrum** (`SpectrumTapSource`), dancing 3-bar active-track EQ indicators, cover-dominant-color ambient atmospheric glow backdrop, gliding sidebar selection pill, and smooth damped immersive lyrics scrolling with top/bottom gradient fade masks and manual-scroll pause/resume.
+- **Per-Download Quality Modal (`zusic-app`, `zusic-gui`)**: Removed the persistent quality dropdown from the top bar and replaced it with a centered **Download Quality Selection Modal** (`无损优先 FLAC` / `高品质 320k` / `标准 128k`) opened whenever downloading tracks (single, batch, playlist, local playlist, player bar, or episodes), backed by concurrent on-demand quality resolution (`start_resolve_and_enqueue_downloads_with_quality`).
+
+### Changed
+- **Default Standard (128k) Online Preview & Default 3-Source Concurrent Search (`zusic-core`, `zusic-sources`, `zusic-app`, `zusic-gui`)**:
+  - Decoupled online preview quality (`AppConfig::preview_quality`, defaulting to `QualityPreference::Standard` / 128 kbps) from download quality (`quality_preference`), wired `QualityPreference` through NetEase, QQ, Kugou, and Kuwo resolvers, and exposed both settings clearly in the Settings tab.
+  - Changed `default_enabled_sources()` to the 3 core sources (**NetEase Cloud**, **QQ Music**, **Kuwo Music**) loaded concurrently via `JoinSet` with streaming per-source UI arrival, and added a one-click `默认三源` preset in the source picker.
+- **Click-Outside Dismissal for Popovers & Modals (`zusic-gui`)**: Enabled instant click-outside dismissal (without requiring the `×` button) across the source selector popover, play queue drawer, download quality modal, and new local playlist dialog.
+
+### Performance
+- **Live-Benchmarked 3-Source Search & Preview Latency Optimization (`zusic-sources`)**:
+  - Reordered third-party parse endpoints by live availability and RTT (`netease:bugpk` first, `kuwo:haitangw` first, `qq:vkeys` -> `qq:tang`), tightened third-party fast-fail options (`2.0s` connect / `3.5s` read / `0` in-place retries), added BugPk outer-placeholder early-stop and high-hit tier ordering, bounded per-track fallback chain budget (`2.6s`) so copyright-restricted tracks cannot stall search batches, overlapped QQ `vkeys` audio probe with lyric fetching via `tokio::join!`, added `quality=4` to QQ Standard/High320k tiers, and added a fresh-`searchid` re-signed retry on transient QQ empty responses.
+
 ## [0.5.1] - 2026-12-13
 
 ### Added

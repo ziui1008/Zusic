@@ -16,6 +16,8 @@ type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 pub const MUSIC_QUALITIES: &[&str] = &[
     "jymaster", "jyeffect", "sky", "hires", "lossless", "dolby", "exhigh", "standard",
 ];
+pub const HIGH320K_QUALITIES: &[&str] = &["exhigh", "standard"];
+pub const STANDARD_QUALITIES: &[&str] = &["standard"];
 
 /// Default adapter cookies for NetEase Cloud Music.
 ///

@@ -117,9 +117,11 @@ pub fn sign_qqovo_request(
     (payload, sig)
 }
 
-/// Builds fast-fail `HttpRequestOptions` (`3.0s` connect / `5.0s` read / `1` retry) for
+/// Builds fast-fail `HttpRequestOptions` (`2.0s` connect / `3.5s` read / `0` retries) for
 /// third-party fallback endpoints while honoring non-sensitive caller `request_overrides`
 /// (stripping cookies and `Authorization` headers to prevent credential leakage).
+/// The outer endpoint chain already provides multi-provider fallback, so retrying a dead
+/// endpoint in-place would only double tail latency.
 pub fn third_party_request_options(
     source_id: &str,
     base_headers: BTreeMap<String, String>,
@@ -138,9 +140,9 @@ pub fn third_party_request_options(
         phase: RequestPhase::Parse,
         base_headers,
         request_overrides: sanitized_overrides,
-        max_retries: Some(1),
-        timeout_connect_s: Some(3.0),
-        timeout_read_s: Some(5.0),
+        max_retries: Some(0),
+        timeout_connect_s: Some(2.0),
+        timeout_read_s: Some(3.5),
         isolate_cookies: true,
         ..Default::default()
     }

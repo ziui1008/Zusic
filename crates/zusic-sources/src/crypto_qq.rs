@@ -50,6 +50,15 @@ pub const SORTED_QUALITIES: &[(&str, &str)] = &[
     ("C400", ".m4a"),
     ("C200", ".m4a"),
 ];
+pub const HIGH320K_SORTED_QUALITIES: &[(&str, &str)] = &[
+    ("M800", ".mp3"),
+    ("M500", ".mp3"),
+    ("C600", ".m4a"),
+    ("C400", ".m4a"),
+    ("C200", ".m4a"),
+];
+pub const STANDARD_SORTED_QUALITIES: &[(&str, &str)] =
+    &[("M500", ".mp3"), ("C400", ".m4a"), ("C200", ".m4a")];
 
 pub const ENCRYPTED_SORTED_QUALITIES: &[(&str, &str)] = &[
     ("AIM0", ".mflac"),
@@ -62,7 +71,9 @@ pub const ENCRYPTED_SORTED_QUALITIES: &[(&str, &str)] = &[
     ("O4M0", ".mgg"),
 ];
 
-pub const VKEYS_QUALITIES: &[u32] = &[11, 10, 9, 8, 7, 6];
+pub const VKEYS_QUALITIES: &[u32] = &[11, 10, 9, 8, 7, 6, 4];
+pub const HIGH320K_VKEYS_QUALITIES: &[u32] = &[8, 7, 6, 4];
+pub const STANDARD_VKEYS_QUALITIES: &[u32] = &[4, 6];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QimeiResult {

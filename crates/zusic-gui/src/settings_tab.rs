@@ -113,6 +113,7 @@ pub struct SettingsTab {
     // General & Output
     pub work_dir: String,
     pub quality_preference: QualityPreference,
+    pub preview_quality: QualityPreference,
     pub theme_mode: ThemeMode,
     pub accent_color: AccentColor,
     pub organize_by_source_and_query: bool,
@@ -166,6 +167,7 @@ impl SettingsTab {
             current_override_key: GLOBAL_OVERRIDE_KEY.to_string(),
             work_dir: String::new(),
             quality_preference: QualityPreference::default(),
+            preview_quality: QualityPreference::Standard,
             theme_mode: ThemeMode::default(),
             accent_color: AccentColor::default(),
             organize_by_source_and_query: true,
@@ -249,6 +251,7 @@ impl SettingsTab {
         self.working_config = cfg.clone();
         self.work_dir = cfg.work_dir.clone();
         self.quality_preference = cfg.quality_preference;
+        self.preview_quality = cfg.preview_quality;
         self.theme_mode = cfg.theme_mode;
         self.accent_color = cfg.accent_color;
         self.organize_by_source_and_query = cfg.organize_by_source_and_query;
@@ -535,6 +538,7 @@ impl SettingsTab {
         let mut new_cfg = self.working_config.clone();
         new_cfg.work_dir = work_dir;
         new_cfg.quality_preference = self.quality_preference;
+        new_cfg.preview_quality = self.preview_quality;
         new_cfg.theme_mode = self.theme_mode;
         new_cfg.accent_color = self.accent_color;
         new_cfg.organize_by_source_and_query = self.organize_by_source_and_query;
@@ -763,7 +767,20 @@ impl SettingsTab {
                         );
 
                         ui.horizontal(|ui| {
-                            ui.label("音质偏好：");
+                            ui.label("试听音质：");
+                            egui::ComboBox::from_id_salt("settings_preview_quality")
+                                .selected_text(quality_preference_zh(self.preview_quality))
+                                .show_ui(ui, |ui| {
+                                    for pref in QualityPreference::ALL {
+                                        ui.selectable_value(
+                                            &mut self.preview_quality,
+                                            pref,
+                                            quality_preference_zh(pref),
+                                        );
+                                    }
+                                });
+                            ui.add_space(16.0);
+                            ui.label("默认下载音质：");
                             egui::ComboBox::from_id_salt("settings_quality_preference")
                                 .selected_text(quality_preference_zh(self.quality_preference))
                                 .show_ui(ui, |ui| {

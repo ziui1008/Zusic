@@ -31,6 +31,8 @@ pub const MUSIC_QUALITIES: &[&str] = &[
     "320",
     "128",
 ];
+pub const HIGH320K_QUALITIES: &[&str] = &["320", "128"];
+pub const STANDARD_QUALITIES: &[&str] = &["128"];
 pub const SIGNATURE_WEB_SECRET: &str = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt";
 pub const SIGN_KEY_SECRET: &str = "185672dd44712f60bb1736df5a377e82";
 pub const SIGNATURE_ANDROID_SECRET: &str = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA";

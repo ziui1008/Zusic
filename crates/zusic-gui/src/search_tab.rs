@@ -8,12 +8,15 @@ use std::sync::{mpsc, Arc};
 
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
 use zusic_app::ZusicAppService;
-use zusic_core::{song_history_key, AppError, DownloadTask, PlaybackStatus, SongInfo};
+use zusic_core::{
+    song_history_key, AppError, DownloadTask, LocalPlaylist, PlaybackStatus, SongInfo,
+};
 
-use crate::icons::{icon_button, paint_icon, Icon};
+use crate::icons::{icon_button, icon_button_colored, paint_icon, Icon};
+use crate::motion::{extract_cover_palette, paint_dancing_eq_bars};
 use crate::player_bar::PlayerBar;
 use crate::table_utils::{
-    compute_visible_track_indices, format_song_copy_text, TableSortState, TrackSortColumn,
+    compute_smart_ranked_indices, format_song_copy_text, TableSortState, TrackSortColumn,
 };
 use crate::theme::{
     active_theme, glass_elevated_frame, glass_pill_badge, micro_badge, source_display_name_zh,
@@ -28,16 +31,17 @@ struct DecodedCoverResult {
     generation: u64,
     identifier: String,
     image: Option<egui::ColorImage>,
+    palette: Option<(Color32, Color32)>,
 }
 
-fn decode_cover_thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
+fn decode_cover_thumbnail(bytes: &[u8]) -> Option<(egui::ColorImage, (Color32, Color32))> {
     let img = image::load_from_memory(bytes).ok()?;
     let thumb = img.thumbnail(320, 320).to_rgba8();
     let (w, h) = thumb.dimensions();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        thumb.as_raw(),
-    ))
+    let raw = thumb.as_raw();
+    let palette = extract_cover_palette(raw, w, h);
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], raw);
+    Some((color_img, palette))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +60,20 @@ pub enum SearchTabAction {
     PreviewPlay(SongInfo),
     PreviewTogglePause,
     PreviewSeek(u64),
+    PlayNext(SongInfo),
+    ToggleFavorite(SongInfo),
+    AddToLocalPlaylist {
+        playlist_id: String,
+        song: SongInfo,
+    },
+    CrossSourceSearch(String),
+    SearchHistoryClick(String),
+    RemoveSearchHistory(String),
+    ClearSearchHistory,
+    RequestDownload {
+        songs: Vec<SongInfo>,
+        clear_selection: bool,
+    },
     TasksEnqueued(Vec<DownloadTask>),
     Status(String),
 }
@@ -287,6 +305,7 @@ pub struct SearchTab {
     pub sort: TableSortState,
     pub source_filter: Option<String>,
     cover_textures: HashMap<String, egui::TextureHandle>,
+    cover_palettes: HashMap<String, (Color32, Color32)>,
     requested_covers: HashSet<String>,
     decode_tx: mpsc::Sender<DecodedCoverResult>,
     decode_rx: mpsc::Receiver<DecodedCoverResult>,
@@ -319,6 +338,7 @@ impl SearchTab {
             sort: TableSortState::default(),
             source_filter: None,
             cover_textures: HashMap::new(),
+            cover_palettes: HashMap::new(),
             requested_covers: HashSet::new(),
             decode_tx,
             decode_rx,
@@ -442,6 +462,11 @@ impl SearchTab {
         self.cover_textures.get(&cover_id)
     }
 
+    pub fn cover_palette_for_song(&self, song: &SongInfo) -> Option<(Color32, Color32)> {
+        let cover_id = Self::cover_identifier_for(0, song);
+        self.cover_palettes.get(&cover_id).copied()
+    }
+
     pub fn select_row(&mut self, idx: usize, service: &ZusicAppService) {
         if idx >= self.songs.len() {
             return;
@@ -484,6 +509,7 @@ impl SearchTab {
                 .insert(identifier.to_string(), image_bytes.to_vec())
             {
                 self.cover_textures.remove(&evicted);
+                self.cover_palettes.remove(&evicted);
                 self.requested_covers.remove(&evicted);
             }
         } else {
@@ -512,7 +538,12 @@ impl SearchTab {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
-        let base = compute_visible_track_indices(&self.songs, &self.filter_text, self.sort);
+        let base = compute_smart_ranked_indices(
+            &self.songs,
+            &self.current_keyword,
+            &self.filter_text,
+            self.sort,
+        );
         match self.source_filter.as_deref() {
             Some(target) => base
                 .into_iter()
@@ -587,16 +618,21 @@ impl SearchTab {
             .collect()
     }
 
-    pub fn enqueue_selected(
-        &self,
-        service: &ZusicAppService,
-    ) -> Result<Vec<DownloadTask>, AppError> {
+    pub fn selected_songs(&self) -> Vec<SongInfo> {
         let mut chosen = self.checked_songs();
         if chosen.is_empty() {
             if let Some(focused) = self.focused_song() {
                 chosen.push(focused.clone());
             }
         }
+        chosen
+    }
+
+    pub fn enqueue_selected(
+        &self,
+        service: &ZusicAppService,
+    ) -> Result<Vec<DownloadTask>, AppError> {
+        let chosen = self.selected_songs();
         if chosen.is_empty() {
             return Ok(Vec::new());
         }
@@ -607,6 +643,7 @@ impl SearchTab {
         self.active_cover_id = None;
         self.cover_cache.clear();
         self.cover_textures.clear();
+        self.cover_palettes.clear();
         self.requested_covers.clear();
         self.pending_decodes.clear();
         self.decode_generation = self.decode_generation.wrapping_add(1);
@@ -646,11 +683,16 @@ impl SearchTab {
         let ctx_opt = ctx.cloned();
 
         std::thread::spawn(move || {
-            let image = decode_cover_thumbnail(&bytes_owned);
+            let decoded = decode_cover_thumbnail(&bytes_owned);
+            let (image, palette) = match decoded {
+                Some((img, pal)) => (Some(img), Some(pal)),
+                None => (None, None),
+            };
             let _ = tx.send(DecodedCoverResult {
                 generation,
                 identifier: id_owned,
                 image,
+                palette,
             });
             workers.fetch_sub(1, Ordering::AcqRel);
             if let Some(egui_ctx) = ctx_opt {
@@ -673,12 +715,16 @@ impl SearchTab {
                             color_image,
                             egui::TextureOptions::LINEAR,
                         );
-                        self.cover_textures.insert(res.identifier, handle);
+                        self.cover_textures.insert(res.identifier.clone(), handle);
+                        if let Some(pal) = res.palette {
+                            self.cover_palettes.insert(res.identifier, pal);
+                        }
                     }
                 }
                 None => {
                     self.cover_cache.remove(&res.identifier);
                     self.cover_textures.remove(&res.identifier);
+                    self.cover_palettes.remove(&res.identifier);
                     if self.active_cover_id.as_deref() == Some(res.identifier.as_str()) {
                         self.cover_display = CoverDisplayState::Invalid;
                     }
@@ -696,6 +742,20 @@ impl SearchTab {
         ui: &mut egui::Ui,
         service: &ZusicAppService,
         player: Option<&PlayerBar>,
+    ) -> SearchTabAction {
+        let empty_favs = HashSet::new();
+        self.ui_full(ui, service, player, &empty_favs, &[], &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui_full(
+        &mut self,
+        ui: &mut egui::Ui,
+        service: &ZusicAppService,
+        player: Option<&PlayerBar>,
+        favorite_keys: &HashSet<String>,
+        local_playlists: &[LocalPlaylist],
+        search_history: &[String],
     ) -> SearchTabAction {
         self.poll_decoded_covers(ui.ctx());
         let mut action = SearchTabAction::None;
@@ -789,6 +849,34 @@ impl SearchTab {
                             }
                         }
                     }
+
+                    if !self.songs.is_empty() {
+                        let is_smart = self.sort.column == TrackSortColumn::Default;
+                        let sort_label = if is_smart {
+                            "智能排序"
+                        } else {
+                            "恢复智能排序"
+                        };
+                        let sort_btn = egui::Button::new(
+                            RichText::new(sort_label).size(11.5).color(if is_smart {
+                                t.accent
+                            } else {
+                                t.text_secondary
+                            }),
+                        )
+                        .fill(if is_smart { t.accent_soft } else { t.input_bg })
+                        .corner_radius(CornerRadius::same(14));
+                        let tip = "默认按关键词匹配度、平台热度、跨源共振与原版音质综合智能排序";
+                        if ui
+                            .add(sort_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip)
+                            .clicked()
+                            && !is_smart
+                        {
+                            self.sort = TableSortState::default();
+                        }
+                    }
                 });
             });
             ui.add_space(6.0);
@@ -841,11 +929,11 @@ impl SearchTab {
             ui.add_space(6.0);
         }
 
-        // 3. Empty Welcome State when no results yet
+        // 3. Empty Welcome State with LX Music style Search History Pills
         if self.songs.is_empty() && !self.progress.active {
             let avail_h = ui.available_height().max(220.0);
             ui.vertical_centered(|ui| {
-                ui.add_space((avail_h * 0.28).max(32.0));
+                ui.add_space((avail_h * 0.18).max(24.0));
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
                 ui.painter()
                     .rect_filled(icon_rect, CornerRadius::same(16), t.accent_soft);
@@ -873,11 +961,91 @@ impl SearchTab {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "双击任意歌曲立即试听 · 悬停行尾一键下载 · Ctrl/Shift 支持多选批量下载",
+                        "双击立即标准音质极速试听 · 悬停一键收藏/下载 · 右键支持「下一首播放」与「跨源换源」",
                     )
                     .size(11.5)
                     .color(t.text_muted),
                 );
+
+                if !search_history.is_empty() {
+                    ui.add_space(24.0);
+                    let hist_w = (ui.available_width() * 0.72).clamp(320.0, 620.0);
+                    ui.allocate_ui(vec2(hist_w, 120.0), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("最近搜索")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(t.text_secondary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("清空历史")
+                                                .size(11.5)
+                                                .color(t.text_muted),
+                                        )
+                                        .fill(Color32::TRANSPARENT),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = SearchTabAction::ClearSearchHistory;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            for term in search_history {
+                                egui::Frame::NONE
+                                    .fill(t.input_bg)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .inner_margin(egui::Margin {
+                                        left: 10,
+                                        right: 6,
+                                        top: 4,
+                                        bottom: 4,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(term)
+                                                            .size(12.0)
+                                                            .color(t.text_primary),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                action =
+                                                    SearchTabAction::SearchHistoryClick(term.clone());
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Icon::Close,
+                                                16.0,
+                                                9.0,
+                                                false,
+                                                "移除此条历史",
+                                            )
+                                            .clicked()
+                                            {
+                                                action = SearchTabAction::RemoveSearchHistory(
+                                                    term.clone(),
+                                                );
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                    });
+                }
             });
             return action;
         }
@@ -892,17 +1060,21 @@ impl SearchTab {
         let mut ctx_download_song: Option<SongInfo> = None;
         let mut ctx_preview_song: Option<SongInfo> = None;
         let mut ctx_toggle_pause = false;
+        let mut ctx_play_next_song: Option<SongInfo> = None;
+        let mut ctx_toggle_fav_song: Option<SongInfo> = None;
+        let mut ctx_add_to_playlist: Option<(String, SongInfo)> = None;
+        let mut ctx_cross_source_query: Option<String> = None;
         let mut ctx_detail_song: Option<SongInfo> = None;
         let mut ctx_episode_song: Option<SongInfo> = None;
         let mut ctx_copied_label: Option<String> = None;
 
         let total_w = ui.available_width().max(520.0);
         let col_idx_w = 46.0_f32;
-        let col_artist_w = (total_w * 0.20).clamp(110.0, 210.0);
-        let col_album_w = (total_w * 0.20).clamp(110.0, 220.0);
-        let col_right_w = 136.0_f32;
+        let col_artist_w = (total_w * 0.19).clamp(105.0, 200.0);
+        let col_album_w = (total_w * 0.19).clamp(105.0, 210.0);
+        let col_right_w = 166.0_f32;
         let col_title_w =
-            (total_w - col_idx_w - col_artist_w - col_album_w - col_right_w - 24.0).max(180.0);
+            (total_w - col_idx_w - col_artist_w - col_album_w - col_right_w - 24.0).max(175.0);
 
         // Minimal hairline header row (clickable column sort!)
         ui.horizontal(|ui| {
@@ -953,6 +1125,7 @@ impl SearchTab {
         // Virtualized breathable 44px rows
         let row_h = 44.0_f32;
         let show_source_tag = self.source_filter.is_none();
+        let spectrum = player.map(|p| p.snapshot.spectrum).unwrap_or([0.0; 16]);
         egui::ScrollArea::vertical()
             .id_salt("modern_search_track_list")
             .max_height((list_h - 32.0).max(120.0))
@@ -967,8 +1140,13 @@ impl SearchTab {
                     let is_playing_now = player.is_some_and(|p| p.is_song_playing(song));
                     let is_paused_now = is_same_playing
                         && player.is_some_and(|p| p.snapshot.status == PlaybackStatus::Paused);
-                    let is_dl =
-                        song_history_key(song).is_some_and(|k| self.downloaded_keys.contains(&k));
+                    let song_key = song_history_key(song);
+                    let is_dl = song_key
+                        .as_deref()
+                        .is_some_and(|k| self.downloaded_keys.contains(k));
+                    let is_fav = song_key
+                        .as_deref()
+                        .is_some_and(|k| favorite_keys.contains(k));
                     let has_eps = song.episodes.as_ref().is_some_and(|e| !e.is_empty());
 
                     ui.push_id(("search_row", idx), |ui| {
@@ -1016,7 +1194,13 @@ impl SearchTab {
                                     } else if is_same_playing {
                                         let (r, _) = ui
                                             .allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                                        paint_icon(ui.painter(), r, Icon::MusicNote, t.accent);
+                                        paint_dancing_eq_bars(
+                                            ui.painter(),
+                                            r,
+                                            &spectrum,
+                                            t.accent,
+                                            is_playing_now,
+                                        );
                                     } else {
                                         ui.label(
                                             RichText::new(format!("{:02}", visible_pos + 1))
@@ -1147,14 +1331,40 @@ impl SearchTab {
                                         if icon_button(
                                             ui,
                                             Icon::Download,
-                                            28.0,
-                                            14.0,
+                                            26.0,
+                                            13.5,
                                             false,
                                             "立即下载此曲",
                                         )
                                         .clicked()
                                         {
                                             ctx_download_song = Some(song.clone());
+                                        }
+
+                                        if icon_button_colored(
+                                            ui,
+                                            if is_fav {
+                                                Icon::HeartFilled
+                                            } else {
+                                                Icon::HeartOutline
+                                            },
+                                            26.0,
+                                            13.5,
+                                            if is_fav {
+                                                Some(Color32::from_rgb(244, 63, 94))
+                                            } else {
+                                                None
+                                            },
+                                            false,
+                                            if is_fav {
+                                                "取消喜欢"
+                                            } else {
+                                                "喜欢此曲"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx_toggle_fav_song = Some(song.clone());
                                         }
 
                                         let play_icon = if is_playing_now {
@@ -1167,12 +1377,12 @@ impl SearchTab {
                                         } else if is_paused_now {
                                             "继续试听"
                                         } else {
-                                            "立即试听"
+                                            "立即试听 (320k)"
                                         };
                                         if icon_button(
                                             ui,
                                             play_icon,
-                                            28.0,
+                                            26.0,
                                             13.0,
                                             is_playing_now,
                                             play_tip,
@@ -1186,6 +1396,17 @@ impl SearchTab {
                                             }
                                         }
                                     } else {
+                                        if is_fav {
+                                            let _ = icon_button_colored(
+                                                ui,
+                                                Icon::HeartFilled,
+                                                22.0,
+                                                12.0,
+                                                Some(Color32::from_rgb(244, 63, 94)),
+                                                false,
+                                                "已收藏到我喜欢的音乐",
+                                            );
+                                        }
                                         ui.label(
                                             RichText::new(
                                                 song.duration.as_deref().unwrap_or("--:--"),
@@ -1222,6 +1443,37 @@ impl SearchTab {
                                 }
                             } else if ui.button("试听此曲").clicked() {
                                 ctx_preview_song = Some(row_song.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("下一首播放（稍后播放）").clicked() {
+                                ctx_play_next_song = Some(row_song.clone());
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_fav {
+                                    "取消喜欢"
+                                } else {
+                                    "收藏到我喜欢的音乐"
+                                })
+                                .clicked()
+                            {
+                                ctx_toggle_fav_song = Some(row_song.clone());
+                                ui.close_menu();
+                            }
+                            if !local_playlists.is_empty() {
+                                ui.menu_button("添加到歌单", |ui| {
+                                    for pl in local_playlists {
+                                        if ui.button(&pl.name).clicked() {
+                                            ctx_add_to_playlist =
+                                                Some((pl.id.clone(), row_song.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            if ui.button("跨源换源搜索").clicked() {
+                                ctx_cross_source_query = Some(format_song_copy_text(&row_song));
                                 ui.close_menu();
                             }
                             if ui.button("下载此曲").clicked() {
@@ -1285,17 +1537,12 @@ impl SearchTab {
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                match self.enqueue_selected(service) {
-                                    Ok(tasks) if !tasks.is_empty() => {
-                                        action = SearchTabAction::TasksEnqueued(tasks);
-                                        self.clear_selection();
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        action = SearchTabAction::Status(format!(
-                                            "加入下载队列失败: {err}"
-                                        ));
-                                    }
+                                let chosen = self.selected_songs();
+                                if !chosen.is_empty() {
+                                    action = SearchTabAction::RequestDownload {
+                                        songs: chosen,
+                                        clear_selection: true,
+                                    };
                                 }
                             }
                         });
@@ -1350,16 +1597,19 @@ impl SearchTab {
             action = SearchTabAction::PreviewTogglePause;
         } else if let Some(song) = ctx_preview_song {
             action = SearchTabAction::PreviewPlay(song);
+        } else if let Some(song) = ctx_play_next_song {
+            action = SearchTabAction::PlayNext(song);
+        } else if let Some(song) = ctx_toggle_fav_song {
+            action = SearchTabAction::ToggleFavorite(song);
+        } else if let Some((playlist_id, song)) = ctx_add_to_playlist {
+            action = SearchTabAction::AddToLocalPlaylist { playlist_id, song };
+        } else if let Some(query) = ctx_cross_source_query {
+            action = SearchTabAction::CrossSourceSearch(query);
         } else if let Some(song) = ctx_download_song {
-            match service.enqueue_downloads(std::slice::from_ref(&song), &self.current_keyword) {
-                Ok(tasks) if !tasks.is_empty() => {
-                    action = SearchTabAction::TasksEnqueued(tasks);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    action = SearchTabAction::Status(format!("加入下载队列失败: {err}"));
-                }
-            }
+            action = SearchTabAction::RequestDownload {
+                songs: vec![song],
+                clear_selection: false,
+            };
         } else if let Some(song) = ctx_episode_song {
             action = SearchTabAction::OpenEpisodePicker(song);
         } else if let Some(song) = ctx_detail_song {

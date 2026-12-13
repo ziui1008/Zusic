@@ -30,7 +30,17 @@ use crate::base::{
     mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
     ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata, BOOTSTRAP_CACHE_TTL,
 };
-use crate::crypto_netease::{EapiCryptoUtils, DEFAULT_COOKIES, MUSIC_QUALITIES};
+use crate::crypto_netease::{
+    EapiCryptoUtils, DEFAULT_COOKIES, HIGH320K_QUALITIES, MUSIC_QUALITIES, STANDARD_QUALITIES,
+};
+
+fn netease_qualities_for_preference(quality: QualityPreference) -> &'static [&'static str] {
+    match quality {
+        QualityPreference::LosslessFirst => MUSIC_QUALITIES,
+        QualityPreference::High320k => HIGH320K_QUALITIES,
+        QualityPreference::Standard => STANDARD_QUALITIES,
+    }
+}
 use crate::third_party::{
     fetch_lzmhhh_raw, parse_duration_text_to_seconds, parse_json_payload, run_endpoint_attempt,
     third_party_request_options, EndpointAttempt,
@@ -441,6 +451,7 @@ impl NeteaseAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -493,7 +504,7 @@ impl NeteaseAdapter {
             };
 
         let mut song_info = self.empty_song();
-        for &music_quality in MUSIC_QUALITIES {
+        for &music_quality in netease_qualities_for_preference(quality) {
             self.helper.check_cancelled(cancel)?;
             let payload = json!({
                 "id": song_id,
@@ -660,6 +671,7 @@ impl NeteaseAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -670,7 +682,7 @@ impl NeteaseAdapter {
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         let mut song_info = self.empty_song();
 
-        for &music_quality in MUSIC_QUALITIES {
+        for &music_quality in netease_qualities_for_preference(quality) {
             self.helper.check_cancelled(cancel)?;
             let url = format!(
                 "https://music.qinglvai.top/api/index.php?route=%2Fmusic%2Furl&id={song_id}&level={music_quality}&use=play&source=netease"
@@ -794,6 +806,24 @@ impl NeteaseAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_znnu_api_for_quality(
+            ctx,
+            search_result,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_znnu_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         const HMAC_SECRET: &[u8] =
             b"a09d0f3700a279584e1515354fbe08a7ee1c617f919543142fa625b82f1b5ad0";
         const BASE_URL: &str = "https://music.znnu.com";
@@ -868,7 +898,7 @@ impl NeteaseAdapter {
         );
 
         let mut song_info = self.empty_song();
-        for &music_quality in MUSIC_QUALITIES {
+        for &music_quality in netease_qualities_for_preference(quality) {
             self.helper.check_cancelled(cancel)?;
             let ts = chrono::Utc::now().timestamp();
             let domain = "music.znnu.com";
@@ -966,6 +996,7 @@ impl NeteaseAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -976,7 +1007,14 @@ impl NeteaseAdapter {
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         let mut song_info = self.empty_song();
 
-        for &music_quality in MUSIC_QUALITIES {
+        // Prioritize high-hit, low-latency levels on BugPk (`lossless` resolves ~3x faster than
+        // `jymaster` and still returns full FLAC when available).
+        let bugpk_qualities: &[&str] = match quality {
+            QualityPreference::LosslessFirst => &["lossless", "hires", "exhigh", "standard"],
+            QualityPreference::High320k => &["exhigh", "standard"],
+            QualityPreference::Standard => &["standard"],
+        };
+        for &music_quality in bugpk_qualities {
             self.helper.check_cancelled(cancel)?;
             let mut opts = third_party_request_options(
                 &self.metadata.source_id,
@@ -993,8 +1031,15 @@ impl NeteaseAdapter {
                 )
                 .await?;
             let download_result = parse_json_payload(&resp.bytes().await?)?;
-            let Some(dl_url) = json_as_string(download_result.get("url"))
-                .filter(|u| u.starts_with("http") && !RE_OUTER_URL.is_match(u))
+            let raw_url = json_as_string(download_result.get("url"));
+            if raw_url.as_deref().is_some_and(|u| RE_OUTER_URL.is_match(u))
+                && json_as_string(download_result.get("size")).as_deref() == Some("0B")
+            {
+                // Track has no playable stream on BugPk (outer placeholder); stop probing lower tiers.
+                break;
+            }
+            let Some(dl_url) =
+                raw_url.filter(|u| u.starts_with("http") && !RE_OUTER_URL.is_match(u))
             else {
                 continue;
             };
@@ -1036,6 +1081,7 @@ impl NeteaseAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -1047,7 +1093,7 @@ impl NeteaseAdapter {
         headers.insert("Referer".to_string(), "https://music.tmetu.cn/".to_string());
         let mut song_info = self.empty_song();
 
-        for &music_quality in MUSIC_QUALITIES {
+        for &music_quality in netease_qualities_for_preference(quality) {
             self.helper.check_cancelled(cancel)?;
             let opts = third_party_request_options(
                 &self.metadata.source_id,
@@ -1116,6 +1162,7 @@ impl NeteaseAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -1125,6 +1172,11 @@ impl NeteaseAdapter {
         let Some(song_id) = json_as_string(search_result.get("id")) else {
             return Ok(self.empty_song());
         };
+        let (br, quality_label) = match quality {
+            QualityPreference::LosslessFirst => ("999", "hires"),
+            QualityPreference::High320k => ("320", "exhigh"),
+            QualityPreference::Standard => ("128", "standard"),
+        };
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
@@ -1133,7 +1185,7 @@ impl NeteaseAdapter {
         let resp = ctx
             .http_client
             .get(
-                &format!("https://music-api.gdstudio.xyz/api.php?types=url&id={song_id}&source=netease&br=999"),
+                &format!("https://music-api.gdstudio.xyz/api.php?types=url&id={song_id}&source=netease&br={br}"),
                 opts,
                 cancel.clone(),
             )
@@ -1153,7 +1205,7 @@ impl NeteaseAdapter {
             download_result,
             probe,
             &song_id,
-            "hires",
+            quality_label,
             None,
             None,
             None,
@@ -1168,6 +1220,7 @@ impl NeteaseAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -1177,6 +1230,11 @@ impl NeteaseAdapter {
         let Some(song_id) = json_as_string(search_result.get("id")) else {
             return Ok(self.empty_song());
         };
+        let level = match quality {
+            QualityPreference::LosslessFirst => "hires",
+            QualityPreference::High320k => "exhigh",
+            QualityPreference::Standard => "standard",
+        };
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
@@ -1185,7 +1243,7 @@ impl NeteaseAdapter {
         let resp = ctx
             .http_client
             .get(
-                &format!("https://api.byfuns.top/1/?id={song_id}&level=hires"),
+                &format!("https://api.byfuns.top/1/?id={song_id}&level={level}"),
                 opts,
                 cancel.clone(),
             )
@@ -1210,7 +1268,7 @@ impl NeteaseAdapter {
             json!({}),
             probe,
             &song_id,
-            "hires",
+            level,
             None,
             None,
             None,
@@ -1259,6 +1317,7 @@ impl NeteaseAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -1268,6 +1327,7 @@ impl NeteaseAdapter {
         let Some(song_id) = json_as_string(search_result.get("id")) else {
             return Ok(self.empty_song());
         };
+        let req_quality = netease_qualities_for_preference(quality)[0];
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         headers.insert("Accept".to_string(), "*/*".to_string());
@@ -1280,8 +1340,8 @@ impl NeteaseAdapter {
             "Content-Type".to_string(),
             "application/x-www-form-urlencoded".to_string(),
         );
-        let body = encode_form_pairs([("id", song_id.as_str()), ("quality", MUSIC_QUALITIES[0])])
-            .into_bytes();
+        let body =
+            encode_form_pairs([("id", song_id.as_str()), ("quality", req_quality)]).into_bytes();
 
         self.helper.check_cancelled(cancel)?;
         let mut opts =
@@ -1359,17 +1419,36 @@ impl NeteaseAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_third_party_apis_for_quality(
+            ctx,
+            search_result,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_third_party_apis_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
         if !self.third_party_allowed(ctx, RequestPhase::Parse, request_overrides) {
             return Ok(self.empty_song());
         }
 
+        // Ordered by live availability & latency: BugPk first (fast, healthy, returns audio+lyric+cover).
         const ENDPOINTS: &[(&str, usize)] = &[
+            ("netease:bugpk", 4),
             ("netease:tmetu", 0),
             ("netease:xuanluoge", 1),
             ("netease:znnu", 2),
             ("netease:xiaoqin", 3),
-            ("netease:bugpk", 4),
             ("netease:gdstudio", 5),
             ("netease:byfuns", 6),
             ("third_party:lzmhhh", 7),
@@ -1377,7 +1456,14 @@ impl NeteaseAdapter {
         ];
 
         let mut attempted_any = false;
-        for &(key, idx) in ENDPOINTS {
+        let chain_started = std::time::Instant::now();
+        // Keep per-track third-party fallback bounded so dead/slow fallback mirrors cannot
+        // stall a whole search batch for 10+ seconds on copyright-restricted tracks.
+        const FALLBACK_CHAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2600);
+        for (pos, &(key, idx)) in ENDPOINTS.iter().enumerate() {
+            if pos > 0 && chain_started.elapsed() >= FALLBACK_CHAIN_BUDGET {
+                break;
+            }
             self.helper.check_cancelled(cancel)?;
             let outcome = run_endpoint_attempt(
                 ctx,
@@ -1387,39 +1473,60 @@ impl NeteaseAdapter {
                 || async move {
                     match idx {
                         0 => {
-                            self.parse_with_tmetu_api(ctx, search_result, request_overrides, cancel)
-                                .await
+                            self.parse_with_tmetu_api(
+                                ctx,
+                                search_result,
+                                quality,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
                         }
                         1 => {
                             self.parse_with_xuanluoge_api(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
                             .await
                         }
                         2 => {
-                            self.parse_with_znnu_api(ctx, search_result, request_overrides, cancel)
-                                .await
+                            self.parse_with_znnu_api_for_quality(
+                                ctx,
+                                search_result,
+                                quality,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
                         }
                         3 => {
                             self.parse_with_xiaoqin_api(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
                             .await
                         }
                         4 => {
-                            self.parse_with_bugpk_api(ctx, search_result, request_overrides, cancel)
-                                .await
+                            self.parse_with_bugpk_api(
+                                ctx,
+                                search_result,
+                                quality,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
                         }
                         5 => {
                             self.parse_with_gdstudio_api(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
@@ -1429,6 +1536,7 @@ impl NeteaseAdapter {
                             self.parse_with_byfuns_api(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
@@ -1447,6 +1555,7 @@ impl NeteaseAdapter {
                             self.parse_with_manshuo_api(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
@@ -1472,7 +1581,15 @@ impl NeteaseAdapter {
                 ENDPOINTS[0].0,
                 true,
                 BaseAdapterHelper::is_valid_song,
-                || self.parse_with_tmetu_api(ctx, search_result, request_overrides, cancel),
+                || {
+                    self.parse_with_bugpk_api(
+                        ctx,
+                        search_result,
+                        quality,
+                        request_overrides,
+                        cancel,
+                    )
+                },
             )
             .await?
             {
@@ -1488,6 +1605,29 @@ impl NeteaseAdapter {
         search_result: &Value,
         song_info_flac: SongInfo,
         lossless_quality_is_sufficient: bool,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.parse_with_official_api_for_quality(
+            ctx,
+            search_result,
+            song_info_flac,
+            lossless_quality_is_sufficient,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn parse_with_official_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        song_info_flac: SongInfo,
+        lossless_quality_is_sufficient: bool,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -1513,7 +1653,8 @@ impl NeteaseAdapter {
                 .get("quality")
                 .and_then(|v| v.as_str())
                 .unwrap_or("standard");
-            let flac_idx = MUSIC_QUALITIES.iter().position(|&q| q == flac_quality);
+            let qualities = netease_qualities_for_preference(quality);
+            let flac_idx = qualities.iter().position(|&q| q == flac_quality);
 
             let mut extra_cookies = BTreeMap::new();
             extra_cookies.insert("os".to_string(), "pc".to_string());
@@ -1526,7 +1667,7 @@ impl NeteaseAdapter {
                 "application/x-www-form-urlencoded".to_string(),
             );
 
-            for (q_idx, &music_quality) in MUSIC_QUALITIES.iter().enumerate() {
+            for (q_idx, &music_quality) in qualities.iter().enumerate() {
                 self.helper.check_cancelled(cancel)?;
                 if song_info_flac.with_valid_download_url() {
                     if let Some(fi) = flac_idx {
@@ -2224,11 +2365,12 @@ impl SourceAdapter for NeteaseAdapter {
                 };
                 mark_meta_checked(&mut enriched);
                 let official = match self
-                    .parse_with_official_api(
+                    .parse_with_official_api_for_quality(
                         ctx,
                         &enriched,
                         self.empty_song(),
                         false,
+                        quality,
                         request_overrides,
                         &cancel,
                     )
@@ -2241,8 +2383,14 @@ impl SourceAdapter for NeteaseAdapter {
                 match official {
                     Some(s) => s,
                     None => {
-                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
-                            .await?
+                        self.parse_with_third_party_apis_for_quality(
+                            ctx,
+                            &enriched,
+                            quality,
+                            request_overrides,
+                            &cancel,
+                        )
+                        .await?
                     }
                 }
             }

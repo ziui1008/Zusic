@@ -371,6 +371,24 @@ impl KuwoAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_nxinxz_api_for_quality(
+            ctx,
+            search_result,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_nxinxz_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         let song_id = Self::extract_song_id(search_result);
         if song_id.is_empty() {
             return Ok(self.empty_song(search_result, json!({})));
@@ -383,7 +401,12 @@ impl KuwoAdapter {
         let mut song_info = self.empty_song(&search_result, json!({}));
         let mut download_result = json!({});
 
-        for q in ["lossless", "exhigh", "standard"] {
+        let levels: &[&str] = match quality {
+            QualityPreference::LosslessFirst => &["lossless", "exhigh", "standard"],
+            QualityPreference::High320k => &["exhigh", "standard"],
+            QualityPreference::Standard => &["standard"],
+        };
+        for &q in levels {
             self.helper.check_cancelled(cancel)?;
             let opts = third_party_request_options(
                 &self.metadata.source_id,
@@ -427,6 +450,7 @@ impl KuwoAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -442,7 +466,12 @@ impl KuwoAdapter {
         let mut song_info = self.empty_song(&search_result, json!({}));
         let mut download_result = json!({});
 
-        for q in ["lossless", "exhigh", "standard"] {
+        let levels: &[&str] = match quality {
+            QualityPreference::LosslessFirst => &["lossless", "exhigh", "standard"],
+            QualityPreference::High320k => &["exhigh", "standard"],
+            QualityPreference::Standard => &["standard"],
+        };
+        for &q in levels {
             self.helper.check_cancelled(cancel)?;
             let opts = third_party_request_options(
                 &self.metadata.source_id,
@@ -546,6 +575,24 @@ impl KuwoAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_third_party_apis_for_quality(
+            ctx,
+            search_result,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_third_party_apis_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
         if self
             .helper
@@ -556,9 +603,10 @@ impl KuwoAdapter {
                 ..Default::default()
             });
         }
+        // Ordered by live latency: haitangw (~200ms) is ~3x faster than nxinxz (~750ms).
         const ENDPOINTS: &[(&str, usize)] = &[
-            ("kuwo:nxinxz", 0),
             ("kuwo:haitangw", 1),
+            ("kuwo:nxinxz", 0),
             ("kuwo:xcloudv", 2),
         ];
 
@@ -573,9 +621,10 @@ impl KuwoAdapter {
                 || async move {
                     match idx {
                         0 => {
-                            self.parse_with_nxinxz_api(
+                            self.parse_with_nxinxz_api_for_quality(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
@@ -585,6 +634,7 @@ impl KuwoAdapter {
                             self.parse_with_haitangw_api(
                                 ctx,
                                 search_result,
+                                quality,
                                 request_overrides,
                                 cancel,
                             )
@@ -619,7 +669,15 @@ impl KuwoAdapter {
                 ENDPOINTS[0].0,
                 true,
                 BaseAdapterHelper::is_valid_song,
-                || self.parse_with_nxinxz_api(ctx, search_result, request_overrides, cancel),
+                || {
+                    self.parse_with_haitangw_api(
+                        ctx,
+                        search_result,
+                        quality,
+                        request_overrides,
+                        cancel,
+                    )
+                },
             )
             .await?
             {
@@ -635,6 +693,29 @@ impl KuwoAdapter {
         search_result: &Value,
         song_info_flac: SongInfo,
         lossless_quality_is_sufficient: bool,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.parse_with_official_api_for_quality(
+            ctx,
+            search_result,
+            song_info_flac,
+            lossless_quality_is_sufficient,
+            QualityPreference::LosslessFirst,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn parse_with_official_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        song_info_flac: SongInfo,
+        lossless_quality_is_sufficient: bool,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -662,7 +743,11 @@ impl KuwoAdapter {
             let mut extra_headers = BTreeMap::new();
             extra_headers.insert("User-Agent".to_string(), "okhttp/3.10.0".to_string());
 
-            for &(_bitrate, fmt) in Self::MUSIC_QUALITIES {
+            let qualities: &[(u32, &str)] = match quality {
+                QualityPreference::LosslessFirst => Self::MUSIC_QUALITIES,
+                QualityPreference::High320k | QualityPreference::Standard => &[(320, "mp3")],
+            };
+            for &(_bitrate, fmt) in qualities {
                 self.helper.check_cancelled(cancel)?;
                 let query = format!(
                     "user=0&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format={fmt}&rid={song_id}"
@@ -1198,11 +1283,12 @@ impl SourceAdapter for KuwoAdapter {
                 };
                 mark_meta_checked(&mut enriched);
                 let official = match self
-                    .parse_with_official_api(
+                    .parse_with_official_api_for_quality(
                         ctx,
                         &enriched,
                         self.empty_song(&enriched, json!({})),
                         false,
+                        quality,
                         request_overrides,
                         &cancel,
                     )
@@ -1215,8 +1301,14 @@ impl SourceAdapter for KuwoAdapter {
                 match official {
                     Some(s) => s,
                     None => {
-                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
-                            .await?
+                        self.parse_with_third_party_apis_for_quality(
+                            ctx,
+                            &enriched,
+                            quality,
+                            request_overrides,
+                            &cancel,
+                        )
+                        .await?
                     }
                 }
             }

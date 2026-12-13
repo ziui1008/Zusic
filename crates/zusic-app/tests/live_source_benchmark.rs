@@ -293,3 +293,100 @@ fn live_netease_instrumental_durations() {
     }
     service.shutdown(true);
 }
+
+#[test]
+#[ignore = "live network benchmark for default 3 sources (Netease, QQ, Kuwo) + Standard preview"]
+fn live_benchmark_default_three_sources() {
+    use zusic_core::QualityPreference;
+
+    let three = zusic_core::default_enabled_sources();
+    println!("=== DEFAULT 3-SOURCE CONCURRENT BENCHMARK ({three:?}, keyword=\"晴天\") ===");
+    let cfg = AppConfig {
+        enabled_sources: three.clone(),
+        search_size_per_source: 5,
+        auto_check_env_on_startup: false,
+        ..Default::default()
+    };
+    let service = ZusicAppService::builder().config(cfg).build();
+    let req = SearchRequest {
+        keyword: "晴天".to_string(),
+        sources: three,
+        search_size_per_source: Some(5),
+        ..Default::default()
+    };
+
+    let started = Instant::now();
+    let op_id = service.start_search(req).expect("start_search");
+    let mut results = Vec::new();
+    let mut done = false;
+    while started.elapsed() < Duration::from_secs(30) {
+        for ev in service.event_bus().drain(128) {
+            let ms = started.elapsed().as_millis();
+            match ev {
+                AppEvent::SearchSourceCompleted {
+                    search_id,
+                    source,
+                    results: src_res,
+                    elapsed_ms,
+                    error,
+                    ..
+                } if search_id == op_id => {
+                    println!(
+                        "[{ms}ms] {source}: count={} elapsed={elapsed_ms}ms err={}",
+                        src_res.len(),
+                        error.as_deref().unwrap_or("-")
+                    );
+                }
+                AppEvent::SearchCompleted {
+                    search_id,
+                    results: all,
+                    errors,
+                    ..
+                } if search_id == op_id => {
+                    println!(
+                        "[{ms}ms] SearchCompleted: total={} errors={}",
+                        all.len(),
+                        errors.len()
+                    );
+                    results = all;
+                    done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(done, "3-source concurrent search did not finish in 30s");
+
+    // Measure Standard preview resolution on the first song from each source
+    for src in ["NeteaseMusicClient", "QQMusicClient", "KuwoMusicClient"] {
+        if let Some(song) = results
+            .iter()
+            .find(|s| s.source.as_deref() == Some(src))
+            .cloned()
+        {
+            let t0 = Instant::now();
+            match service.resolve_playable_sync(&song, Some(QualityPreference::Standard), None) {
+                Ok(resolved) => {
+                    println!(
+                        "Preview Standard resolve ({src}): {}ms | ext={:?} | size={:?}",
+                        t0.elapsed().as_millis(),
+                        resolved.ext,
+                        resolved.file_size_bytes
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "Preview Standard resolve ({src}): {}ms | ERR={err}",
+                        t0.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+    }
+    service.shutdown(true);
+}
