@@ -16,6 +16,7 @@ use zusic_core::{
     CookieInput, DownloadHistoryEntry, DownloadHistoryStore, DownloadTask, EnvironmentReport,
     ErrorCode, EventBus, LogEntry, PlaybackSnapshot, PlaylistResult, QualityPreference,
     RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo, TaskStatus,
+    ThemeMode,
 };
 use zusic_download::{
     check_environment_with_verify, install_ffmpeg_with_options, DownloadCompletedCallback,
@@ -1227,6 +1228,13 @@ impl ZusicAppService {
     ) -> Result<AppConfig, AppError> {
         let mut cfg = self.config();
         cfg.quality_preference = quality;
+        self.update_config(cfg, save)
+    }
+
+    /// Update only the UI theme mode (Light / Dark Obsidian) and optionally persist to `config.json`.
+    pub fn set_theme_mode(&self, theme_mode: ThemeMode, save: bool) -> Result<AppConfig, AppError> {
+        let mut cfg = self.config();
+        cfg.theme_mode = theme_mode;
         self.update_config(cfg, save)
     }
 

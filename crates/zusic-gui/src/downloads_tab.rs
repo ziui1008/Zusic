@@ -8,9 +8,10 @@ use zusic_app::ZusicAppService;
 use zusic_core::{AppEvent, DownloadTask, SongInfo, TaskStatus};
 
 use crate::search_tab::source_display_name;
+use crate::table_utils::format_song_copy_text;
 use crate::theme::{
-    glass_card_frame, glass_progress_bar, glass_progress_bar_colored, glass_toolbar_frame,
-    open_folder_in_explorer, reveal_file_in_explorer, task_status_zh, Palette,
+    active_theme, glass_card_frame, glass_progress_bar, glass_progress_bar_colored,
+    glass_toolbar_frame, open_folder_in_explorer, reveal_file_in_explorer, task_status_zh,
 };
 
 pub fn format_bytes(num: u64) -> String {
@@ -72,6 +73,10 @@ impl DownloadsTab {
 
     pub fn take_pending_preview(&mut self) -> Option<(SongInfo, PathBuf)> {
         self.pending_preview.take()
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected_task_ids = self.task_order.iter().cloned().collect();
     }
 
     pub fn upsert_task(&mut self, task: DownloadTask) {
@@ -294,7 +299,7 @@ impl DownloadsTab {
         glass_toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let summary_label = format!("{active} 进行中 / 共 {total} 项 · {overall_pct:.0}%");
-                ui.colored_label(Palette::TEXT_SECONDARY, &summary_label);
+                ui.colored_label(active_theme().text_secondary, &summary_label);
                 ui.add_space(8.0);
                 let bar_w = ui.available_width().max(120.0);
                 glass_progress_bar(
@@ -396,7 +401,7 @@ impl DownloadsTab {
                         }
                     }
                     ui.colored_label(
-                        Palette::TEXT_SECONDARY,
+                        active_theme().text_secondary,
                         format!("历史记录：{} 条", self.history_count),
                     );
                 }
@@ -404,7 +409,7 @@ impl DownloadsTab {
         });
 
         if let Some(ref err) = self.last_error {
-            ui.colored_label(Palette::DANGER, err);
+            ui.colored_label(active_theme().danger, err);
         }
 
         ui.add_space(6.0);
@@ -415,6 +420,12 @@ impl DownloadsTab {
         let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let mut clicked_id: Option<String> = None;
         let mut reveal_path: Option<String> = None;
+        let mut ctx_pause_id: Option<String> = None;
+        let mut ctx_resume_id: Option<String> = None;
+        let mut ctx_cancel_id: Option<String> = None;
+        let mut ctx_retry_failed = false;
+        let mut ctx_preview: Option<(SongInfo, PathBuf)> = None;
+        let t = active_theme();
 
         glass_card_frame()
             .inner_margin(egui::Margin::same(8))
@@ -496,10 +507,10 @@ impl DownloadsTab {
                                 .or_else(|| self.warnings.get(tid).map(String::as_str))
                                 .unwrap_or("");
                             let status_color = match task.status {
-                                TaskStatus::Completed => Palette::SUCCESS,
-                                TaskStatus::Failed => Palette::DANGER,
-                                TaskStatus::Paused | TaskStatus::Cancelled => Palette::WARNING,
-                                _ => Palette::TEXT_PRIMARY,
+                                TaskStatus::Completed => t.success,
+                                TaskStatus::Failed => t.danger,
+                                TaskStatus::Paused | TaskStatus::Cancelled => t.warning,
+                                _ => t.text_primary,
                             };
 
                             row.col(|ui| {
@@ -555,7 +566,7 @@ impl DownloadsTab {
                                             &format!("已暂停 {pct:.0}%"),
                                             bar_w,
                                             16.0,
-                                            Palette::WARNING,
+                                            t.warning,
                                         );
                                     }
                                     TaskStatus::Tagging => {
@@ -563,12 +574,7 @@ impl DownloadsTab {
                                     }
                                     TaskStatus::Completed => {
                                         glass_progress_bar_colored(
-                                            ui,
-                                            1.0,
-                                            "100%",
-                                            bar_w,
-                                            16.0,
-                                            Palette::SUCCESS,
+                                            ui, 1.0, "100%", bar_w, 16.0, t.success,
                                         );
                                     }
                                     TaskStatus::Failed => {
@@ -578,7 +584,7 @@ impl DownloadsTab {
                                             "失败",
                                             bar_w,
                                             16.0,
-                                            Palette::DANGER,
+                                            t.danger,
                                         );
                                     }
                                     TaskStatus::Cancelled => {
@@ -588,7 +594,7 @@ impl DownloadsTab {
                                             "已取消",
                                             bar_w,
                                             16.0,
-                                            Palette::TEXT_SECONDARY,
+                                            t.text_secondary,
                                         );
                                     }
                                 }
@@ -629,6 +635,57 @@ impl DownloadsTab {
                                     }
                                 }
                             }
+                            let row_tid = tid.clone();
+                            let row_status = task.status;
+                            let row_path = task.output_path.clone();
+                            let row_song = song.clone();
+                            resp.context_menu(|ui| {
+                                if row_status == TaskStatus::Completed {
+                                    if let Some(ref p) = row_path {
+                                        let pb = PathBuf::from(p);
+                                        if pb.is_file() && ui.button("▶ 试听本地").clicked() {
+                                            ctx_preview = Some((row_song.clone(), pb));
+                                            ui.close_menu();
+                                        }
+                                        if !p.is_empty()
+                                            && ui.button("📂 在资源管理器中定位").clicked()
+                                        {
+                                            reveal_path = Some(p.clone());
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                                if matches!(
+                                    row_status,
+                                    TaskStatus::Queued | TaskStatus::Downloading
+                                ) && ui.button("⏸ 暂停任务").clicked()
+                                {
+                                    ctx_pause_id = Some(row_tid.clone());
+                                    ui.close_menu();
+                                }
+                                if row_status == TaskStatus::Paused
+                                    && ui.button("▶ 继续任务").clicked()
+                                {
+                                    ctx_resume_id = Some(row_tid.clone());
+                                    ui.close_menu();
+                                }
+                                if row_status == TaskStatus::Failed
+                                    && ui.button("🔄 重试失败项").clicked()
+                                {
+                                    ctx_retry_failed = true;
+                                    ui.close_menu();
+                                }
+                                if !row_status.is_terminal() && ui.button("⏹ 取消任务").clicked()
+                                {
+                                    ctx_cancel_id = Some(row_tid.clone());
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("📋 复制歌名与歌手").clicked() {
+                                    ui.ctx().copy_text(format_song_copy_text(&row_song));
+                                    ui.close_menu();
+                                }
+                            });
                         });
                     });
             });
@@ -644,6 +701,23 @@ impl DownloadsTab {
                 self.selected_task_ids.clear();
                 self.selected_task_ids.insert(tid);
             }
+        }
+        if let Some(tid) = ctx_pause_id {
+            let _ = service.pause_download(&tid);
+        }
+        if let Some(tid) = ctx_resume_id {
+            if let Some(updated) = service.resume_download(&tid) {
+                self.upsert_task(updated);
+            }
+        }
+        if let Some(tid) = ctx_cancel_id {
+            let _ = service.cancel_download(&tid);
+        }
+        if ctx_retry_failed {
+            self.retry_failed(service);
+        }
+        if let Some(preview) = ctx_preview {
+            self.pending_preview = Some(preview);
         }
         if let Some(path_str) = reveal_path {
             if let Err(err) = reveal_file_in_explorer(Path::new(&path_str)) {

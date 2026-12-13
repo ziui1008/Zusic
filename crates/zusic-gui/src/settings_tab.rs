@@ -4,10 +4,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use zusic_app::ZusicAppService;
-use zusic_core::{AppConfig, CookieInput, ProxyConfig, QualityPreference, SourceOverrideConfig};
+use zusic_core::{
+    AppConfig, CookieInput, ProxyConfig, QualityPreference, SourceOverrideConfig, ThemeMode,
+};
 
 use crate::theme::{
-    glass_card_frame, glass_toolbar_frame, quality_preference_zh, source_display_name_zh, Palette,
+    active_theme, glass_card_frame, glass_toolbar_frame, quality_preference_zh,
+    source_display_name_zh, theme_mode_zh,
 };
 
 pub const GLOBAL_OVERRIDE_KEY: &str = "Global";
@@ -107,6 +110,7 @@ pub struct SettingsTab {
     // General & Output
     pub work_dir: String,
     pub quality_preference: QualityPreference,
+    pub theme_mode: ThemeMode,
     pub organize_by_source_and_query: bool,
     pub search_size_per_source: usize,
     pub default_threads: usize,
@@ -158,6 +162,7 @@ impl SettingsTab {
             current_override_key: GLOBAL_OVERRIDE_KEY.to_string(),
             work_dir: String::new(),
             quality_preference: QualityPreference::default(),
+            theme_mode: ThemeMode::default(),
             organize_by_source_and_query: true,
             search_size_per_source: 5,
             default_threads: 5,
@@ -239,6 +244,7 @@ impl SettingsTab {
         self.working_config = cfg.clone();
         self.work_dir = cfg.work_dir.clone();
         self.quality_preference = cfg.quality_preference;
+        self.theme_mode = cfg.theme_mode;
         self.organize_by_source_and_query = cfg.organize_by_source_and_query;
         self.search_size_per_source = cfg.search_size_per_source.max(1);
         self.default_threads = cfg.default_threads.max(1);
@@ -523,6 +529,7 @@ impl SettingsTab {
         let mut new_cfg = self.working_config.clone();
         new_cfg.work_dir = work_dir;
         new_cfg.quality_preference = self.quality_preference;
+        new_cfg.theme_mode = self.theme_mode;
         new_cfg.organize_by_source_and_query = self.organize_by_source_and_query;
         new_cfg.search_size_per_source = self.search_size_per_source.max(1);
         new_cfg.strict_limit_search_size_per_page = self.strict_limit_search_size_per_page;
@@ -656,6 +663,19 @@ impl SettingsTab {
                                             &mut self.quality_preference,
                                             pref,
                                             quality_preference_zh(pref),
+                                        );
+                                    }
+                                });
+                            ui.add_space(12.0);
+                            ui.label("界面外观：");
+                            egui::ComboBox::from_id_salt("settings_theme_mode")
+                                .selected_text(theme_mode_zh(self.theme_mode))
+                                .show_ui(ui, |ui| {
+                                    for mode in ThemeMode::ALL {
+                                        ui.selectable_value(
+                                            &mut self.theme_mode,
+                                            mode,
+                                            theme_mode_zh(mode),
                                         );
                                     }
                                 });
@@ -924,10 +944,11 @@ impl SettingsTab {
                             {
                                 action = SettingsTabAction::ConfigSaved;
                             }
+                            let t = active_theme();
                             let save_btn = egui::Button::new(
-                                egui::RichText::new("保存设置").color(Palette::ACCENT_TEXT),
+                                egui::RichText::new("保存设置").color(t.accent_text),
                             )
-                            .fill(Palette::ACCENT);
+                            .fill(t.accent);
                             if ui.add(save_btn).clicked() && self.save_settings(service).is_ok() {
                                 action = SettingsTabAction::ConfigSaved;
                             }
@@ -938,10 +959,10 @@ impl SettingsTab {
                             if !self.validation_message.is_empty() {
                                 let color = match self.validation_kind {
                                     ValidationKind::None | ValidationKind::Muted => {
-                                        Palette::TEXT_SECONDARY
+                                        t.text_secondary
                                     }
-                                    ValidationKind::Success => Palette::SUCCESS,
-                                    ValidationKind::Error => Palette::DANGER,
+                                    ValidationKind::Success => t.success,
+                                    ValidationKind::Error => t.danger,
                                 };
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),

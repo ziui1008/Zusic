@@ -223,6 +223,8 @@ pub struct AppConfig {
     pub overwrite_tags: bool,
     #[serde(default)]
     pub quality_preference: crate::models::QualityPreference,
+    #[serde(default)]
+    pub theme_mode: crate::models::ThemeMode,
     pub auto_check_env_on_startup: bool,
     pub auto_install_missing_deps: bool,
     pub proxy: ProxyConfig,
@@ -254,6 +256,7 @@ impl Default for AppConfig {
             auto_supplement_tags: true,
             overwrite_tags: false,
             quality_preference: crate::models::QualityPreference::LosslessFirst,
+            theme_mode: crate::models::ThemeMode::Light,
             auto_check_env_on_startup: true,
             auto_install_missing_deps: true,
             proxy: ProxyConfig::default(),

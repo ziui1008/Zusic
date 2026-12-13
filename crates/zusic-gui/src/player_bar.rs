@@ -7,7 +7,7 @@ use zusic_core::{
     PlaybackStatus, SongInfo,
 };
 
-use crate::theme::{glass_elevated_frame, glass_pill_badge, source_display_name_zh, Palette};
+use crate::theme::{active_theme, glass_elevated_frame, glass_pill_badge, source_display_name_zh};
 
 /// Stateful UI controller for the mini preview player bar and synchronized LRC overlay.
 #[derive(Default)]
@@ -114,12 +114,13 @@ impl PlayerBar {
             format!("{ext_label} · {src_label}")
         };
         let active_lrc_text = self.active_lrc_line().map(|(_, line)| line.text.clone());
+        let t = active_theme();
 
         egui::TopBottomPanel::bottom("mini_player_panel")
             .frame(
                 egui::Frame::NONE
-                    .fill(Palette::GLASS_ELEVATED)
-                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                    .fill(t.glass_elevated)
+                    .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ctx, |ui| {
@@ -168,8 +169,8 @@ impl PlayerBar {
                         }
 
                         let lrc_btn = if self.lyrics_panel_open {
-                            egui::Button::new(RichText::new("词").color(Palette::ACCENT_TEXT))
-                                .fill(Palette::ACCENT)
+                            egui::Button::new(RichText::new("词").color(t.accent_text))
+                                .fill(t.accent)
                         } else {
                             egui::Button::new("词")
                         };
@@ -188,35 +189,30 @@ impl PlayerBar {
                             ui.label(
                                 RichText::new(format!("♪ {title}"))
                                     .strong()
-                                    .color(Palette::TEXT_PRIMARY),
+                                    .color(t.text_primary),
                             );
                             ui.label(
                                 RichText::new(format!("— {artist}"))
                                     .size(12.0)
-                                    .color(Palette::TEXT_SECONDARY),
+                                    .color(t.text_secondary),
                             );
-                            glass_pill_badge(
-                                ui,
-                                &meta_badge,
-                                Palette::ACCENT,
-                                Palette::ACCENT_SOFT,
-                            );
+                            glass_pill_badge(ui, &meta_badge, t.accent, t.accent_soft);
 
                             match status {
                                 PlaybackStatus::Loading => {
                                     glass_pill_badge(
                                         ui,
                                         "缓冲解码中...",
-                                        Palette::WARNING,
-                                        Palette::WARNING_SOFT,
+                                        t.warning,
+                                        t.warning_soft,
                                     );
                                 }
                                 PlaybackStatus::Paused => {
                                     glass_pill_badge(
                                         ui,
                                         "已暂停",
-                                        Palette::TEXT_SECONDARY,
-                                        Palette::GLASS_SUBTLE,
+                                        t.text_secondary,
+                                        t.glass_subtle,
                                     );
                                 }
                                 PlaybackStatus::Error => {
@@ -224,9 +220,7 @@ impl PlayerBar {
                                         self.snapshot.error.as_deref().unwrap_or("试听失败");
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(err_txt)
-                                                .size(12.0)
-                                                .color(Palette::DANGER),
+                                            RichText::new(err_txt).size(12.0).color(t.danger),
                                         )
                                         .truncate(),
                                     );
@@ -239,7 +233,7 @@ impl PlayerBar {
                                                 RichText::new(line)
                                                     .size(12.5)
                                                     .strong()
-                                                    .color(Palette::ACCENT),
+                                                    .color(t.accent),
                                             )
                                             .truncate(),
                                         );
@@ -249,8 +243,8 @@ impl PlayerBar {
                                     glass_pill_badge(
                                         ui,
                                         "已停止",
-                                        Palette::TEXT_SECONDARY,
-                                        Palette::GLASS_SUBTLE,
+                                        t.text_secondary,
+                                        t.glass_subtle,
                                     );
                                 }
                             }
@@ -269,8 +263,8 @@ impl PlayerBar {
                         PlaybackStatus::Idle | PlaybackStatus::Error => "▶ 播放",
                     };
                     let play_btn =
-                        egui::Button::new(RichText::new(play_label).color(Palette::ACCENT_TEXT))
-                            .fill(Palette::ACCENT);
+                        egui::Button::new(RichText::new(play_label).color(t.accent_text))
+                            .fill(t.accent);
                     if ui
                         .add_enabled(status != PlaybackStatus::Loading, play_btn)
                         .clicked()
@@ -309,7 +303,7 @@ impl PlayerBar {
                         RichText::new(format_duration_ms(displayed_pos_ms))
                             .monospace()
                             .size(11.5)
-                            .color(Palette::TEXT_SECONDARY),
+                            .color(t.text_secondary),
                     );
 
                     let max_ms = duration_ms.max(1);
@@ -349,7 +343,7 @@ impl PlayerBar {
                         })
                         .monospace()
                         .size(11.5)
-                        .color(Palette::TEXT_SECONDARY),
+                        .color(t.text_secondary),
                     );
                 });
             });
@@ -390,7 +384,7 @@ impl PlayerBar {
             .frame(glass_elevated_frame())
             .show(ctx, |ui| {
                 if !artist.trim().is_empty() {
-                    ui.colored_label(Palette::TEXT_SECONDARY, artist);
+                    ui.colored_label(active_theme().text_secondary, artist);
                     ui.add_space(4.0);
                 }
                 ui.separator();
@@ -447,6 +441,7 @@ pub fn render_synced_lrc_view(
         return None;
     }
 
+    let t = active_theme();
     egui::ScrollArea::vertical()
         .id_salt(scroll_id)
         .max_height(max_height)
@@ -458,7 +453,7 @@ pub fn render_synced_lrc_view(
 
                 let frame = if is_active {
                     egui::Frame::NONE
-                        .fill(Palette::ACCENT_SOFT)
+                        .fill(t.accent_soft)
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(8, 5))
                 } else {
@@ -468,11 +463,11 @@ pub fn render_synced_lrc_view(
                 let frame_resp = frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let text_color = if is_active {
-                        Palette::ACCENT
+                        t.accent
                     } else if is_past {
-                        Palette::TEXT_SECONDARY
+                        t.text_secondary
                     } else {
-                        Palette::TEXT_PRIMARY
+                        t.text_primary
                     };
                     let mut rt = RichText::new(&line.text).color(text_color);
                     if is_active {

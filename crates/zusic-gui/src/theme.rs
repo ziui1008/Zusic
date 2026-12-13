@@ -1,11 +1,13 @@
 //! Desktop palette, CJK + symbol font configuration, icon decoding, and Win32 integration.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, StrokeKind, Visuals,
 };
+use zusic_core::ThemeMode;
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
@@ -47,6 +49,118 @@ impl Palette {
     pub const GLASS_SPECULAR: Color32 = rgba(255, 255, 255, 235);
     pub const PROGRESS_TRACK: Color32 = rgba(210, 224, 240, 150);
     pub const GLASS_LOG_BG: Color32 = rgba(17, 22, 29, 232);
+}
+
+/// Complete theme token set supporting both Frost Light and Obsidian Dark Liquid Glass.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeTokens {
+    pub bg: Color32,
+    pub surface: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_text: Color32,
+    pub accent_soft: Color32,
+    pub danger: Color32,
+    pub danger_soft: Color32,
+    pub success: Color32,
+    pub success_soft: Color32,
+    pub warning: Color32,
+    pub warning_soft: Color32,
+    pub selected_bg: Color32,
+    pub glass_panel: Color32,
+    pub glass_card: Color32,
+    pub glass_elevated: Color32,
+    pub glass_subtle: Color32,
+    pub glass_border: Color32,
+    pub glass_specular: Color32,
+    pub progress_track: Color32,
+    pub glass_log_bg: Color32,
+    pub log_fg: Color32,
+    pub shadow_card_alpha: u8,
+    pub shadow_elevated_alpha: u8,
+}
+
+pub const LIGHT_THEME: ThemeTokens = ThemeTokens {
+    bg: Palette::BG,
+    surface: Palette::SURFACE,
+    text_primary: Palette::TEXT_PRIMARY,
+    text_secondary: Palette::TEXT_SECONDARY,
+    accent: Palette::ACCENT,
+    accent_hover: Palette::ACCENT_HOVER,
+    accent_text: Palette::ACCENT_TEXT,
+    accent_soft: Palette::ACCENT_SOFT,
+    danger: Palette::DANGER,
+    danger_soft: Palette::DANGER_SOFT,
+    success: Palette::SUCCESS,
+    success_soft: Palette::SUCCESS_SOFT,
+    warning: Palette::WARNING,
+    warning_soft: Palette::WARNING_SOFT,
+    selected_bg: Palette::SELECTED_BG,
+    glass_panel: Palette::GLASS_PANEL,
+    glass_card: Palette::GLASS_CARD,
+    glass_elevated: Palette::GLASS_ELEVATED,
+    glass_subtle: Palette::GLASS_SUBTLE,
+    glass_border: Palette::GLASS_BORDER,
+    glass_specular: Palette::GLASS_SPECULAR,
+    progress_track: Palette::PROGRESS_TRACK,
+    glass_log_bg: Palette::GLASS_LOG_BG,
+    log_fg: Palette::LOG_FG,
+    shadow_card_alpha: 14,
+    shadow_elevated_alpha: 26,
+};
+
+pub const DARK_THEME: ThemeTokens = ThemeTokens {
+    bg: Color32::from_rgb(0x0B, 0x10, 0x18),
+    surface: Color32::from_rgb(0x14, 0x1D, 0x2A),
+    text_primary: Color32::from_rgb(0xEC, 0xF2, 0xFA),
+    text_secondary: Color32::from_rgb(0x9A, 0xAD, 0xC4),
+    accent: Color32::from_rgb(0x4C, 0xA6, 0xFF),
+    accent_hover: Color32::from_rgb(0x70, 0xBA, 0xFF),
+    accent_text: Color32::from_rgb(0x09, 0x12, 0x1E),
+    accent_soft: rgba(76, 166, 255, 42),
+    danger: Color32::from_rgb(0xF2, 0x6D, 0x6D),
+    danger_soft: rgba(242, 109, 109, 36),
+    success: Color32::from_rgb(0x3C, 0xD0, 0x70),
+    success_soft: rgba(60, 208, 112, 34),
+    warning: Color32::from_rgb(0xF5, 0xB0, 0x41),
+    warning_soft: rgba(245, 176, 65, 36),
+    selected_bg: rgba(76, 166, 255, 64),
+    glass_panel: rgba(16, 23, 34, 224),
+    glass_card: rgba(20, 29, 42, 232),
+    glass_elevated: rgba(24, 34, 50, 244),
+    glass_subtle: rgba(28, 40, 58, 202),
+    glass_border: rgba(110, 148, 196, 92),
+    glass_specular: rgba(52, 74, 104, 218),
+    progress_track: rgba(42, 58, 82, 178),
+    glass_log_bg: rgba(8, 12, 18, 240),
+    log_fg: Color32::from_rgb(0xDC, 0xE6, 0xF2),
+    shadow_card_alpha: 48,
+    shadow_elevated_alpha: 86,
+};
+
+thread_local! {
+    static ACTIVE_THEME_MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Light) };
+}
+
+pub fn set_active_theme_mode(mode: ThemeMode) {
+    ACTIVE_THEME_MODE.with(|cell| cell.set(mode));
+}
+
+pub fn active_theme_mode() -> ThemeMode {
+    ACTIVE_THEME_MODE.with(Cell::get)
+}
+
+pub fn theme_tokens(mode: ThemeMode) -> &'static ThemeTokens {
+    match mode {
+        ThemeMode::Light => &LIGHT_THEME,
+        ThemeMode::Dark => &DARK_THEME,
+    }
+}
+
+pub fn active_theme() -> &'static ThemeTokens {
+    theme_tokens(active_theme_mode())
 }
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../../../assets/zusic.ico");
@@ -116,45 +230,55 @@ pub fn configure_fonts(ctx: &egui::Context) {
 
 /// Apply the clean Liquid Glass light Windows desktop visuals to the `egui::Context`.
 pub fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = Visuals::light();
-    visuals.window_fill = Palette::GLASS_ELEVATED;
-    visuals.window_stroke = Stroke::new(1.0_f32, Palette::GLASS_BORDER);
+    apply_theme_mode(ctx, ThemeMode::Light);
+}
+
+/// Apply either Light Frost or Dark Obsidian Liquid Glass visuals to the `egui::Context`.
+pub fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
+    set_active_theme_mode(mode);
+    let t = theme_tokens(mode);
+    let mut visuals = match mode {
+        ThemeMode::Light => Visuals::light(),
+        ThemeMode::Dark => Visuals::dark(),
+    };
+    visuals.window_fill = t.glass_elevated;
+    visuals.window_stroke = Stroke::new(1.0_f32, t.glass_border);
     visuals.window_corner_radius = CornerRadius::same(14);
     visuals.window_shadow = egui::epaint::Shadow {
         offset: [0, 8],
         blur: 24,
         spread: 0,
-        color: Color32::from_black_alpha(26),
+        color: Color32::from_black_alpha(t.shadow_elevated_alpha),
     };
-    visuals.panel_fill = Palette::BG;
-    visuals.faint_bg_color = Palette::GLASS_SUBTLE;
-    visuals.extreme_bg_color = Palette::SURFACE;
-    visuals.override_text_color = Some(Palette::TEXT_PRIMARY);
-    visuals.selection.bg_fill = Palette::SELECTED_BG;
-    visuals.selection.stroke = Stroke::new(1.0_f32, Palette::ACCENT);
+    visuals.panel_fill = t.bg;
+    visuals.faint_bg_color = t.glass_subtle;
+    visuals.extreme_bg_color = t.surface;
+    visuals.override_text_color = Some(t.text_primary);
+    visuals.selection.bg_fill = t.selected_bg;
+    visuals.selection.stroke = Stroke::new(1.0_f32, t.accent);
 
-    visuals.widgets.noninteractive.bg_fill = Palette::GLASS_SUBTLE;
-    visuals.widgets.noninteractive.weak_bg_fill = Palette::GLASS_CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Palette::GLASS_BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Palette::TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_fill = t.glass_subtle;
+    visuals.widgets.noninteractive.weak_bg_fill = t.glass_card;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t.glass_border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = Palette::GLASS_CARD;
-    visuals.widgets.inactive.weak_bg_fill = Palette::GLASS_SUBTLE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::GLASS_BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = t.glass_card;
+    visuals.widgets.inactive.weak_bg_fill = t.glass_subtle;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.glass_border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = Palette::GLASS_SPECULAR;
-    visuals.widgets.hovered.weak_bg_fill = Palette::GLASS_SPECULAR;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = t.glass_specular;
+    visuals.widgets.hovered.weak_bg_fill = t.glass_specular;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.active.bg_fill = Palette::SELECTED_BG;
-    visuals.widgets.active.weak_bg_fill = Palette::SELECTED_BG;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT_HOVER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Palette::TEXT_PRIMARY);
+    visuals.widgets.active.bg_fill = t.selected_bg;
+    visuals.widgets.active.weak_bg_fill = t.selected_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, t.accent_hover);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     ctx.set_visuals(visuals);
@@ -167,94 +291,99 @@ pub fn paint_liquid_backdrop(ctx: &egui::Context) {
     if !rect.is_positive() {
         return;
     }
+    let mode = active_theme_mode();
+    let t = theme_tokens(mode);
     let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(rect, 0.0, Palette::BG);
+    painter.rect_filled(rect, 0.0, t.bg);
 
     let span = rect.width().max(rect.height()).max(600.0);
 
-    // Top-left soft sky cyan orb
+    let (orb1_outer, orb1_inner, orb2, orb3) = match mode {
+        ThemeMode::Light => (
+            Color32::from_rgba_unmultiplied(110, 185, 255, 28),
+            Color32::from_rgba_unmultiplied(140, 205, 255, 16),
+            Color32::from_rgba_unmultiplied(145, 165, 255, 22),
+            Color32::from_rgba_unmultiplied(120, 220, 210, 20),
+        ),
+        ThemeMode::Dark => (
+            Color32::from_rgba_unmultiplied(36, 118, 224, 34),
+            Color32::from_rgba_unmultiplied(56, 152, 255, 18),
+            Color32::from_rgba_unmultiplied(104, 72, 204, 28),
+            Color32::from_rgba_unmultiplied(24, 162, 168, 24),
+        ),
+    };
+
+    // Top-left ambient orb
     let c1 = egui::pos2(
         rect.left() + rect.width() * 0.16,
         rect.top() + rect.height() * 0.14,
     );
-    painter.circle_filled(
-        c1,
-        span * 0.34,
-        Color32::from_rgba_unmultiplied(110, 185, 255, 28),
-    );
-    painter.circle_filled(
-        c1,
-        span * 0.21,
-        Color32::from_rgba_unmultiplied(140, 205, 255, 16),
-    );
+    painter.circle_filled(c1, span * 0.34, orb1_outer);
+    painter.circle_filled(c1, span * 0.21, orb1_inner);
 
-    // Top-right cool periwinkle orb
+    // Top-right ambient orb
     let c2 = egui::pos2(
         rect.left() + rect.width() * 0.84,
         rect.top() + rect.height() * 0.18,
     );
-    painter.circle_filled(
-        c2,
-        span * 0.30,
-        Color32::from_rgba_unmultiplied(145, 165, 255, 22),
-    );
+    painter.circle_filled(c2, span * 0.30, orb2);
 
-    // Bottom-center mint-ice orb
+    // Bottom-center ambient orb
     let c3 = egui::pos2(
         rect.left() + rect.width() * 0.52,
         rect.bottom() - rect.height() * 0.10,
     );
-    painter.circle_filled(
-        c3,
-        span * 0.32,
-        Color32::from_rgba_unmultiplied(120, 220, 210, 20),
-    );
+    painter.circle_filled(c3, span * 0.32, orb3);
 }
 
 /// Reusable Liquid Glass elevated workspace card frame.
 pub fn glass_card_frame() -> egui::Frame {
+    let t = active_theme();
     egui::Frame::NONE
-        .fill(Palette::GLASS_CARD)
-        .stroke(Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+        .fill(t.glass_card)
+        .stroke(Stroke::new(1.0_f32, t.glass_border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(10))
         .shadow(egui::epaint::Shadow {
             offset: [0, 4],
             blur: 14,
             spread: 0,
-            color: Color32::from_black_alpha(14),
+            color: Color32::from_black_alpha(t.shadow_card_alpha),
         })
 }
 
 /// Reusable Liquid Glass subtle toolbar/filter strip frame.
 pub fn glass_toolbar_frame() -> egui::Frame {
+    let t = active_theme();
     egui::Frame::NONE
-        .fill(Palette::GLASS_SUBTLE)
-        .stroke(Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+        .fill(t.glass_subtle)
+        .stroke(Stroke::new(1.0_f32, t.glass_border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(10, 7))
 }
 
 /// Reusable Liquid Glass elevated modal/popover frame.
 pub fn glass_elevated_frame() -> egui::Frame {
+    let t = active_theme();
     egui::Frame::NONE
-        .fill(Palette::GLASS_ELEVATED)
-        .stroke(Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+        .fill(t.glass_elevated)
+        .stroke(Stroke::new(1.0_f32, t.glass_border))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::same(14))
         .shadow(egui::epaint::Shadow {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(26),
+            color: Color32::from_black_alpha(t.shadow_elevated_alpha),
         })
 }
 
 /// Pill-shaped status/source indicator badge with 1px hairline border.
 pub fn glass_pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg_tint: Color32) {
+    let t = active_theme();
     egui::Frame::NONE
         .fill(bg_tint)
-        .stroke(Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+        .stroke(Stroke::new(1.0_f32, t.glass_border))
         .corner_radius(CornerRadius::same(255))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
@@ -271,7 +400,7 @@ pub fn glass_progress_bar(
     width: f32,
     height: f32,
 ) -> egui::Response {
-    glass_progress_bar_colored(ui, fraction, text, width, height, Palette::ACCENT)
+    glass_progress_bar_colored(ui, fraction, text, width, height, active_theme().accent)
 }
 
 /// Variant of `glass_progress_bar` allowing a custom fill tint (e.g., muted/failed download rows).
@@ -289,12 +418,13 @@ pub fn glass_progress_bar_colored(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
 
     if ui.is_rect_visible(rect) {
+        let t = active_theme();
         let painter = ui.painter();
         let radius = (h * 0.5).min(8.0);
         let corner = CornerRadius::same(radius.round() as u8);
 
         // Track background + hairline border
-        painter.rect_filled(rect, corner, Palette::PROGRESS_TRACK);
+        painter.rect_filled(rect, corner, t.progress_track);
 
         let clamped = if fraction.is_finite() {
             fraction.clamp(0.0, 1.0)
@@ -334,14 +464,14 @@ pub fn glass_progress_bar_colored(
         painter.rect_stroke(
             rect,
             corner,
-            Stroke::new(1.0_f32, Palette::GLASS_BORDER),
+            Stroke::new(1.0_f32, t.glass_border),
             StrokeKind::Inside,
         );
 
         if !text.is_empty() {
             let font_id = egui::FontId::proportional((h * 0.66).clamp(10.5, 12.5));
             let text_dark =
-                painter.layout_no_wrap(text.to_string(), font_id.clone(), Palette::TEXT_PRIMARY);
+                painter.layout_no_wrap(text.to_string(), font_id.clone(), t.text_primary);
             let text_pos = egui::pos2(
                 rect.center().x - text_dark.size().x * 0.5,
                 rect.center().y - text_dark.size().y * 0.5,
@@ -349,13 +479,13 @@ pub fn glass_progress_bar_colored(
 
             match fill_rect {
                 Some(fr) => {
-                    // Draw light text clipped to filled region, dark text clipped to unfilled region
+                    // Draw light text clipped to filled region, primary text clipped to unfilled region
                     let filled_clip = base_clip.intersect(fr);
                     if filled_clip.is_positive() {
                         painter.with_clip_rect(filled_clip).galley(
                             text_pos,
-                            painter.layout_no_wrap(text.to_string(), font_id, Palette::ACCENT_TEXT),
-                            Palette::ACCENT_TEXT,
+                            painter.layout_no_wrap(text.to_string(), font_id, t.accent_text),
+                            t.accent_text,
                         );
                     }
                     let unfilled =
@@ -366,7 +496,7 @@ pub fn glass_progress_bar_colored(
                             painter.with_clip_rect(unfilled_clip).galley(
                                 text_pos,
                                 text_dark,
-                                Palette::TEXT_PRIMARY,
+                                t.text_primary,
                             );
                         }
                     }
@@ -377,7 +507,7 @@ pub fn glass_progress_bar_colored(
                         painter.with_clip_rect(rect_clip).galley(
                             text_pos,
                             text_dark,
-                            Palette::TEXT_PRIMARY,
+                            t.text_primary,
                         );
                     }
                 }
@@ -514,5 +644,12 @@ pub fn quality_preference_zh(quality: zusic_core::QualityPreference) -> &'static
         zusic_core::QualityPreference::LosslessFirst => "无损优先",
         zusic_core::QualityPreference::High320k => "320k 高品",
         zusic_core::QualityPreference::Standard => "标准音质",
+    }
+}
+
+pub fn theme_mode_zh(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Light => "浅色玻璃",
+        ThemeMode::Dark => "深色曜石",
     }
 }

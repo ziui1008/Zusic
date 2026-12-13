@@ -1544,3 +1544,179 @@ fn test_gui_preview_player_bar_lrc_sync_quality_pref_and_zero_hz_on_pause() {
 
     app.shutdown();
 }
+
+#[test]
+fn test_table_sort_filter_and_filtered_selection_preserve_indices() {
+    use crate::table_utils::{SortOrder, TrackSortColumn};
+
+    let mut s1 = make_song("NeteaseMusicClient", "Zebra Song", "1", "https://a/1.mp3");
+    s1.singers = Some("Charlie".to_string());
+    s1.duration_s = Some(240);
+    s1.file_size_bytes = Some(4_000_000);
+    s1.ext = Some("mp3".to_string());
+
+    let mut s2 = make_song("QQMusicClient", "Alpha Song", "2", "https://a/2.flac");
+    s2.singers = Some("Alice".to_string());
+    s2.duration_s = Some(180);
+    s2.file_size_bytes = Some(30_000_000);
+    s2.ext = Some("flac".to_string());
+
+    let mut s3 = make_song("NeteaseMusicClient", "Beta Track", "3", "https://a/3.flac");
+    s3.singers = Some("Bob".to_string());
+    s3.duration_s = Some(300);
+    s3.file_size_bytes = Some(20_000_000);
+    s3.ext = Some("flac".to_string());
+
+    let mut tab = crate::SearchTab::new();
+    tab.set_results(vec![s1, s2, s3], "test".to_string());
+
+    // Sort by Size: Asc -> Desc -> Default
+    tab.sort.toggle(TrackSortColumn::Size);
+    assert_eq!(tab.sort.order, SortOrder::Asc);
+    assert_eq!(tab.visible_indices(), vec![0, 2, 1]);
+
+    tab.sort.toggle(TrackSortColumn::Size);
+    assert_eq!(tab.sort.order, SortOrder::Desc);
+    assert_eq!(tab.visible_indices(), vec![1, 2, 0]);
+
+    tab.sort.toggle(TrackSortColumn::Size);
+    assert_eq!(tab.sort.column, TrackSortColumn::Default);
+    assert_eq!(tab.visible_indices(), vec![0, 1, 2]);
+
+    // Live filter by format "flac" + select_all only checks visible matching tracks
+    tab.filter_text = "FLAC".to_string();
+    assert_eq!(tab.visible_indices(), vec![1, 2]);
+    tab.select_all();
+    assert_eq!(tab.checked, vec![false, true, true]);
+    assert_eq!(tab.selected_count(), 2);
+
+    // Filter by Chinese source display name
+    tab.filter_text = "网易云".to_string();
+    assert_eq!(tab.visible_indices(), vec![0, 2]);
+}
+
+#[test]
+fn test_clipboard_playlist_detection_dark_theme_and_global_shortcuts() {
+    use zusic_core::ThemeMode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let transport = Arc::new(MockTransport::new(|req| {
+        Ok(TransportResponse::from_bytes(
+            200,
+            &req.url,
+            BTreeMap::new(),
+            b"{}".to_vec(),
+        ))
+    }));
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                auto_supplement_tags: false,
+                ..Default::default()
+            })
+            .config_path(&cfg_path)
+            .transport(transport)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    let egui_ctx = egui::Context::default();
+
+    // Dark Obsidian Liquid Glass toggle persists to config.json and renders cleanly at 0 Hz idle.
+    assert_eq!(app.theme_mode, ThemeMode::Light);
+    app.toggle_theme_mode(Some(&egui_ctx));
+    assert_eq!(app.theme_mode, ThemeMode::Dark);
+    assert_eq!(crate::theme::active_theme_mode(), ThemeMode::Dark);
+    assert_eq!(app.settings_tab.theme_mode, ThemeMode::Dark);
+    assert_eq!(AppConfig::load(Some(&cfg_path)).theme_mode, ThemeMode::Dark);
+
+    // Detect playlist URL from Chinese share blurb, ignore ordinary search keywords.
+    assert!(app.inspect_pasted_text("周杰伦 晴天").is_none());
+    let shared = "分享歌单 https://music.163.com/#/playlist?id=998877 （来自@网易云音乐）";
+    assert_eq!(
+        app.inspect_pasted_text(shared).as_deref(),
+        Some("https://music.163.com/#/playlist?id=998877")
+    );
+    app.dismiss_detected_playlist_url();
+    assert!(app.detected_playlist_url.is_none());
+    // Same dismissed URL does not re-nag immediately.
+    assert!(app.inspect_pasted_text(shared).is_none());
+
+    // Paste event via global shortcuts detects new playlist URL and accepts into Playlist tab.
+    let paste_input = egui::RawInput {
+        events: vec![egui::Event::Paste(
+            "https://y.qq.com/n/ryqq/playlist/123456".to_string(),
+        )],
+        ..Default::default()
+    };
+    let _ = egui_ctx.run(paste_input, |ctx| {
+        app.handle_global_shortcuts(ctx);
+        crate::theme::paint_liquid_backdrop(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = app
+                .search_tab
+                .ui_with_player(ui, &app.service, Some(&app.player_bar));
+            let _ = app
+                .playlist_tab
+                .ui_with_player(ui, &app.service, Some(&app.player_bar));
+            app.downloads_tab.ui(ui, &app.service);
+            let _ = app.settings_tab.ui(ui, &app.service);
+        });
+    });
+    assert_eq!(
+        app.detected_playlist_url.as_deref(),
+        Some("https://y.qq.com/n/ryqq/playlist/123456")
+    );
+
+    // Ctrl+A selects all visible songs in Search tab when no text input has focus; Esc clears filter.
+    app.search_tab.set_results(
+        vec![
+            make_song("NeteaseMusicClient", "Moonlight", "1", "https://a/1.mp3"),
+            make_song("NeteaseMusicClient", "Starlight", "2", "https://a/2.mp3"),
+        ],
+        "q".to_string(),
+    );
+    app.search_tab.filter_text = "Moon".to_string();
+    let ctrl_a_input = egui::RawInput {
+        modifiers: egui::Modifiers::CTRL,
+        events: vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        ..Default::default()
+    };
+    let _ = egui_ctx.run(ctrl_a_input, |ctx| {
+        app.handle_global_shortcuts(ctx);
+    });
+    assert_eq!(app.search_tab.checked, vec![true, false]);
+
+    let esc_input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = egui_ctx.run(esc_input, |ctx| {
+        app.handle_global_shortcuts(ctx);
+    });
+    assert!(app.search_tab.filter_text.is_empty());
+
+    // Restore light theme for parallel tests sharing process-wide active_theme_mode.
+    app.set_theme_mode(ThemeMode::Light, Some(&egui_ctx));
+    assert!(!app.has_active_async_work());
+    assert_eq!(app.next_repaint_hint(), None);
+
+    app.shutdown();
+}

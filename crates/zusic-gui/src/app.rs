@@ -6,7 +6,7 @@ use std::sync::Arc;
 use zusic_app::{SourceMetadata, ZusicAppService, MAINSTREAM_FIVE_IDS};
 use zusic_core::{
     AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, PlaybackStatus,
-    QualityPreference, SearchRequest, SongInfo,
+    QualityPreference, SearchRequest, SongInfo, ThemeMode,
 };
 
 pub use crate::dialogs::StartupPrepState;
@@ -19,9 +19,10 @@ use crate::player_bar::PlayerBar;
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
 use crate::settings_tab::{SettingsTab, SettingsTabAction};
+use crate::table_utils::detect_supported_playlist_url;
 use crate::theme::{
-    env_stage_zh, glass_progress_bar, paint_liquid_backdrop, quality_preference_zh,
-    source_display_name_zh, Palette,
+    active_theme, apply_theme_mode, env_stage_zh, glass_progress_bar, paint_liquid_backdrop,
+    quality_preference_zh, set_active_theme_mode, source_display_name_zh, theme_mode_zh,
 };
 
 pub const MAX_LOG_LINES: usize = 1000;
@@ -62,6 +63,11 @@ pub struct GuiApp {
     // Top bar state
     pub keyword: String,
     pub quality_preference: QualityPreference,
+    pub theme_mode: ThemeMode,
+    applied_theme_mode: Option<ThemeMode>,
+    pub detected_playlist_url: Option<String>,
+    dismissed_playlist_url: Option<String>,
+    focus_keyword_next_frame: bool,
     pub source_metadata: Vec<SourceMetadata>,
     pub source_checks: BTreeMap<String, bool>,
     pub active_search_id: Option<String>,
@@ -123,6 +129,11 @@ impl GuiApp {
             shutdown_called: false,
             keyword: String::new(),
             quality_preference: cfg.quality_preference,
+            theme_mode: cfg.theme_mode,
+            applied_theme_mode: None,
+            detected_playlist_url: None,
+            dismissed_playlist_url: None,
+            focus_keyword_next_frame: false,
             source_metadata,
             source_checks,
             active_search_id: None,
@@ -148,6 +159,7 @@ impl GuiApp {
         };
         app.load_initial_logs();
         app.refresh_download_history_cache();
+        set_active_theme_mode(app.theme_mode);
         app
     }
 
@@ -510,6 +522,144 @@ impl GuiApp {
         }
     }
 
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, ctx: Option<&egui::Context>) {
+        self.theme_mode = mode;
+        self.settings_tab.theme_mode = mode;
+        self.settings_tab.working_config.theme_mode = mode;
+        set_active_theme_mode(mode);
+        if let Some(egui_ctx) = ctx {
+            apply_theme_mode(egui_ctx, mode);
+            self.applied_theme_mode = Some(mode);
+        } else {
+            self.applied_theme_mode = None;
+        }
+        match self.service.set_theme_mode(mode, true) {
+            Ok(_) => {
+                self.status_text = format!("已切换界面主题：{}", theme_mode_zh(mode));
+            }
+            Err(err) => {
+                self.status_text = format!("保存界面主题失败: {err}");
+            }
+        }
+    }
+
+    pub fn toggle_theme_mode(&mut self, ctx: Option<&egui::Context>) {
+        self.set_theme_mode(self.theme_mode.toggled(), ctx);
+    }
+
+    /// Inspect pasted or typed text for a supported playlist URL without polling the system clipboard.
+    pub fn inspect_pasted_text(&mut self, raw: &str) -> Option<String> {
+        let detected = detect_supported_playlist_url(raw, &self.service)?;
+        if self.dismissed_playlist_url.as_deref() == Some(detected.as_str()) {
+            return None;
+        }
+        self.detected_playlist_url = Some(detected.clone());
+        Some(detected)
+    }
+
+    /// Switch to the Playlist tab and parse the currently detected playlist URL.
+    pub fn accept_detected_playlist_url(&mut self) -> bool {
+        let Some(url) = self.detected_playlist_url.take() else {
+            return false;
+        };
+        self.dismissed_playlist_url = None;
+        if detect_supported_playlist_url(&self.keyword, &self.service).as_deref()
+            == Some(url.as_str())
+        {
+            self.keyword.clear();
+        }
+        self.active_tab = ActiveTab::Playlist;
+        self.playlist_tab.url_input = url;
+        let _ = self.playlist_tab.trigger_parse(&self.service);
+        self.status_text = "已切换到歌单页并开始解析链接...".to_string();
+        true
+    }
+
+    pub fn dismiss_detected_playlist_url(&mut self) {
+        if let Some(url) = self.detected_playlist_url.take() {
+            self.dismissed_playlist_url = Some(url);
+        }
+    }
+
+    /// Handle global keyboard shortcuts (`Ctrl+F`, `Ctrl+A`, `Space`, `Esc`) and clipboard paste
+    /// events without hijacking active text inputs.
+    pub fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_text = ctx.wants_keyboard_input();
+
+        let (ctrl_f, ctrl_a, space, esc, pasted_texts) = ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let cf = cmd && i.key_pressed(egui::Key::F);
+            let ca = cmd && i.key_pressed(egui::Key::A);
+            let sp = i.key_pressed(egui::Key::Space);
+            let es = i.key_pressed(egui::Key::Escape);
+            let mut pastes = Vec::new();
+            for ev in &i.events {
+                if let egui::Event::Paste(text) = ev {
+                    pastes.push(text.clone());
+                }
+            }
+            (cf, ca, sp, es, pastes)
+        });
+
+        if !wants_text {
+            for pasted in pasted_texts {
+                if let Some(url) = self.inspect_pasted_text(&pasted) {
+                    self.status_text = format!("检测到剪贴板歌单链接：{url}");
+                }
+            }
+        }
+
+        if ctrl_f {
+            self.focus_keyword_next_frame = true;
+        }
+
+        if ctrl_a && !wants_text {
+            match self.active_tab {
+                ActiveTab::Search => self.search_tab.select_all(),
+                ActiveTab::Playlist => self.playlist_tab.select_all(),
+                ActiveTab::Downloads => self.downloads_tab.select_all(),
+                ActiveTab::Settings => {}
+            }
+        }
+
+        if space
+            && !wants_text
+            && matches!(
+                self.player_bar.snapshot.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
+        {
+            self.toggle_preview_pause();
+        }
+
+        if esc {
+            if self.episode_picker.is_some()
+                || self.track_detail.is_some()
+                || self.cookie_help_open
+                || self.env_dialog_open
+            {
+                self.close_dialogs();
+                self.env_dialog_open = false;
+            } else if self.player_bar.lyrics_panel_open {
+                self.player_bar.lyrics_panel_open = false;
+            } else if self.active_search_id.is_some() {
+                self.cancel_search();
+            } else if self.playlist_tab.active_request_id.is_some() {
+                self.cancel_playlist_parse();
+            } else if self.active_tab == ActiveTab::Search
+                && !self.search_tab.filter_text.is_empty()
+            {
+                self.search_tab.filter_text.clear();
+            } else if self.active_tab == ActiveTab::Playlist
+                && !self.playlist_tab.filter_text.is_empty()
+            {
+                self.playlist_tab.filter_text.clear();
+            } else if self.detected_playlist_url.is_some() {
+                self.dismiss_detected_playlist_url();
+            }
+        }
+    }
+
     pub fn start_preview_song(&mut self, song: SongInfo) {
         let title = song
             .song_name
@@ -561,12 +711,18 @@ impl GuiApp {
 
     fn on_config_saved(&mut self, new_cfg: &AppConfig) {
         self.quality_preference = new_cfg.quality_preference;
+        if self.theme_mode != new_cfg.theme_mode {
+            self.theme_mode = new_cfg.theme_mode;
+            self.applied_theme_mode = None;
+            set_active_theme_mode(new_cfg.theme_mode);
+        }
         self.sync_source_checks_from_config(new_cfg);
         self.status_text = format!(
-            "设置已保存（输出目录: {}，并发线程: {}，音质: {}）。",
+            "设置已保存（输出目录: {}，并发线程: {}，音质: {}，外观: {}）。",
             new_cfg.work_dir,
             new_cfg.default_threads,
-            quality_preference_zh(new_cfg.quality_preference)
+            quality_preference_zh(new_cfg.quality_preference),
+            theme_mode_zh(new_cfg.theme_mode)
         );
     }
 
@@ -954,6 +1110,14 @@ impl eframe::App for GuiApp {
             return;
         }
 
+        if self.applied_theme_mode != Some(self.theme_mode) {
+            apply_theme_mode(ctx, self.theme_mode);
+            self.applied_theme_mode = Some(self.theme_mode);
+        }
+        self.handle_global_shortcuts(ctx);
+
+        let t = active_theme();
+
         // Paint static frosted Liquid Glass backdrop FIRST behind all translucent panels
         paint_liquid_backdrop(ctx);
 
@@ -961,8 +1125,8 @@ impl eframe::App for GuiApp {
         egui::TopBottomPanel::top("top_search_panel")
             .frame(
                 egui::Frame::NONE
-                    .fill(Palette::GLASS_PANEL)
-                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                    .fill(t.glass_panel)
+                    .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
@@ -972,17 +1136,28 @@ impl eframe::App for GuiApp {
                     let edit_w = (ui.available_width() - 160.0).max(160.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.keyword)
-                            .hint_text("搜索歌曲、歌手、专辑或有声书...")
+                            .id(egui::Id::new("top_keyword_search_input"))
+                            .hint_text("搜索歌曲、歌手、专辑，或粘贴歌单链接 (Ctrl+F)...")
                             .desired_width(edit_w),
                     );
+                    if self.focus_keyword_next_frame {
+                        resp.request_focus();
+                        self.focus_keyword_next_frame = false;
+                    }
+                    if resp.changed() {
+                        let typed = self.keyword.clone();
+                        if detect_supported_playlist_url(&typed, &self.service).is_some() {
+                            let _ = self.inspect_pasted_text(&typed);
+                        }
+                    }
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         self.trigger_search();
                     }
 
                     let searching = self.active_search_id.is_some();
                     let search_btn =
-                        egui::Button::new(egui::RichText::new("搜索").color(Palette::ACCENT_TEXT))
-                            .fill(Palette::ACCENT);
+                        egui::Button::new(egui::RichText::new("搜索").color(t.accent_text))
+                            .fill(t.accent);
                     if ui.add(search_btn).clicked() {
                         self.trigger_search();
                     }
@@ -995,11 +1170,66 @@ impl eframe::App for GuiApp {
                     }
                 });
 
+                if let Some(detected_url) = self.detected_playlist_url.clone() {
+                    ui.add_space(5.0);
+                    egui::Frame::NONE
+                        .fill(t.accent_soft)
+                        .stroke(egui::Stroke::new(1.0_f32, t.accent))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("忽略").clicked() {
+                                            self.dismiss_detected_playlist_url();
+                                        }
+                                        let parse_btn = egui::Button::new(
+                                            egui::RichText::new("一键解析歌单")
+                                                .color(t.accent_text),
+                                        )
+                                        .fill(t.accent);
+                                        if ui.add(parse_btn).clicked() {
+                                            self.accept_detected_playlist_url();
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "检测到歌单链接：{detected_url}"
+                                                        ))
+                                                        .color(t.accent),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                }
+
                 ui.add_space(6.0);
 
-                // Row 2: Source checkboxes + Quality preference + All + Mainstream 5
+                // Row 2: Source checkboxes + Quality preference + Theme toggle + All + Mainstream 5
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let theme_btn_label = match self.theme_mode {
+                            ThemeMode::Light => "深色",
+                            ThemeMode::Dark => "浅色",
+                        };
+                        if ui
+                            .button(theme_btn_label)
+                            .on_hover_text("切换浅色玻璃 / 深色曜石主题")
+                            .clicked()
+                        {
+                            self.toggle_theme_mode(Some(ctx));
+                        }
+
                         let mut selected_quality = self.quality_preference;
                         egui::ComboBox::from_id_salt("top_quality_preference")
                             .width(96.0)
@@ -1016,7 +1246,7 @@ impl eframe::App for GuiApp {
                         if selected_quality != self.quality_preference {
                             self.set_quality_preference(selected_quality);
                         }
-                        ui.colored_label(Palette::TEXT_SECONDARY, "音质：");
+                        ui.colored_label(t.text_secondary, "音质：");
 
                         if ui.button("主流 5 源").clicked() {
                             self.select_mainstream_five();
@@ -1026,7 +1256,7 @@ impl eframe::App for GuiApp {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(Palette::TEXT_SECONDARY, "音源：");
+                                ui.colored_label(t.text_secondary, "音源：");
                                 let mut changed_id: Option<(String, bool)> = None;
                                 for meta in &self.source_metadata {
                                     let mut val = self
@@ -1052,8 +1282,8 @@ impl eframe::App for GuiApp {
 
                 // Row 3: Segmented Liquid Glass tab pills
                 egui::Frame::NONE
-                    .fill(Palette::GLASS_SUBTLE)
-                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                    .fill(t.glass_subtle)
+                    .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
                     .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::same(3))
                     .show(ui, |ui| {
@@ -1071,16 +1301,14 @@ impl eframe::App for GuiApp {
                                 };
                                 let btn = if selected {
                                     egui::Button::new(
-                                        egui::RichText::new(label)
-                                            .strong()
-                                            .color(Palette::ACCENT_TEXT),
+                                        egui::RichText::new(label).strong().color(t.accent_text),
                                     )
-                                    .fill(Palette::ACCENT)
+                                    .fill(t.accent)
                                     .stroke(egui::Stroke::NONE)
                                     .corner_radius(egui::CornerRadius::same(8))
                                 } else {
                                     egui::Button::new(
-                                        egui::RichText::new(label).color(Palette::TEXT_PRIMARY),
+                                        egui::RichText::new(label).color(t.text_primary),
                                     )
                                     .fill(egui::Color32::TRANSPARENT)
                                     .stroke(egui::Stroke::NONE)
@@ -1098,19 +1326,19 @@ impl eframe::App for GuiApp {
         egui::TopBottomPanel::bottom("bottom_status_and_logs")
             .frame(
                 egui::Frame::NONE
-                    .fill(Palette::GLASS_PANEL)
-                    .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                    .fill(t.glass_panel)
+                    .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
                 if self.logs_visible {
                     egui::Frame::NONE
-                        .fill(Palette::GLASS_LOG_BG)
-                        .stroke(egui::Stroke::new(1.0_f32, Palette::GLASS_BORDER))
+                        .fill(t.glass_log_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
                         .inner_margin(8.0)
                         .corner_radius(8.0)
                         .show(ui, |ui| {
-                            ui.colored_label(Palette::LOG_FG, "应用运行日志");
+                            ui.colored_label(t.log_fg, "应用运行日志");
                             ui.add_space(2.0);
                             let row_h = 16.0_f32;
                             egui::ScrollArea::vertical()
@@ -1126,7 +1354,7 @@ impl eframe::App for GuiApp {
                                                     egui::RichText::new(line)
                                                         .monospace()
                                                         .size(11.5)
-                                                        .color(Palette::LOG_FG),
+                                                        .color(t.log_fg),
                                                 )
                                                 .truncate(),
                                             );
@@ -1206,8 +1434,7 @@ impl eframe::App for GuiApp {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&self.status_text)
-                                        .color(Palette::TEXT_SECONDARY),
+                                    egui::RichText::new(&self.status_text).color(t.text_secondary),
                                 )
                                 .truncate(),
                             );

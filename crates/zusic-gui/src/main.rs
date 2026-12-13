@@ -7,7 +7,7 @@ use clap::Parser;
 use zusic_app::ZusicAppService;
 use zusic_core::{default_config_path, setup_logging, EventBus, LoggingConfig};
 use zusic_gui::cli::{attach_console_if_needed_for_help, attach_parent_console_if_needed, CliArgs};
-use zusic_gui::theme::{apply_theme, configure_fonts, load_app_icon, set_app_user_model_id};
+use zusic_gui::theme::{apply_theme_mode, configure_fonts, load_app_icon, set_app_user_model_id};
 use zusic_gui::GuiApp;
 
 fn main() -> std::process::ExitCode {
@@ -83,7 +83,8 @@ fn main() -> std::process::ExitCode {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            apply_theme(&cc.egui_ctx);
+            let initial_theme = service_for_ui.config().theme_mode;
+            apply_theme_mode(&cc.egui_ctx, initial_theme);
             let mut app = GuiApp::new(Arc::clone(&service_for_ui), withdraw_mode);
             app.attach_egui_wakeup(&cc.egui_ctx);
             if withdraw_mode {

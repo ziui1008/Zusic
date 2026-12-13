@@ -9,7 +9,10 @@ use zusic_core::{song_history_key, AppError, AppEvent, DownloadTask, SongInfo};
 use crate::dialogs::format_song_size;
 use crate::player_bar::PlayerBar;
 use crate::search_tab::source_display_name;
-use crate::theme::{glass_card_frame, glass_progress_bar, glass_toolbar_frame, Palette};
+use crate::table_utils::{
+    compute_visible_track_indices, format_song_copy_text, TableSortState, TrackSortColumn,
+};
+use crate::theme::{active_theme, glass_card_frame, glass_progress_bar, glass_toolbar_frame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerKind {
@@ -42,6 +45,8 @@ pub struct PlaylistTab {
     pub progress_source: String,
     pub progress_message: String,
     pub downloaded_keys: HashSet<String>,
+    pub filter_text: String,
+    pub sort: TableSortState,
     superseded_request_ids: VecDeque<String>,
 }
 
@@ -67,6 +72,8 @@ impl PlaylistTab {
             progress_source: String::new(),
             progress_message: String::new(),
             downloaded_keys: HashSet::new(),
+            filter_text: String::new(),
+            sort: TableSortState::default(),
             superseded_request_ids: VecDeque::new(),
         }
     }
@@ -276,13 +283,33 @@ impl PlaylistTab {
         self.focused_index = None;
     }
 
+    pub fn visible_indices(&self) -> Vec<usize> {
+        compute_visible_track_indices(&self.tracks, &self.filter_text, self.sort)
+    }
+
     pub fn select_all(&mut self) {
-        self.checked.fill(true);
+        if self.filter_text.trim().is_empty() {
+            self.checked.fill(true);
+        } else {
+            for idx in self.visible_indices() {
+                if let Some(flag) = self.checked.get_mut(idx) {
+                    *flag = true;
+                }
+            }
+        }
     }
 
     pub fn invert_selection(&mut self) {
-        for flag in &mut self.checked {
-            *flag = !*flag;
+        if self.filter_text.trim().is_empty() {
+            for flag in &mut self.checked {
+                *flag = !*flag;
+            }
+        } else {
+            for idx in self.visible_indices() {
+                if let Some(flag) = self.checked.get_mut(idx) {
+                    *flag = !*flag;
+                }
+            }
         }
     }
 
@@ -364,9 +391,10 @@ impl PlaylistTab {
                     self.trigger_parse(service);
                 }
 
-                let parse_btn =
-                    egui::Button::new(egui::RichText::new("解析歌单").color(Palette::ACCENT_TEXT))
-                        .fill(Palette::ACCENT);
+                let parse_btn = egui::Button::new(
+                    egui::RichText::new("解析歌单").color(active_theme().accent_text),
+                )
+                .fill(active_theme().accent);
                 if ui.add_enabled(!is_parsing, parse_btn).clicked() {
                     self.trigger_parse(service);
                 }
@@ -462,11 +490,22 @@ impl PlaylistTab {
                 }
             }
 
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter_text)
+                    .hint_text("筛选歌单曲目...")
+                    .desired_width(140.0),
+            );
+            if !self.filter_text.is_empty() && ui.small_button("×").clicked() {
+                self.filter_text.clear();
+            }
+
             ui.add_space(6.0);
+            let t = active_theme();
             let banner_color = match self.status_kind {
-                BannerKind::Muted => Palette::TEXT_SECONDARY,
-                BannerKind::Success => Palette::SUCCESS,
-                BannerKind::Error => Palette::DANGER,
+                BannerKind::Muted => t.text_secondary,
+                BannerKind::Success => t.success,
+                BannerKind::Error => t.danger,
             };
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -486,8 +525,8 @@ impl PlaylistTab {
                     }
                 }
                 let dl_sel =
-                    egui::Button::new(egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT))
-                        .fill(Palette::ACCENT);
+                    egui::Button::new(egui::RichText::new("下载所选").color(t.accent_text))
+                        .fill(t.accent);
                 if ui.add(dl_sel).clicked() {
                     match self.download_selected(service) {
                         Ok(tasks) if !tasks.is_empty() => {
@@ -519,7 +558,14 @@ impl PlaylistTab {
 
         // 10-column checkable table
         let avail_h = ui.available_height().max(180.0);
+        let t = active_theme();
+        let visible_indices = self.visible_indices();
         let mut double_clicked_row: Option<usize> = None;
+        let mut ctx_preview_song: Option<SongInfo> = None;
+        let mut ctx_toggle_pause = false;
+        let mut ctx_download_song: Option<SongInfo> = None;
+        let mut ctx_detail_song: Option<SongInfo> = None;
+        let mut ctx_copied_label: Option<String> = None;
 
         glass_card_frame()
             .inner_margin(egui::Margin::same(8))
@@ -557,26 +603,42 @@ impl PlaylistTab {
                     .column(Column::initial(92.0).at_least(68.0).clip(true)) // Source
                     .column(Column::remainder().at_least(60.0).clip(true)) // Episodes
                     .header(24.0, |mut header| {
-                        for title in [
-                            "选",
-                            "#",
-                            "歌曲名",
-                            "歌手",
-                            "专辑",
-                            "时长",
-                            "大小",
-                            "格式",
-                            "来源",
-                            "剧集",
-                        ] {
+                        let cols: [(&str, Option<TrackSortColumn>); 10] = [
+                            ("选", None),
+                            ("#", None),
+                            ("歌曲名", Some(TrackSortColumn::Title)),
+                            ("歌手", Some(TrackSortColumn::Artist)),
+                            ("专辑", Some(TrackSortColumn::Album)),
+                            ("时长", Some(TrackSortColumn::Duration)),
+                            ("大小", Some(TrackSortColumn::Size)),
+                            ("格式", Some(TrackSortColumn::Format)),
+                            ("来源", Some(TrackSortColumn::Source)),
+                            ("剧集", None),
+                        ];
+                        for (title, sort_col) in cols {
                             header.col(|ui| {
-                                ui.strong(title);
+                                if let Some(col) = sort_col {
+                                    let label = self.sort.header_label(col, title);
+                                    if ui
+                                        .add(
+                                            egui::Label::new(egui::RichText::new(label).strong())
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text("点击按此列排序")
+                                        .clicked()
+                                    {
+                                        self.sort.toggle(col);
+                                    }
+                                } else {
+                                    ui.strong(title);
+                                }
                             });
                         }
                     })
                     .body(|body| {
-                        body.rows(24.0, self.tracks.len(), |mut row| {
-                            let idx = row.index();
+                        body.rows(24.0, visible_indices.len(), |mut row| {
+                            let visible_pos = row.index();
+                            let idx = visible_indices[visible_pos];
                             row.set_selected(self.focused_index == Some(idx));
 
                             let song = &self.tracks[idx];
@@ -595,22 +657,22 @@ impl PlaylistTab {
                                 }
                             });
                             row.col(|ui| {
-                                ui.label((idx + 1).to_string());
+                                ui.label((visible_pos + 1).to_string());
                             });
                             row.col(|ui| {
                                 if player.is_some_and(|p| p.is_same_song(song)) {
                                     let note_color =
                                         if player.is_some_and(|p| p.is_song_playing(song)) {
-                                            Palette::ACCENT
+                                            t.accent
                                         } else {
-                                            Palette::TEXT_SECONDARY
+                                            t.text_secondary
                                         };
                                     ui.colored_label(note_color, "♪");
                                 }
                                 let is_dl = song_history_key(song)
                                     .is_some_and(|k| self.downloaded_keys.contains(&k));
                                 if is_dl {
-                                    ui.colored_label(Palette::SUCCESS, "[已下载]");
+                                    ui.colored_label(t.success, "[已下载]");
                                 }
                                 ui.add(
                                     egui::Label::new(song.song_name.as_deref().unwrap_or("未知"))
@@ -661,6 +723,34 @@ impl PlaylistTab {
                                 self.focused_index = Some(idx);
                                 double_clicked_row = Some(idx);
                             }
+                            let row_song = song.clone();
+                            let row_playing = player.is_some_and(|p| p.is_song_playing(&row_song));
+                            resp.context_menu(|ui| {
+                                if row_playing {
+                                    if ui.button("⏸ 暂停试听").clicked() {
+                                        ctx_toggle_pause = true;
+                                        ui.close_menu();
+                                    }
+                                } else if ui.button("▶ 试听此曲").clicked() {
+                                    ctx_preview_song = Some(row_song.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("⬇ 下载此曲").clicked() {
+                                    ctx_download_song = Some(row_song.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("📋 复制歌名与歌手").clicked() {
+                                    let txt = format_song_copy_text(&row_song);
+                                    ui.ctx().copy_text(txt.clone());
+                                    ctx_copied_label = Some(txt);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("ℹ 查看详情...").clicked() {
+                                    ctx_detail_song = Some(row_song.clone());
+                                    ui.close_menu();
+                                }
+                            });
                         });
                     });
             });
@@ -669,6 +759,23 @@ impl PlaylistTab {
             if let Some(song) = self.tracks.get(idx).cloned() {
                 action = PlaylistTabAction::OpenTrackDetail(Box::new(song));
             }
+        }
+        if ctx_toggle_pause {
+            action = PlaylistTabAction::PreviewTogglePause;
+        } else if let Some(song) = ctx_preview_song {
+            action = PlaylistTabAction::PreviewPlay(Box::new(song));
+        } else if let Some(song) = ctx_download_song {
+            match self.enqueue(&[song], service) {
+                Ok(tasks) if !tasks.is_empty() => action = PlaylistTabAction::TasksEnqueued(tasks),
+                Ok(_) => {}
+                Err(err) => {
+                    action = PlaylistTabAction::Status(format!("歌单下载加入队列失败: {err}"));
+                }
+            }
+        } else if let Some(song) = ctx_detail_song {
+            action = PlaylistTabAction::OpenTrackDetail(Box::new(song));
+        } else if let Some(copied) = ctx_copied_label {
+            action = PlaylistTabAction::Status(format!("已复制：{copied}"));
         }
 
         action

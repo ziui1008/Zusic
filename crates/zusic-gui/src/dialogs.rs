@@ -4,7 +4,7 @@ use egui_extras::{Column, TableBuilder};
 use zusic_core::{DependencyStatus, EnvironmentReport, SongInfo};
 
 use crate::theme::{
-    env_stage_zh, glass_card_frame, glass_elevated_frame, glass_progress_bar, Palette,
+    active_theme, env_stage_zh, glass_card_frame, glass_elevated_frame, glass_progress_bar,
 };
 
 #[derive(Debug, Clone)]
@@ -127,7 +127,7 @@ impl EpisodePickerDialog {
                     ui.strong(header_title);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.colored_label(
-                            Palette::TEXT_SECONDARY,
+                            active_theme().text_secondary,
                             format!("保存子目录: {}", self.parent_folder),
                         );
                     });
@@ -222,8 +222,9 @@ impl EpisodePickerDialog {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    let t = active_theme();
                     ui.colored_label(
-                        Palette::TEXT_SECONDARY,
+                        t.text_secondary,
                         format!(
                             "已选 {} / 共 {} 集",
                             self.selected_count(),
@@ -234,10 +235,9 @@ impl EpisodePickerDialog {
                         if ui.button("取消").clicked() {
                             action = Some(false);
                         }
-                        let dl_btn = egui::Button::new(
-                            egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT),
-                        )
-                        .fill(Palette::ACCENT);
+                        let dl_btn =
+                            egui::Button::new(egui::RichText::new("下载所选").color(t.accent_text))
+                                .fill(t.accent);
                         if ui.add(dl_btn).clicked() {
                             action = Some(true);
                         }
@@ -556,12 +556,13 @@ impl EnvCheckDialog {
                                         } else {
                                             item.status
                                         };
+                                        let t = active_theme();
                                         let status_color = match effective_status {
-                                            DependencyStatus::Ready => Palette::SUCCESS,
-                                            DependencyStatus::Installing => Palette::ACCENT,
-                                            DependencyStatus::Warning => Palette::WARNING,
+                                            DependencyStatus::Ready => t.success,
+                                            DependencyStatus::Installing => t.accent,
+                                            DependencyStatus::Warning => t.warning,
                                             DependencyStatus::Missing | DependencyStatus::Failed => {
-                                                Palette::DANGER
+                                                t.danger
                                             }
                                         };
 
@@ -569,7 +570,7 @@ impl EnvCheckDialog {
                                             ui.strong(&item.name);
                                             if let Some(ref ver) = item.version {
                                                 ui.colored_label(
-                                                    Palette::TEXT_SECONDARY,
+                                                    t.text_secondary,
                                                     format!("({ver})"),
                                                 );
                                             }
@@ -583,13 +584,13 @@ impl EnvCheckDialog {
                                                 },
                                             );
                                         });
-                                        ui.colored_label(Palette::TEXT_SECONDARY, &item.detail);
+                                        ui.colored_label(t.text_secondary, &item.detail);
                                         if let Some(ref p) = item.path {
                                             ui.label(
                                                 egui::RichText::new(p)
                                                     .monospace()
                                                     .size(11.0)
-                                                    .color(Palette::TEXT_SECONDARY),
+                                                    .color(t.text_secondary),
                                             );
                                         }
                                         ui.add_space(4.0);
@@ -667,9 +668,9 @@ impl EnvCheckDialog {
                     let bar_w = ui.available_width().max(200.0);
                     glass_progress_bar(ui, frac, &msg, bar_w, 20.0);
                 } else if let Some(ref err) = install_state.error {
-                    ui.colored_label(Palette::DANGER, format!("安装失败: {err}"));
+                    ui.colored_label(active_theme().danger, format!("安装失败: {err}"));
                 } else if let Some(ref ok_msg) = install_state.success_message {
-                    ui.colored_label(Palette::SUCCESS, ok_msg);
+                    ui.colored_label(active_theme().success, ok_msg);
                 }
 
                 ui.add_space(6.0);
@@ -692,10 +693,11 @@ impl EnvCheckDialog {
                             action = EnvCheckDialogAction::CancelInstall;
                         }
                     } else if has_missing_ffmpeg {
+                        let t = active_theme();
                         let btn = egui::Button::new(
-                            egui::RichText::new("安装 FFmpeg").color(Palette::ACCENT_TEXT),
+                            egui::RichText::new("安装 FFmpeg").color(t.accent_text),
                         )
-                        .fill(Palette::ACCENT);
+                        .fill(t.accent);
                         if ui.add(btn).clicked() {
                             action = EnvCheckDialogAction::InstallFfmpeg;
                         }
