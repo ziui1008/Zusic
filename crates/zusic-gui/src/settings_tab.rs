@@ -1,4 +1,4 @@
-//! Settings tab for output directory, concurrency, proxies, TLS/curl_cffi, and per-source overrides.
+//! Settings tab for output directory, concurrency, proxies, TLS, and per-source overrides.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -133,9 +133,6 @@ pub struct SettingsTab {
     pub verify_tls: bool,
     pub random_update_ua: bool,
     pub maintain_session: bool,
-    pub enable_search_curl_cffi: bool,
-    pub enable_parse_curl_cffi: bool,
-    pub enable_download_curl_cffi: bool,
 
     // Request Overrides editor
     pub ov_enabled: bool,
@@ -185,9 +182,6 @@ impl SettingsTab {
             verify_tls: true,
             random_update_ua: false,
             maintain_session: false,
-            enable_search_curl_cffi: false,
-            enable_parse_curl_cffi: false,
-            enable_download_curl_cffi: false,
             ov_enabled: true,
             ov_search_size: String::new(),
             ov_threads: String::new(),
@@ -274,9 +268,6 @@ impl SettingsTab {
         self.verify_tls = cfg.verify_tls;
         self.random_update_ua = cfg.random_update_ua;
         self.maintain_session = cfg.maintain_session;
-        self.enable_search_curl_cffi = cfg.enable_search_curl_cffi;
-        self.enable_parse_curl_cffi = cfg.enable_parse_curl_cffi;
-        self.enable_download_curl_cffi = cfg.enable_download_curl_cffi;
 
         let target = self.current_override_key.clone();
         if target != GLOBAL_OVERRIDE_KEY && !self.available_sources.contains(&target) {
@@ -563,9 +554,6 @@ impl SettingsTab {
         new_cfg.verify_tls = self.verify_tls;
         new_cfg.random_update_ua = self.random_update_ua;
         new_cfg.maintain_session = self.maintain_session;
-        new_cfg.enable_search_curl_cffi = self.enable_search_curl_cffi;
-        new_cfg.enable_parse_curl_cffi = self.enable_parse_curl_cffi;
-        new_cfg.enable_download_curl_cffi = self.enable_download_curl_cffi;
 
         // Sync enabled_sources with SourceOverrideConfig.enabled flags
         let mut enabled_list = new_cfg.enabled_sources.clone();
@@ -865,20 +853,6 @@ impl SettingsTab {
                             ui.checkbox(&mut self.verify_tls, "校验 TLS 证书");
                             ui.checkbox(&mut self.random_update_ua, "随机 UA");
                             ui.checkbox(&mut self.maintain_session, "保持会话");
-                        });
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("TLS 指纹伪装（暂未启用，当前统一使用纯 Rust rustls）：");
-                            ui.add_enabled_ui(false, |ui| {
-                                let tip =
-                                    "当前版本统一使用纯 Rust rustls 网络栈，该预留选项暂不生效";
-                                ui.checkbox(&mut self.enable_search_curl_cffi, "搜索")
-                                    .on_disabled_hover_text(tip);
-                                ui.checkbox(&mut self.enable_parse_curl_cffi, "解析")
-                                    .on_disabled_hover_text(tip);
-                                ui.checkbox(&mut self.enable_download_curl_cffi, "下载")
-                                    .on_disabled_hover_text(tip);
-                            });
                         });
 
                         ui.add_space(4.0);

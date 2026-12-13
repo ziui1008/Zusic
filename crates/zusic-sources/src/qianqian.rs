@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, CookieInput, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, SongInfo,
+    AppError, CookieInput, ErrorCode, PlaylistResult, QualityPreference, RequestOverrides,
+    RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, cookies2string, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
@@ -20,8 +21,9 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, build_url_with_query, json_as_f64, json_as_string, AdapterContext,
-    BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+    build_metadata_song_info, build_song_info, build_url_with_query, json_as_f64, json_as_string,
+    merge_resolved_playable, AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions,
+    SourceAdapter, SourceMetadata,
 };
 
 const NON_PLAYLIST_SEGMENTS: &[&str] = &["song", "artist", "album", "mv", "video"];
@@ -43,6 +45,14 @@ impl QianqianAdapter {
     pub const APPID: &'static str = "16073360";
     pub const SECRET: &'static str = "0b50b02fd0d73a9c4c8c3a781c30845f";
     pub const MUSIC_QUALITIES: &'static [&'static str] = &["3000", "320", "128", "64"];
+
+    pub fn qualities_for_preference(quality: QualityPreference) -> &'static [&'static str] {
+        match quality {
+            QualityPreference::LosslessFirst => &["3000", "320", "128", "64"],
+            QualityPreference::High320k => &["320", "128", "64"],
+            QualityPreference::Standard => &["128", "64", "320"],
+        }
+    }
 
     pub fn new() -> Self {
         let metadata = SourceMetadata {
@@ -184,6 +194,24 @@ impl QianqianAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_official_api_for_quality(
+            ctx,
+            search_result,
+            ctx.config.quality_preference,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_official_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
         let empty = SongInfo {
             source: Some(self.metadata.source_id.clone()),
@@ -196,7 +224,7 @@ impl QianqianAdapter {
         let extra_headers = self.auth_headers(ctx, RequestPhase::Parse, request_overrides);
         let mut song_info = empty;
 
-        for &rate in Self::MUSIC_QUALITIES {
+        for &rate in Self::qualities_for_preference(quality) {
             self.helper.check_cancelled(cancel)?;
             let mut p = BTreeMap::new();
             p.insert("TSID".to_string(), song_id.clone());
@@ -450,6 +478,7 @@ impl SourceAdapter for QianqianAdapter {
         let (total_limit, page_size) = self.helper.effective_search_limits(ctx, opts.limit);
         let urls = self.construct_search_urls(keyword.trim(), &opts.rule, total_limit, page_size);
         let helper = self.helper.clone();
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -495,6 +524,57 @@ impl SourceAdapter for QianqianAdapter {
                                 }
                             }
                             candidates.push(item);
+                        }
+
+                        if metadata_only {
+                            let mut results = Vec::new();
+                            for item in candidates {
+                                let Some(song_id) = json_as_string(item.get("TSID")) else {
+                                    continue;
+                                };
+                                let singers = item
+                                    .get("artist")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|s| json_as_string(s.get("name")))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                    .unwrap_or_default();
+                                let dur_s = json_as_f64(item.get("duration")).unwrap_or(0.0) as u64;
+                                let has_flac = item
+                                    .get("allRate")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|r| {
+                                            json_as_string(Some(r)).is_some_and(|s| {
+                                                s == "3000" || s.eq_ignore_ascii_case("flac")
+                                            })
+                                        })
+                                    });
+                                let ext_hint = if has_flac { Some("flac") } else { Some("mp3") };
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    json_as_string(item.get("title")).as_deref(),
+                                    Some(&singers),
+                                    json_as_string(item.get("albumTitle")).as_deref(),
+                                    ext_hint,
+                                    &song_id,
+                                    dur_s,
+                                    json_as_string(item.get("pic")),
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(results);
                         }
 
                         let concurrency = ctx
@@ -678,5 +758,71 @@ impl SourceAdapter for QianqianAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let mut meta = song
+            .raw_data
+            .get("search")
+            .or_else(|| song.raw_data.get("search_result"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = meta.as_object_mut() {
+            if !obj.contains_key("TSID") {
+                if let Some(ref ident) = song.identifier {
+                    obj.insert("TSID".to_string(), json!(ident));
+                }
+            }
+            if !obj.contains_key("title") {
+                if let Some(ref name) = song.song_name {
+                    obj.insert("title".to_string(), json!(name));
+                }
+            }
+            if !obj.contains_key("albumTitle") {
+                if let Some(ref album) = song.album {
+                    obj.insert("albumTitle".to_string(), json!(album));
+                }
+            }
+            if !obj.contains_key("pic") {
+                if let Some(ref pic) = song.cover_url {
+                    obj.insert("pic".to_string(), json!(pic));
+                }
+            }
+        }
+        if json_as_string(meta.get("TSID")).is_none() {
+            if song.with_valid_download_url() {
+                return Ok(song.clone());
+            }
+            return Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "Qianqian track is missing TSID for playable resolution.",
+                Some(&self.metadata.source_id),
+            ));
+        }
+
+        let resolved = self
+            .parse_with_official_api_for_quality(ctx, &meta, quality, request_overrides, &cancel)
+            .await?;
+        if resolved.with_valid_download_url() {
+            Ok(merge_resolved_playable(song, resolved))
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                format!(
+                    "Failed to resolve playable audio URL for Qianqian track `{}`.",
+                    song.identifier.as_deref().unwrap_or("")
+                ),
+                Some(&self.metadata.source_id),
+            ))
+        }
     }
 }

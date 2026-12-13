@@ -12,14 +12,17 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use zusic_core::{AppError, ErrorCode, RequestOverrides, RequestPhase, SongInfo};
+use zusic_core::{
+    AppError, ErrorCode, QualityPreference, RequestOverrides, RequestPhase, SongInfo,
+};
 use zusic_net::{
     byte2mb, legalize_string, resp2json, safe_extract_from_dict, seconds_to_hms, DEFAULT_USER_AGENT,
 };
 
 use crate::base::{
-    build_song_info, build_url_with_query, json_as_f64, json_as_string, AdapterContext,
-    BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+    build_metadata_song_info, build_song_info, build_url_with_query, json_as_f64, json_as_string,
+    merge_resolved_playable, AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions,
+    SourceAdapter, SourceMetadata,
 };
 use crate::third_party::{
     parse_json_payload, run_endpoint_attempt, third_party_request_options, EndpointAttempt,
@@ -49,6 +52,7 @@ pub const SBOX_O: [u8; 256] = [
 ];
 
 const QUALITY_ORDER: &[&str] = &["M4A_128", "MP3_64", "MP3_32"];
+const QUALITY_ORDER_STANDARD: &[&str] = &["MP3_64", "M4A_128", "MP3_32"];
 const ALLOWED_SEARCH_TYPES: &[&str] = &["album", "track"];
 
 pub struct XimalayaAdapter {
@@ -333,6 +337,7 @@ impl XimalayaAdapter {
         &self,
         ctx: &AdapterContext,
         search_result: &Value,
+        quality: QualityPreference,
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
@@ -397,12 +402,16 @@ impl XimalayaAdapter {
                     .collect()
             })
             .unwrap_or_default();
+        let quality_order = match quality {
+            QualityPreference::Standard => QUALITY_ORDER_STANDARD,
+            QualityPreference::LosslessFirst | QualityPreference::High320k => QUALITY_ORDER,
+        };
         play_url_list.sort_by_key(|item| {
             let t = json_as_string(item.get("type")).unwrap_or_default();
-            QUALITY_ORDER
+            quality_order
                 .iter()
                 .position(|&q| q == t)
-                .unwrap_or(QUALITY_ORDER.len())
+                .unwrap_or(quality_order.len())
         });
 
         let mut song_info = empty;
@@ -541,6 +550,24 @@ impl XimalayaAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_single_track_item_for_quality(
+            ctx,
+            track_meta,
+            ctx.config.quality_preference,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_single_track_item_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        track_meta: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         let has_cookies = self
             .helper
             .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
@@ -552,8 +579,14 @@ impl XimalayaAdapter {
             self.helper.check_cancelled(cancel)?;
             let res = match kind {
                 1 => {
-                    self.parse_with_official_api_v1(ctx, track_meta, request_overrides, cancel)
-                        .await
+                    self.parse_with_official_api_v1(
+                        ctx,
+                        track_meta,
+                        quality,
+                        request_overrides,
+                        cancel,
+                    )
+                    .await
                 }
                 0 => {
                     match run_endpoint_attempt(
@@ -948,6 +981,7 @@ impl SourceAdapter for XimalayaAdapter {
         let urls = self.construct_search_urls(keyword.trim(), &opts.rule, total_limit, page_size);
         let helper = self.helper.clone();
         let allowed_types: Vec<String> = self.allowed_search_types.clone();
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -994,6 +1028,47 @@ impl SourceAdapter for XimalayaAdapter {
                             return Ok(Vec::new());
                         }
                         if search_type == "album" {
+                            if metadata_only {
+                                let docs: Vec<Value> = search_results
+                                    .get("docs")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter(|item| item.is_object())
+                                            .cloned()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let mut results = Vec::new();
+                                for album_doc in docs {
+                                    let Some(album_id) = json_as_string(album_doc.get("id"))
+                                        .or_else(|| json_as_string(album_doc.get("albumId")))
+                                    else {
+                                        continue;
+                                    };
+                                    let song = build_metadata_song_info(
+                                        &helper.source_id,
+                                        json!({"search": album_doc, "download": [], "lyric": {}}),
+                                        json_as_string(album_doc.get("title")).as_deref(),
+                                        json_as_string(album_doc.get("nickname")).as_deref(),
+                                        json_as_string(album_doc.get("category_title")).as_deref(),
+                                        Some("m4a"),
+                                        &album_id,
+                                        json_as_f64(album_doc.get("duration")).unwrap_or(0.0)
+                                            as u64,
+                                        json_as_string(album_doc.get("cover_path")),
+                                    );
+                                    if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                        results.push(song);
+                                        if ctx.config.strict_limit_search_size_per_page
+                                            && results.len() >= page_size
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                return Ok(results);
+                            }
                             adapter
                                 .parse_by_album(
                                     &ctx,
@@ -1004,6 +1079,58 @@ impl SourceAdapter for XimalayaAdapter {
                                     sub_prog.as_ref(),
                                 )
                                 .await
+                        } else if metadata_only {
+                            let docs: Vec<Value> = search_results
+                                .get("docs")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter(|item| item.is_object())
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut results = Vec::new();
+                            let mut seen_ids = HashSet::new();
+                            for item in docs {
+                                let Some(song_id) = json_as_string(item.get("id"))
+                                    .or_else(|| json_as_string(item.get("trackId")))
+                                else {
+                                    continue;
+                                };
+                                if !seen_ids.insert(song_id.clone()) {
+                                    continue;
+                                }
+                                let song_name = json_as_string(item.get("title"))
+                                    .or_else(|| json_as_string(item.get("trackName")));
+                                let singers = json_as_string(item.get("nickname"))
+                                    .or_else(|| json_as_string(item.get("anchorName")));
+                                let album = json_as_string(item.get("album_title"))
+                                    .or_else(|| json_as_string(item.get("albumTitle")))
+                                    .or_else(|| json_as_string(item.get("albumName")));
+                                let dur_s = json_as_f64(item.get("duration")).unwrap_or(0.0) as u64;
+                                let cover_url = XimalayaAdapter::extract_track_cover(&item, None);
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    song_name.as_deref(),
+                                    singers.as_deref(),
+                                    album.as_deref(),
+                                    Some("m4a"),
+                                    &song_id,
+                                    dur_s,
+                                    cover_url,
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(results)
                         } else {
                             adapter
                                 .parse_by_track(
@@ -1020,5 +1147,75 @@ impl SourceAdapter for XimalayaAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let mut meta = song
+            .raw_data
+            .get("search")
+            .or_else(|| song.raw_data.get("search_result"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = meta.as_object_mut() {
+            if !obj.contains_key("id") && !obj.contains_key("trackId") {
+                if let Some(ref ident) = song.identifier {
+                    obj.insert("id".to_string(), json!(ident));
+                    obj.insert("trackId".to_string(), json!(ident));
+                }
+            }
+            if !obj.contains_key("title") && !obj.contains_key("trackName") {
+                if let Some(ref name) = song.song_name {
+                    obj.insert("title".to_string(), json!(name));
+                }
+            }
+            if !obj.contains_key("nickname") && !obj.contains_key("anchorName") {
+                if let Some(ref singers) = song.singers {
+                    obj.insert("nickname".to_string(), json!(singers));
+                }
+            }
+            if !obj.contains_key("album_title") && !obj.contains_key("albumTitle") {
+                if let Some(ref album) = song.album {
+                    obj.insert("album_title".to_string(), json!(album));
+                }
+            }
+        }
+        if json_as_string(meta.get("id"))
+            .or_else(|| json_as_string(meta.get("trackId")))
+            .is_none()
+        {
+            if song.with_valid_download_url() {
+                return Ok(song.clone());
+            }
+            return Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "Ximalaya track is missing trackId for playable resolution.",
+                Some(&self.metadata.source_id),
+            ));
+        }
+
+        let resolved = self
+            .parse_single_track_item_for_quality(ctx, &meta, quality, request_overrides, &cancel)
+            .await?;
+        if resolved.with_valid_download_url() {
+            Ok(merge_resolved_playable(song, resolved))
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                format!(
+                    "Failed to resolve playable audio URL for Ximalaya track `{}`.",
+                    song.identifier.as_deref().unwrap_or("")
+                ),
+                Some(&self.metadata.source_id),
+            ))
+        }
     }
 }

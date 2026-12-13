@@ -26,8 +26,8 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, encode_form_pairs, is_meta_checked, json_as_f64, json_as_string,
-    mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
+    build_metadata_song_info, build_song_info, encode_form_pairs, is_meta_checked, json_as_f64,
+    json_as_string, mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
     ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata, BOOTSTRAP_CACHE_TTL,
 };
 use crate::crypto_netease::{
@@ -2054,6 +2054,7 @@ impl SourceAdapter for NeteaseAdapter {
         let (total_limit, page_size) = self.helper.effective_search_limits(ctx, opts.limit);
         let pages = self.construct_search_pages(keyword.trim(), &opts.rule, total_limit, page_size);
         let helper = self.helper.clone();
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -2122,6 +2123,55 @@ impl SourceAdapter for NeteaseAdapter {
                                 }
                             }
                             candidates.push(item);
+                        }
+
+                        if metadata_only {
+                            let mut results = Vec::new();
+                            for item in candidates {
+                                let Some(song_id) = json_as_string(item.get("id")) else {
+                                    continue;
+                                };
+                                let song_name = json_as_string(item.get("name"));
+                                let singers =
+                                    item.get("ar").and_then(|v| v.as_array()).map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|s| json_as_string(s.get("name")))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    });
+                                let album =
+                                    json_as_string(safe_extract_from_dict(&item, &["al", "name"]));
+                                let cover_url = json_as_string(safe_extract_from_dict(
+                                    &item,
+                                    &["al", "picUrl"],
+                                ));
+                                let dur_s = NeteaseAdapter::extract_duration_seconds(&item);
+                                let ext_hint = if item.get("sq").is_some_and(|v| v.is_object()) {
+                                    Some("flac")
+                                } else {
+                                    Some("mp3")
+                                };
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    song_name.as_deref(),
+                                    singers.as_deref(),
+                                    album.as_deref(),
+                                    ext_hint,
+                                    &song_id,
+                                    dur_s,
+                                    cover_url,
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(results);
                         }
 
                         let concurrency = ctx

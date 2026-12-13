@@ -2,6 +2,7 @@
 //! breathable track rows, hover action icons, double-click instant play, floating batch bar,
 //! and bounded 64-entry cover LRU cache shared with the bottom player & immersive lyrics stage.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -17,7 +18,7 @@ use crate::motion::{extract_cover_palette, paint_dancing_eq_bars};
 use crate::player_bar::PlayerBar;
 use crate::table_utils::{
     clean_album_display, compute_smart_ranked_indices, fixed_column_cell, format_song_copy_text,
-    TableSortState, TrackSortColumn,
+    songs_fingerprint, TableSortState, TrackSortColumn,
 };
 use crate::theme::{
     active_theme, glass_elevated_frame, glass_pill_badge, micro_badge, source_display_name_zh,
@@ -292,6 +293,17 @@ fn song_identity_key(song: &SongInfo) -> (String, String, String) {
     }
 }
 
+#[derive(Debug, Default)]
+struct SearchVisibleCache {
+    songs_fp: u64,
+    keyword: String,
+    filter_text: String,
+    source_filter: Option<String>,
+    sort: TableSortState,
+    indices: Vec<usize>,
+    initialized: bool,
+}
+
 pub struct SearchTab {
     pub songs: Vec<SongInfo>,
     pub checked: Vec<bool>,
@@ -314,6 +326,7 @@ pub struct SearchTab {
     active_decode_workers: Arc<AtomicUsize>,
     decode_generation: u64,
     last_clicked_visible_pos: Option<usize>,
+    visible_cache: RefCell<SearchVisibleCache>,
 }
 
 impl Default for SearchTab {
@@ -347,6 +360,7 @@ impl SearchTab {
             active_decode_workers: Arc::new(AtomicUsize::new(0)),
             decode_generation: 0,
             last_clicked_visible_pos: None,
+            visible_cache: RefCell::new(SearchVisibleCache::default()),
         }
     }
 
@@ -539,13 +553,26 @@ impl SearchTab {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
+        let songs_fp = songs_fingerprint(&self.songs);
+        {
+            let cache = self.visible_cache.borrow();
+            if cache.initialized
+                && cache.songs_fp == songs_fp
+                && cache.keyword == self.current_keyword
+                && cache.filter_text == self.filter_text
+                && cache.source_filter == self.source_filter
+                && cache.sort == self.sort
+            {
+                return cache.indices.clone();
+            }
+        }
         let base = compute_smart_ranked_indices(
             &self.songs,
             &self.current_keyword,
             &self.filter_text,
             self.sort,
         );
-        match self.source_filter.as_deref() {
+        let computed: Vec<usize> = match self.source_filter.as_deref() {
             Some(target) => base
                 .into_iter()
                 .filter(|&idx| {
@@ -553,7 +580,16 @@ impl SearchTab {
                 })
                 .collect(),
             None => base,
-        }
+        };
+        let mut cache = self.visible_cache.borrow_mut();
+        cache.songs_fp = songs_fp;
+        cache.keyword.clone_from(&self.current_keyword);
+        cache.filter_text.clone_from(&self.filter_text);
+        cache.source_filter.clone_from(&self.source_filter);
+        cache.sort = self.sort;
+        cache.indices = computed.clone();
+        cache.initialized = true;
+        computed
     }
 
     pub fn visible_songs(&self) -> Vec<SongInfo> {

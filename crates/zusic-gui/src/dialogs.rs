@@ -1,8 +1,8 @@
 //! Modal dialogs: EpisodePickerDialog, TrackDetailDialog, and CookieHelpDialog.
 
-use egui_extras::{Column, TableBuilder};
 use zusic_core::{DependencyStatus, EnvironmentReport, SongInfo};
 
+use crate::table_utils::fixed_column_cell;
 use crate::theme::{
     active_theme, env_stage_zh, glass_card_frame, glass_elevated_frame, glass_progress_bar,
 };
@@ -152,39 +152,73 @@ impl EpisodePickerDialog {
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_min_height(avail_h - 8.0);
-                        TableBuilder::new(ui)
-                            .striped(true)
-                            .resizable(true)
-                            .max_scroll_height(avail_h - 16.0)
-                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                            .column(Column::initial(42.0).at_least(34.0).clip(true))
-                            .column(Column::initial(40.0).at_least(32.0).clip(true))
-                            .column(Column::remainder().at_least(180.0).clip(true))
-                            .column(Column::initial(80.0).at_least(56.0).clip(true))
-                            .column(Column::initial(80.0).at_least(56.0).clip(true))
-                            .column(Column::initial(60.0).at_least(46.0).clip(true))
-                            .header(24.0, |mut header| {
-                                for h in ["选", "#", "剧集标题", "时长", "大小", "格式"]
-                                {
-                                    header.col(|ui| {
-                                        ui.strong(h);
-                                    });
-                                }
-                            })
-                            .body(|body| {
-                                body.rows(24.0, self.episodes.len(), |mut row| {
-                                    let idx = row.index();
+                        let t = active_theme();
+                        let total_w = ui.available_width().max(520.0);
+                        let col_chk_w = 40.0_f32;
+                        let col_idx_w = 38.0_f32;
+                        let col_dur_w = 78.0_f32;
+                        let col_size_w = 82.0_f32;
+                        let col_ext_w = 56.0_f32;
+                        let col_title_w =
+                            (total_w - col_chk_w - col_idx_w - col_dur_w - col_size_w - col_ext_w)
+                                .max(160.0);
+
+                        let header_h = 24.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let lr = egui::Layout::left_to_right(egui::Align::Center);
+                            for (w, label) in [
+                                (col_chk_w, "选"),
+                                (col_idx_w, "#"),
+                                (col_title_w, "剧集标题"),
+                                (col_dur_w, "时长"),
+                                (col_size_w, "大小"),
+                                (col_ext_w, "格式"),
+                            ] {
+                                fixed_column_cell(ui, w, header_h, lr, |ui| {
+                                    ui.strong(label);
+                                });
+                            }
+                        });
+                        ui.separator();
+
+                        let row_h = 26.0_f32;
+                        egui::ScrollArea::vertical()
+                            .id_salt("zusic_episode_picker_scroll")
+                            .max_height((avail_h - 46.0).max(110.0))
+                            .show_rows(ui, row_h, self.episodes.len(), |ui, row_range| {
+                                ui.set_width(total_w);
+                                let lr = egui::Layout::left_to_right(egui::Align::Center);
+                                for idx in row_range {
                                     let ep = &self.episodes[idx];
-                                    let checked = self.checked.get_mut(idx);
-                                    row.col(|ui| {
-                                        if let Some(flag) = checked {
+                                    let (row_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(total_w, row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    if idx % 2 == 1 && ui.is_rect_visible(row_rect) {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            egui::CornerRadius::same(4),
+                                            t.row_hover,
+                                        );
+                                    }
+                                    let mut rui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .id_salt(("ep_row", idx))
+                                            .max_rect(row_rect)
+                                            .layout(lr),
+                                    );
+                                    rui.spacing_mut().item_spacing.x = 0.0;
+
+                                    fixed_column_cell(&mut rui, col_chk_w, row_h, lr, |ui| {
+                                        if let Some(flag) = self.checked.get_mut(idx) {
                                             ui.checkbox(flag, "");
                                         }
                                     });
-                                    row.col(|ui| {
+                                    fixed_column_cell(&mut rui, col_idx_w, row_h, lr, |ui| {
                                         ui.label((idx + 1).to_string());
                                     });
-                                    row.col(|ui| {
+                                    fixed_column_cell(&mut rui, col_title_w, row_h, lr, |ui| {
                                         let fallback = format!("第 {} 集", idx + 1);
                                         ui.add(
                                             egui::Label::new(
@@ -193,7 +227,7 @@ impl EpisodePickerDialog {
                                             .truncate(),
                                         );
                                     });
-                                    row.col(|ui| {
+                                    fixed_column_cell(&mut rui, col_dur_w, row_h, lr, |ui| {
                                         ui.add(
                                             egui::Label::new(
                                                 ep.duration.as_deref().unwrap_or("-:-:-"),
@@ -201,11 +235,11 @@ impl EpisodePickerDialog {
                                             .truncate(),
                                         );
                                     });
-                                    row.col(|ui| {
+                                    fixed_column_cell(&mut rui, col_size_w, row_h, lr, |ui| {
                                         let size_str = format_song_size(ep);
                                         ui.add(egui::Label::new(size_str).truncate());
                                     });
-                                    row.col(|ui| {
+                                    fixed_column_cell(&mut rui, col_ext_w, row_h, lr, |ui| {
                                         ui.add(
                                             egui::Label::new(
                                                 ep.ext
@@ -216,7 +250,7 @@ impl EpisodePickerDialog {
                                             .truncate(),
                                         );
                                     });
-                                });
+                                }
                             });
                     });
 

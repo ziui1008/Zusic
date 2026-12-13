@@ -1270,6 +1270,7 @@ impl ZusicAppService {
             let audio_probe = Arc::clone(&self.audio_probe);
             let registry = Arc::clone(&self.registry);
             let dm = Arc::clone(&self.download_manager);
+            let bus = Arc::clone(&self.event_bus);
             let cancel = CancellationToken::new();
             let label = context_label;
             self.runtime_handle.spawn(async move {
@@ -1282,6 +1283,7 @@ impl ZusicAppService {
                     let probe_c = Arc::clone(&audio_probe);
                     let reg_c = Arc::clone(&registry);
                     let dm_c = Arc::clone(&dm);
+                    let bus_c = Arc::clone(&bus);
                     let cancel_c = cancel.clone();
                     let label_c = label.clone();
                     join_set.spawn(async move {
@@ -1291,6 +1293,7 @@ impl ZusicAppService {
                         if cancel_c.is_cancelled() {
                             return;
                         }
+                        let mut resolve_error: Option<String> = None;
                         let resolved = match song
                             .source
                             .as_deref()
@@ -1306,13 +1309,42 @@ impl ZusicAppService {
                                     .await
                                 {
                                     Ok(fresh) if fresh.with_valid_download_url() => Some(fresh),
-                                    _ => song.with_valid_download_url().then_some(song),
+                                    Ok(_) => {
+                                        resolve_error =
+                                            Some("未能解析出有效的音频直链".to_string());
+                                        song.with_valid_download_url().then_some(song.clone())
+                                    }
+                                    Err(err) => {
+                                        resolve_error = Some(err.to_string());
+                                        song.with_valid_download_url().then_some(song.clone())
+                                    }
                                 }
                             }
-                            None => song.with_valid_download_url().then_some(song),
+                            None => {
+                                resolve_error = Some("缺少可用的音源适配器".to_string());
+                                song.with_valid_download_url().then_some(song.clone())
+                            }
                         };
                         if let Some(target_song) = resolved {
                             let _ = dm_c.enqueue(&[target_song], &label_c);
+                        } else if !cancel_c.is_cancelled() {
+                            let err_msg = resolve_error.unwrap_or_else(|| {
+                                "直链解析失败，该歌曲可能受版权或 VIP 限制".to_string()
+                            });
+                            tracing::warn!(
+                                "On-demand download resolution failed for {:?}: {}",
+                                song.song_name.as_deref().unwrap_or(""),
+                                err_msg
+                            );
+                            bus_c.publish(AppEvent::DownloadStateChanged {
+                                timestamp: now_epoch_seconds(),
+                                task_id: format!("resolve-{}", Uuid::new_v4().simple()),
+                                status: TaskStatus::Failed,
+                                output_path: None,
+                                error_message: Some(err_msg),
+                                warning_message: None,
+                                song_info: Some(Box::new(song)),
+                            });
                         }
                     });
                 }
@@ -2225,6 +2257,7 @@ async fn run_search_internal(
         let kw_owned = keyword.to_string();
         let limit = request.search_size_per_source;
         let rule = request.search_rules.get(sid).cloned().unwrap_or_default();
+        let metadata_only = request.metadata_only;
         let cfg_clone = cfg.clone();
         let http_clone = Arc::clone(http_client);
         let probe_clone = Arc::clone(audio_probe);
@@ -2276,6 +2309,7 @@ async fn run_search_internal(
                 limit,
                 rule,
                 request_overrides: None,
+                metadata_only,
             };
             let on_progress: Option<ProgressCallback> = if emit_events {
                 Some(Arc::new(move |src, completed, total| {

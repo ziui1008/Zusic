@@ -390,3 +390,105 @@ fn live_benchmark_default_three_sources() {
     }
     service.shutdown(true);
 }
+
+#[test]
+#[ignore = "live two-stage lazy benchmark for default 3 sources (NetEase + QQ + Kuwo)"]
+fn live_benchmark_lazy_default_three_sources() {
+    use zusic_core::{default_enabled_sources, QualityPreference};
+
+    let three = default_enabled_sources();
+    let cfg = AppConfig {
+        enabled_sources: three.clone(),
+        search_size_per_source: 5,
+        auto_check_env_on_startup: false,
+        ..Default::default()
+    };
+    let service = ZusicAppService::builder().config(cfg).build();
+    let req = SearchRequest {
+        keyword: "晴天".to_string(),
+        sources: three,
+        search_size_per_source: Some(5),
+        metadata_only: true,
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let op_id = service
+        .start_search(req)
+        .expect("start lazy 3-source search");
+    let mut results = Vec::new();
+    let mut done = false;
+    while started.elapsed() < Duration::from_secs(15) {
+        for ev in service.event_bus().drain(128) {
+            let ms = started.elapsed().as_millis();
+            match ev {
+                AppEvent::SearchSourceCompleted {
+                    search_id,
+                    source,
+                    results: sr,
+                    error,
+                    elapsed_ms,
+                    ..
+                } if search_id == op_id => {
+                    println!(
+                        "[LAZY {ms}ms] {source}: count={} source_elapsed_ms={elapsed_ms} err={}",
+                        sr.len(),
+                        error.as_deref().unwrap_or("-")
+                    );
+                }
+                AppEvent::SearchCompleted {
+                    search_id,
+                    results: all,
+                    errors,
+                    ..
+                } if search_id == op_id => {
+                    println!(
+                        "[LAZY {ms}ms] SearchCompleted: total={} errors={}",
+                        all.len(),
+                        errors.len()
+                    );
+                    results = all;
+                    done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(done, "lazy 3-source search did not finish in 15s");
+
+    for src in ["NeteaseMusicClient", "QQMusicClient", "KuwoMusicClient"] {
+        if let Some(song) = results
+            .iter()
+            .find(|s| s.source.as_deref() == Some(src))
+            .cloned()
+        {
+            assert!(
+                song.download_url.is_none(),
+                "{src} lazy song should not pre-resolve URL"
+            );
+            let t0 = Instant::now();
+            match service.resolve_playable_sync(&song, Some(QualityPreference::Standard), None) {
+                Ok(resolved) => {
+                    println!(
+                        "Lazy -> Standard resolve ({src}): {}ms | ext={:?} | size={:?} | lyric={}",
+                        t0.elapsed().as_millis(),
+                        resolved.ext,
+                        resolved.file_size_bytes,
+                        resolved.lyric.is_some()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "Lazy -> Standard resolve ({src}): {}ms | ERR={err}",
+                        t0.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+    }
+    service.shutdown(true);
+}

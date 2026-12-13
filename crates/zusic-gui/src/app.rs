@@ -430,6 +430,7 @@ impl GuiApp {
             sources: sources.clone(),
             search_size_per_source: None,
             search_rules: BTreeMap::new(),
+            metadata_only: true,
         };
         match self.service.start_search(req) {
             Ok(op_id) => {
@@ -505,9 +506,17 @@ impl GuiApp {
         if chosen.is_empty() {
             return Ok(Vec::new());
         }
-        let tasks = self
-            .service
-            .enqueue_downloads(&chosen, &self.search_tab.current_keyword)?;
+        let tasks = if chosen.iter().all(SongInfo::with_valid_download_url) {
+            self.service
+                .enqueue_downloads(&chosen, &self.search_tab.current_keyword)?
+        } else {
+            self.service
+                .start_resolve_and_enqueue_downloads_with_quality(
+                    chosen,
+                    self.search_tab.current_keyword.clone(),
+                    self.quality_preference,
+                )?
+        };
         self.on_tasks_enqueued(&tasks);
         Ok(tasks)
     }

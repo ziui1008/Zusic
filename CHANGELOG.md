@@ -5,6 +5,18 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-13
+
+### Performance
+- **Two-Stage Lazy Search (`zusic-core`, `zusic-sources`, `zusic-app`, `zusic-gui`)**: Added backward-compatible `metadata_only` search mode across all 8 built-in adapters (`NetEase`, `QQ`, `Kuwo`, `Kugou`, `Migu`, `Qianqian`, `Bilibili`, `Ximalaya`) and enabled it for GUI searches (`trigger_search`), returning track metadata, covers, durations, and format hints in a single search request per source while resolving audio stream URLs lazily on preview or download. Live 3-source concurrent search latency drops from `~4.01s` to **`~0.71s`** (Kuwo `215ms`, NetEase `314ms`, QQ `701ms` with zero errors).
+- **Zero-Allocation Table Visibility & Smart Ranking Cache (`zusic-gui`)**: Added `songs_fingerprint` digest caching to `SearchTab::visible_indices` and `PlaylistTab::visible_indices` so 30 FPS playback/spectrum frames skip redundant smart-ranking and sorting work whenever tracks, filters, and sort state are unchanged.
+
+### Added
+- **Complete 8-Source On-Demand `resolve_playable` + `QualityPreference` (`zusic-sources`, `zusic-app`, `zusic-gui`)**: Implemented `SourceAdapter::resolve_playable` and quality-tier selection for the remaining 4 sources — **Migu** (`PQ` priority & no 128→320 rewrite on `Standard`), **Qianqian** (`3000`/`320`/`128`/`64` tier ordering), **Bilibili** (`bvid`→`cid` lookup + DASH bandwidth tier selection), and **Ximalaya** (`MP3_64` priority on `Standard`) — using `merge_resolved_playable`; wired lazy resolution into episode downloads and emitted explicit `DownloadStateChanged(TaskStatus::Failed)` notifications if on-demand download resolution fails without a fallback URL.
+
+### Changed
+- **Dependency & Stub Cleanup (`Cargo.toml`, `zusic-net`, `zusic-gui`)**: Replaced `egui_extras::TableBuilder` in `EpisodePickerDialog` with native `egui::ScrollArea::show_rows` + `fixed_column_cell` and removed `egui_extras`; removed the unused `WreqImpersonateTransport` placeholder stub, `tls-impersonate` feature, and disabled `curl_cffi` checkboxes in Settings while preserving legacy `config.json` deserialization compatibility (`Cargo.lock` reduced by 223 lines).
+
 ## [0.6.1] - 2026-12-13
 
 ### Fixed

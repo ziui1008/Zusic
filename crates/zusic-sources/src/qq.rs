@@ -21,9 +21,9 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, is_meta_checked, json_as_f64, json_as_string, mark_meta_checked,
-    merge_resolved_playable, AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions,
-    SourceAdapter, SourceMetadata,
+    build_metadata_song_info, build_song_info, is_meta_checked, json_as_f64, json_as_string,
+    mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
+    ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
 };
 use crate::crypto_qq::{
     Credential, QQCryptoUtils, ENCRYPTED_SORTED_QUALITIES, HIGH320K_SORTED_QUALITIES,
@@ -1427,6 +1427,7 @@ impl SourceAdapter for QQAdapter {
             .await?;
         let helper = self.helper.clone();
         let use_enc = self.use_encrypted_endpoint;
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -1543,6 +1544,96 @@ impl SourceAdapter for QQAdapter {
                                 }
                             }
                             candidates.push(item);
+                        }
+
+                        if metadata_only {
+                            let mut results = Vec::new();
+                            for item in candidates {
+                                let Some(song_id) = json_as_string(item.get("mid"))
+                                    .or_else(|| json_as_string(item.get("songmid")))
+                                else {
+                                    continue;
+                                };
+                                let song_name = json_as_string(item.get("title"))
+                                    .or_else(|| json_as_string(item.get("name")))
+                                    .or_else(|| json_as_string(item.get("songname")));
+                                let singers = item
+                                    .get("singer")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|s| json_as_string(s.get("name")))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    });
+                                let album = json_as_string(safe_extract_from_dict(
+                                    &item,
+                                    &["album", "title"],
+                                ))
+                                .or_else(|| {
+                                    json_as_string(safe_extract_from_dict(
+                                        &item,
+                                        &["album", "name"],
+                                    ))
+                                })
+                                .or_else(|| json_as_string(item.get("albumname")));
+                                let album_mid = json_as_string(safe_extract_from_dict(
+                                    &item,
+                                    &["album", "mid"],
+                                ))
+                                .or_else(|| json_as_string(item.get("albummid")))
+                                .unwrap_or_default();
+                                let cover_url = if album_mid.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "https://y.gtimg.cn/music/photo_new/T002R800x800M000{album_mid}.jpg"
+                                    ))
+                                };
+                                let dur_s = json_as_f64(item.get("interval")).unwrap_or(0.0) as u64;
+                                let size_flac = json_as_f64(safe_extract_from_dict(
+                                    &item,
+                                    &["file", "size_flac"],
+                                ))
+                                .unwrap_or(0.0);
+                                let size_mp3 = json_as_f64(safe_extract_from_dict(
+                                    &item,
+                                    &["file", "size_320mp3"],
+                                ))
+                                .unwrap_or(0.0)
+                                    + json_as_f64(safe_extract_from_dict(
+                                        &item,
+                                        &["file", "size_128mp3"],
+                                    ))
+                                    .unwrap_or(0.0);
+                                let ext_hint = if size_flac > 0.0 {
+                                    Some("flac")
+                                } else if size_mp3 > 0.0 {
+                                    Some("mp3")
+                                } else {
+                                    Some("m4a")
+                                };
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    song_name.as_deref(),
+                                    singers.as_deref(),
+                                    album.as_deref(),
+                                    ext_hint,
+                                    &song_id,
+                                    dur_s,
+                                    cover_url,
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(results);
                         }
 
                         let concurrency = ctx

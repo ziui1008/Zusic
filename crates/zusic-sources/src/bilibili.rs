@@ -7,12 +7,15 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use zusic_core::{AppError, ErrorCode, RequestOverrides, RequestPhase, SongInfo};
+use zusic_core::{
+    AppError, ErrorCode, QualityPreference, RequestOverrides, RequestPhase, SongInfo,
+};
 use zusic_net::{resp2json, safe_extract_from_dict};
 
 use crate::base::{
-    build_song_info, build_url_with_query, json_as_f64, json_as_string, AdapterContext,
-    BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+    build_metadata_song_info, build_song_info, build_url_with_query, json_as_f64, json_as_string,
+    merge_resolved_playable, AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions,
+    SourceAdapter, SourceMetadata,
 };
 
 fn default_bilibili_headers() -> BTreeMap<String, String> {
@@ -228,6 +231,123 @@ impl BilibiliAdapter {
         None
     }
 
+    fn sort_dash_audios_for_quality(audios: &mut [Value], quality: QualityPreference) {
+        audios.sort_by(|a, b| {
+            let bw_a = json_as_f64(a.get("bandwidth")).unwrap_or(0.0) as u64;
+            let fs_a = json_as_f64(a.get("filesize")).unwrap_or(0.0) as u64;
+            let bw_b = json_as_f64(b.get("bandwidth")).unwrap_or(0.0) as u64;
+            let fs_b = json_as_f64(b.get("filesize")).unwrap_or(0.0) as u64;
+            match quality {
+                QualityPreference::LosslessFirst => (bw_b, fs_b).cmp(&(bw_a, fs_a)),
+                QualityPreference::High320k => {
+                    let a_fits = bw_a <= 360_000;
+                    let b_fits = bw_b <= 360_000;
+                    match (a_fits, b_fits) {
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (true, true) => (bw_b, fs_b).cmp(&(bw_a, fs_a)),
+                        (false, false) => (bw_a, fs_a).cmp(&(bw_b, fs_b)),
+                    }
+                }
+                QualityPreference::Standard => {
+                    let a_fits = bw_a <= 160_000;
+                    let b_fits = bw_b <= 160_000;
+                    match (a_fits, b_fits) {
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (true, true) => (bw_b, fs_b).cmp(&(bw_a, fs_a)),
+                        (false, false) => (bw_a, fs_a).cmp(&(bw_b, fs_b)),
+                    }
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_single_cid_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        song_bvid: &str,
+        cid: &str,
+        display_title: &str,
+        author: Option<&str>,
+        cover_url: Option<String>,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SongInfo>, AppError> {
+        self.helper.check_cancelled(cancel)?;
+        let play_resp = match self
+            .helper
+            .get(
+                ctx,
+                &format!(
+                    "https://api.bilibili.com/x/player/playurl?fnval=16&bvid={song_bvid}&cid={cid}"
+                ),
+                RequestPhase::Parse,
+                None,
+                None,
+                request_overrides,
+                cancel,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(_) => return Ok(None),
+        };
+
+        let download_result = resp2json(&play_resp.bytes().await?);
+        if !download_result.is_object() || download_result.as_object().is_none_or(|m| m.is_empty())
+        {
+            return Ok(None);
+        }
+
+        let mut audios = Self::extract_dash_audios(&download_result);
+        if audios.is_empty() {
+            return Ok(None);
+        }
+        Self::sort_dash_audios_for_quality(&mut audios, quality);
+
+        let Some(dl_url) = audios.iter().find_map(Self::pick_audio_url) else {
+            return Ok(None);
+        };
+
+        let mut probe = self
+            .helper
+            .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
+            .await?;
+        if matches!(probe.ext.as_str(), "m4s" | "mp4") {
+            probe.ext = "m4a".to_string();
+        }
+
+        let duration_s = json_as_f64(safe_extract_from_dict(
+            &download_result,
+            &["data", "dash", "duration"],
+        ))
+        .unwrap_or(0.0) as u64;
+
+        let eps_info = build_song_info(
+            &self.metadata.source_id,
+            json!({"search": search_result, "download": download_result, "lyric": {}}),
+            Some(display_title),
+            author,
+            Some(song_bvid),
+            probe,
+            cid,
+            duration_s,
+            None,
+            cover_url,
+            None,
+        );
+        if BaseAdapterHelper::is_valid_song(&eps_info) {
+            Ok(Some(eps_info))
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn parse_with_official_api(
         &self,
         ctx: &AdapterContext,
@@ -424,6 +544,7 @@ impl SourceAdapter for BilibiliAdapter {
         let (total_limit, page_size) = self.helper.effective_search_limits(ctx, opts.limit);
         let urls = self.construct_search_urls(keyword.trim(), &opts.rule, total_limit, page_size);
         let helper = self.helper.clone();
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -455,6 +576,58 @@ impl SourceAdapter for BilibiliAdapter {
                                 .and_then(|v| v.as_array())
                                 .map(|arr| arr.iter().filter(|v| v.is_object()).cloned().collect())
                                 .unwrap_or_default();
+
+                        if metadata_only {
+                            let mut results = Vec::new();
+                            let mut seen_ids = HashSet::new();
+                            for item in videos {
+                                let Some(bvid) = json_as_string(item.get("bvid")) else {
+                                    continue;
+                                };
+                                if !seen_ids.insert(bvid.clone()) {
+                                    continue;
+                                }
+                                let raw_title =
+                                    json_as_string(item.get("title")).unwrap_or_default();
+                                let stripped_title = raw_title
+                                    .replace("<em class=\"keyword\">", "")
+                                    .replace("<em>", "")
+                                    .replace("</em>", "");
+                                let clean_title =
+                                    html_escape::decode_html_entities(&stripped_title).into_owned();
+                                let author = json_as_string(item.get("author"));
+                                let cover_url = json_as_string(item.get("pic")).map(|c| {
+                                    if c.starts_with("http") {
+                                        c
+                                    } else {
+                                        format!("https:{c}")
+                                    }
+                                });
+                                let dur_s = json_as_string(item.get("duration"))
+                                    .map(|s| crate::third_party::parse_duration_text_to_seconds(&s))
+                                    .unwrap_or(0);
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    Some(&clean_title),
+                                    author.as_deref(),
+                                    Some(&bvid),
+                                    Some("m4a"),
+                                    &bvid,
+                                    dur_s,
+                                    cover_url,
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(results);
+                        }
 
                         let ctx_c = ctx.clone();
                         let ro_c = req_ov.clone();
@@ -510,5 +683,128 @@ impl SourceAdapter for BilibiliAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let search_meta = song
+            .raw_data
+            .get("search")
+            .or_else(|| song.raw_data.get("search_result"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let bvid = json_as_string(search_meta.get("bvid"))
+            .or_else(|| {
+                song.album
+                    .as_deref()
+                    .filter(|a| a.starts_with("BV") || a.starts_with("bv"))
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                song.identifier
+                    .as_deref()
+                    .filter(|i| i.starts_with("BV") || i.starts_with("bv"))
+                    .map(str::to_string)
+            });
+        let Some(song_bvid) = bvid else {
+            if song.with_valid_download_url() {
+                return Ok(song.clone());
+            }
+            return Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "Bilibili track is missing bvid for playable resolution.",
+                Some(&self.metadata.source_id),
+            ));
+        };
+
+        let mut cid = song
+            .identifier
+            .as_deref()
+            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+            .map(str::to_string);
+        let mut display_title = song.song_name.clone().unwrap_or_else(|| song_bvid.clone());
+
+        if cid.is_none() {
+            let view_resp = self
+                .helper
+                .get(
+                    ctx,
+                    &format!("https://api.bilibili.com/x/web-interface/view?bvid={song_bvid}"),
+                    RequestPhase::Parse,
+                    None,
+                    None,
+                    request_overrides,
+                    &cancel,
+                )
+                .await?;
+            let view_json = resp2json(&view_resp.bytes().await?);
+            if let Some(first_page) = safe_extract_from_dict(&view_json, &["data", "pages"])
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+            {
+                cid = json_as_string(first_page.get("cid"));
+                if let Some(root_title) =
+                    json_as_string(safe_extract_from_dict(&view_json, &["data", "title"]))
+                {
+                    if display_title.is_empty() || display_title == song_bvid {
+                        display_title = root_title;
+                    }
+                }
+            }
+        }
+
+        let Some(cid) = cid else {
+            return Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                format!("Failed to resolve Bilibili cid for `{song_bvid}`."),
+                Some(&self.metadata.source_id),
+            ));
+        };
+
+        let author = song
+            .singers
+            .clone()
+            .or_else(|| json_as_string(search_meta.get("author")));
+        let cover_url = song.cover_url.clone().or_else(|| {
+            json_as_string(search_meta.get("pic")).map(|c| {
+                if c.starts_with("http") {
+                    c
+                } else {
+                    format!("https:{c}")
+                }
+            })
+        });
+
+        match self
+            .resolve_single_cid_for_quality(
+                ctx,
+                &song_bvid,
+                &cid,
+                &display_title,
+                author.as_deref(),
+                cover_url,
+                &search_meta,
+                quality,
+                request_overrides,
+                &cancel,
+            )
+            .await?
+        {
+            Some(resolved) => Ok(merge_resolved_playable(song, resolved)),
+            None => Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                format!("Failed to resolve playable Bilibili audio stream for `{song_bvid}`."),
+                Some(&self.metadata.source_id),
+            )),
+        }
     }
 }

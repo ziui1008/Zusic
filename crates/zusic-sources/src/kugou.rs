@@ -23,9 +23,10 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, build_url_with_query, encode_form_pairs, is_meta_checked, json_as_f64,
-    json_as_string, mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
-    ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata, BOOTSTRAP_CACHE_TTL,
+    build_metadata_song_info, build_song_info, build_url_with_query, encode_form_pairs,
+    is_meta_checked, json_as_f64, json_as_string, mark_meta_checked, merge_resolved_playable,
+    AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter,
+    SourceMetadata, BOOTSTRAP_CACHE_TTL,
 };
 use crate::crypto_kugou::{
     KugouCryptoUtils, HIGH320K_QUALITIES, MUSIC_QUALITIES, STANDARD_QUALITIES,
@@ -1509,6 +1510,7 @@ impl SourceAdapter for KugouAdapter {
         let (total_limit, page_size) = self.helper.effective_search_limits(ctx, opts.limit);
         let urls = self.construct_search_urls(keyword.trim(), &opts.rule, total_limit, page_size);
         let helper = self.helper.clone();
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -1554,6 +1556,43 @@ impl SourceAdapter for KugouAdapter {
                                 }
                             }
                             candidates.push(item);
+                        }
+
+                        if metadata_only {
+                            let mut results = Vec::new();
+                            for item in candidates {
+                                let Some(file_hash) = json_as_string(item.get("FileHash"))
+                                    .or_else(|| json_as_string(item.get("hash")))
+                                else {
+                                    continue;
+                                };
+                                let (song_name, singers, album, cover_url) =
+                                    KugouAdapter::extract_song_fields(&item);
+                                let dur_s = KugouAdapter::extract_duration_seconds(&item);
+                                let has_flac = json_as_string(item.get("SQFileHash"))
+                                    .is_some_and(|h| !h.trim().is_empty());
+                                let ext_hint = if has_flac { Some("flac") } else { Some("mp3") };
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    song_name.as_deref(),
+                                    singers.as_deref(),
+                                    album.as_deref(),
+                                    ext_hint,
+                                    &file_hash,
+                                    dur_s,
+                                    cover_url,
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(results);
                         }
 
                         let concurrency = ctx

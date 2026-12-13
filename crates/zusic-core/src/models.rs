@@ -847,6 +847,9 @@ pub struct SearchRequest {
     pub sources: Vec<String>,
     pub search_size_per_source: Option<usize>,
     pub search_rules: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// When `true`, source adapters return search metadata immediately without per-track
+    /// audio URL resolution/probing; playable URLs are resolved lazily on play or download.
+    pub metadata_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

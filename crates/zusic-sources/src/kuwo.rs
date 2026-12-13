@@ -21,8 +21,8 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, build_url_with_query, is_meta_checked, json_as_f64, json_as_string,
-    mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
+    build_metadata_song_info, build_song_info, build_url_with_query, is_meta_checked, json_as_f64,
+    json_as_string, mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
     ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
 };
 use crate::crypto_kuwo::KuwoCryptoUtils;
@@ -1034,6 +1034,7 @@ impl SourceAdapter for KuwoAdapter {
         let (total_limit, page_size) = self.helper.effective_search_limits(ctx, opts.limit);
         let urls = self.construct_search_urls(keyword.trim(), &opts.rule, total_limit, page_size);
         let helper = self.helper.clone();
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -1077,6 +1078,68 @@ impl SourceAdapter for KuwoAdapter {
                                 continue;
                             }
                             candidates.push(item);
+                        }
+
+                        if metadata_only {
+                            let mut results = Vec::new();
+                            for item in candidates {
+                                let song_id = KuwoAdapter::extract_song_id(&item);
+                                if song_id.is_empty() {
+                                    continue;
+                                }
+                                let song_name = json_as_string(item.get("SONGNAME"))
+                                    .or_else(|| json_as_string(item.get("name")))
+                                    .or_else(|| json_as_string(item.get("songName")));
+                                let singers = json_as_string(item.get("ARTIST"))
+                                    .or_else(|| json_as_string(item.get("artist")));
+                                let album = json_as_string(item.get("ALBUM"))
+                                    .or_else(|| json_as_string(item.get("album")));
+                                let cover_url = json_as_string(item.get("hts_MVPIC"))
+                                    .or_else(|| json_as_string(item.get("albumpic")))
+                                    .or_else(|| json_as_string(item.get("pic")))
+                                    .or_else(|| {
+                                        json_as_string(item.get("web_albumpic_short")).map(|s| {
+                                            if s.starts_with("http") {
+                                                s
+                                            } else {
+                                                format!(
+                                                    "https://img2.kuwo.cn/star/albumcover/{}",
+                                                    s.trim_start_matches('/')
+                                                )
+                                            }
+                                        })
+                                    });
+                                let dur_s = json_as_f64(item.get("DURATION"))
+                                    .or_else(|| json_as_f64(item.get("duration")))
+                                    .unwrap_or(0.0)
+                                    as u64;
+                                let has_flac = json_as_string(item.get("haslossless")).as_deref()
+                                    == Some("1")
+                                    || json_as_string(item.get("N_MINFO"))
+                                        .or_else(|| json_as_string(item.get("MINFO")))
+                                        .is_some_and(|m| m.to_ascii_lowercase().contains("flac"));
+                                let ext_hint = if has_flac { Some("flac") } else { Some("mp3") };
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    song_name.as_deref(),
+                                    singers.as_deref(),
+                                    album.as_deref(),
+                                    ext_hint,
+                                    &song_id,
+                                    dur_s,
+                                    cover_url,
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(results);
                         }
 
                         let concurrency = ctx

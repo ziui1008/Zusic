@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, SongInfo,
+    AppError, AudioProbeResult, ErrorCode, PlaylistResult, QualityPreference, RequestOverrides,
+    RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
@@ -17,8 +18,9 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, build_url_with_query, json_as_f64, json_as_string, AdapterContext,
-    BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+    build_metadata_song_info, build_song_info, build_url_with_query, json_as_f64, json_as_string,
+    merge_resolved_playable, AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions,
+    SourceAdapter, SourceMetadata,
 };
 
 const NON_PLAYLIST_SEGMENTS: &[&str] = &["song", "album", "artist", "mv", "musiclibrary"];
@@ -187,6 +189,24 @@ impl MiguAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
+        self.parse_with_official_api_for_quality(
+            ctx,
+            search_result,
+            ctx.config.quality_preference,
+            request_overrides,
+            cancel,
+        )
+        .await
+    }
+
+    async fn parse_with_official_api_for_quality(
+        &self,
+        ctx: &AdapterContext,
+        search_result: &Value,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
         let empty = SongInfo {
             source: Some(self.metadata.source_id.clone()),
@@ -213,7 +233,40 @@ impl MiguAdapter {
                 formats.extend(arr.iter().cloned());
             }
         }
-        formats.sort_by_key(|f| std::cmp::Reverse(Self::safe_obtain_file_size(f)));
+        if formats.is_empty() {
+            formats.push(json!({"formatType": "PQ", "resourceType": "2"}));
+        }
+        match quality {
+            QualityPreference::LosslessFirst => {
+                formats.sort_by_key(|f| std::cmp::Reverse(Self::safe_obtain_file_size(f)));
+            }
+            QualityPreference::High320k => {
+                formats.sort_by_key(|f| {
+                    let ft = json_as_string(f.get("formatType")).unwrap_or_default();
+                    let tier = match ft.as_str() {
+                        "HQ" => 0u8,
+                        "PQ" => 1,
+                        "LQ" => 2,
+                        "SQ" | "ZQ" => 3,
+                        _ => 4,
+                    };
+                    (tier, std::cmp::Reverse(Self::safe_obtain_file_size(f)))
+                });
+            }
+            QualityPreference::Standard => {
+                formats.sort_by_key(|f| {
+                    let ft = json_as_string(f.get("formatType")).unwrap_or_default();
+                    let tier = match ft.as_str() {
+                        "PQ" => 0u8,
+                        "LQ" => 1,
+                        "HQ" => 2,
+                        "SQ" | "ZQ" => 3,
+                        _ => 4,
+                    };
+                    (tier, Self::safe_obtain_file_size(f))
+                });
+            }
+        }
 
         let mut song_info = empty;
         for fmt_item in formats {
@@ -276,7 +329,11 @@ impl MiguAdapter {
                             "https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do?channel=mx&copyrightId={copyright_id}&contentId={content_id}&toneFlag={format_type}&resourceType={resource_type}&userId=15548614588710179085069&netType=00"
                         )
                     });
-            let dl_url = raw_dl_url.replace("/MP3_128_16_Stero/", "/MP3_320_16_Stero/");
+            let dl_url = if quality == QualityPreference::Standard {
+                raw_dl_url.clone()
+            } else {
+                raw_dl_url.replace("/MP3_128_16_Stero/", "/MP3_320_16_Stero/")
+            };
             if !dl_url.starts_with("http") {
                 continue;
             }
@@ -535,6 +592,7 @@ impl SourceAdapter for MiguAdapter {
         let (total_limit, page_size) = self.helper.effective_search_limits(ctx, opts.limit);
         let urls = self.construct_search_urls(keyword.trim(), &opts.rule, total_limit, page_size);
         let helper = self.helper.clone();
+        let metadata_only = opts.metadata_only;
 
         self.helper
             .run_paginated_search_with_progress(
@@ -579,6 +637,91 @@ impl SourceAdapter for MiguAdapter {
                                 }
                             }
                             candidates.push(item);
+                        }
+
+                        if metadata_only {
+                            let mut results = Vec::new();
+                            for item in candidates {
+                                let Some(content_id) = json_as_string(item.get("contentId")) else {
+                                    continue;
+                                };
+                                let song_name = json_as_string(item.get("name"))
+                                    .or_else(|| json_as_string(item.get("songName")));
+                                let singers = item
+                                    .get("singers")
+                                    .or_else(|| item.get("singerList"))
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|s| json_as_string(s.get("name")))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                    .unwrap_or_default();
+                                let album =
+                                    json_as_string(item.get("album")).unwrap_or_else(|| {
+                                        item.get("albums")
+                                            .and_then(|v| v.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|a| json_as_string(a.get("name")))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            })
+                                            .unwrap_or_default()
+                                    });
+                                let mut cover_url = item
+                                    .get("imgItems")
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|arr| arr.last())
+                                    .and_then(|img| json_as_string(img.get("img")))
+                                    .or_else(|| {
+                                        ["img3", "img2", "img1"]
+                                            .iter()
+                                            .find_map(|k| json_as_string(item.get(*k)))
+                                    });
+                                if let Some(ref c) = cover_url {
+                                    if !c.starts_with("http") {
+                                        if let Ok(joined) = Url::parse("https://d.musicapp.migu.cn")
+                                            .and_then(|b| b.join(c))
+                                        {
+                                            cover_url = Some(joined.to_string());
+                                        }
+                                    }
+                                }
+                                let has_flac = ["rateFormats", "newRateFormats", "audioFormats"]
+                                    .iter()
+                                    .filter_map(|k| item.get(*k).and_then(|v| v.as_array()))
+                                    .flatten()
+                                    .any(|f| {
+                                        matches!(
+                                            json_as_string(f.get("formatType")).as_deref(),
+                                            Some("SQ" | "ZQ")
+                                        )
+                                    });
+                                let ext_hint = if has_flac { Some("flac") } else { Some("mp3") };
+                                let dur_s = json_as_f64(item.get("duration")).unwrap_or(0.0) as u64;
+                                let song = build_metadata_song_info(
+                                    &helper.source_id,
+                                    json!({"search": item, "download": {}, "lyric": {}}),
+                                    song_name.as_deref(),
+                                    Some(&singers),
+                                    Some(&album),
+                                    ext_hint,
+                                    &content_id,
+                                    dur_s,
+                                    cover_url,
+                                );
+                                if BaseAdapterHelper::is_valid_metadata_song(&song) {
+                                    results.push(song);
+                                    if ctx.config.strict_limit_search_size_per_page
+                                        && results.len() >= page_size
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(results);
                         }
 
                         let concurrency = ctx
@@ -771,5 +914,63 @@ impl SourceAdapter for MiguAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let mut meta = song
+            .raw_data
+            .get("search")
+            .or_else(|| song.raw_data.get("search_result"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = meta.as_object_mut() {
+            if !obj.contains_key("contentId") {
+                if let Some(ref ident) = song.identifier {
+                    obj.insert("contentId".to_string(), json!(ident));
+                }
+            }
+            if !obj.contains_key("name") && !obj.contains_key("songName") {
+                if let Some(ref name) = song.song_name {
+                    obj.insert("name".to_string(), json!(name));
+                }
+            }
+        }
+        if json_as_string(meta.get("contentId")).is_none()
+            || json_as_string(meta.get("copyrightId")).is_none()
+        {
+            if song.with_valid_download_url() {
+                return Ok(song.clone());
+            }
+            return Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "Migu track is missing contentId/copyrightId for playable resolution.",
+                Some(&self.metadata.source_id),
+            ));
+        }
+
+        let resolved = self
+            .parse_with_official_api_for_quality(ctx, &meta, quality, request_overrides, &cancel)
+            .await?;
+        if resolved.with_valid_download_url() {
+            Ok(merge_resolved_playable(song, resolved))
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                format!(
+                    "Failed to resolve playable audio URL for Migu track `{}`.",
+                    song.identifier.as_deref().unwrap_or("")
+                ),
+                Some(&self.metadata.source_id),
+            ))
+        }
     }
 }

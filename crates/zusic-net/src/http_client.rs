@@ -80,8 +80,6 @@ const MAX_BOOTSTRAP_CACHE_ENTRIES: usize = 128;
 pub struct HttpClient {
     config: RwLock<AppConfig>,
     transport: Arc<dyn HttpTransport>,
-    #[cfg(feature = "tls-impersonate")]
-    impersonate_transport: Option<Arc<dyn HttpTransport>>,
     cookie_jars: Mutex<CookieJarMap>,
     bootstrap_cache: Mutex<BootstrapCacheMap>,
     warned_missing_impersonate: AtomicBool,
@@ -93,8 +91,6 @@ impl HttpClient {
         Self {
             config: RwLock::new(config),
             transport: Arc::new(ReqwestTransport::new()),
-            #[cfg(feature = "tls-impersonate")]
-            impersonate_transport: Some(Arc::new(crate::transport::WreqImpersonateTransport)),
             cookie_jars: Mutex::new(HashMap::new()),
             bootstrap_cache: Mutex::new(HashMap::new()),
             warned_missing_impersonate: AtomicBool::new(false),
@@ -106,8 +102,6 @@ impl HttpClient {
         Self {
             config: RwLock::new(config),
             transport,
-            #[cfg(feature = "tls-impersonate")]
-            impersonate_transport: None,
             cookie_jars: Mutex::new(HashMap::new()),
             bootstrap_cache: Mutex::new(HashMap::new()),
             warned_missing_impersonate: AtomicBool::new(false),
@@ -220,25 +214,16 @@ impl HttpClient {
         explicit: Option<bool>,
     ) -> bool {
         let requested = explicit.unwrap_or_else(|| cfg.enable_tls_impersonate(phase));
-        if !requested {
-            return false;
-        }
-        #[cfg(feature = "tls-impersonate")]
-        {
-            self.impersonate_transport.is_some()
-        }
-        #[cfg(not(feature = "tls-impersonate"))]
-        {
-            if !self
+        if requested
+            && !self
                 .warned_missing_impersonate
                 .swap(true, Ordering::Relaxed)
-            {
-                tracing::warn!(
-                    "TLS impersonation (curl_cffi/wreq) requested in config, but zusic-net was compiled without `tls-impersonate`; falling back gracefully to ReqwestTransport."
-                );
-            }
-            false
+        {
+            tracing::warn!(
+                "Legacy TLS impersonation flag enabled in config; using pure-Rust ReqwestTransport (rustls + ring)."
+            );
         }
+        false
     }
 
     pub fn build_request_options(&self, opts: &HttpRequestOptions) -> ResolvedRequestOptions {
@@ -353,14 +338,7 @@ impl HttpClient {
         (base + jitter).min(1500)
     }
 
-    fn select_transport(&self, use_impersonate: bool) -> Arc<dyn HttpTransport> {
-        #[cfg(feature = "tls-impersonate")]
-        if use_impersonate {
-            if let Some(ref t) = self.impersonate_transport {
-                return Arc::clone(t);
-            }
-        }
-        let _ = use_impersonate;
+    fn select_transport(&self, _use_impersonate: bool) -> Arc<dyn HttpTransport> {
         Arc::clone(&self.transport)
     }
 
@@ -442,16 +420,7 @@ impl HttpClient {
                 stream: opts.stream,
             };
 
-            #[allow(unused_mut)]
-            let mut res = transport.send(req.clone(), cancel.clone()).await;
-            #[cfg(feature = "tls-impersonate")]
-            if use_imp {
-                if let Err(ref err) = res {
-                    if err.message.contains("requires wreq runtime configuration") {
-                        res = self.transport.send(req.clone(), cancel.clone()).await;
-                    }
-                }
-            }
+            let res = transport.send(req.clone(), cancel.clone()).await;
 
             let mut retry_after: Option<String> = None;
             let mut non_retryable = false;

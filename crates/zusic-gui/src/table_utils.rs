@@ -1,12 +1,39 @@
 //! Reusable track table sorting, live keyword filtering, clipboard helpers, and playlist URL detection.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use zusic_app::ZusicAppService;
 use zusic_core::SongInfo;
 
 use crate::theme::source_display_name_zh;
+
+/// Compute a fast zero-allocation digest of track metadata relevant to filtering and ranking.
+/// Used by table caches to skip re-scoring/re-sorting on 30 FPS playback frames when nothing changed.
+pub fn songs_fingerprint(songs: &[SongInfo]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    songs.len().hash(&mut hasher);
+    for song in songs {
+        song.source.hash(&mut hasher);
+        song.identifier.hash(&mut hasher);
+        song.song_name.hash(&mut hasher);
+        song.singers.hash(&mut hasher);
+        song.album.hash(&mut hasher);
+        song.duration_s.hash(&mut hasher);
+        song.duration.hash(&mut hasher);
+        song.ext.hash(&mut hasher);
+        song.file_size_bytes.hash(&mut hasher);
+        song.with_valid_download_url().hash(&mut hasher);
+        song.cover_url.is_some().hash(&mut hasher);
+        song.lyric.is_some().hash(&mut hasher);
+        extract_native_popularity_score(song)
+            .to_bits()
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrackSortColumn {
@@ -553,7 +580,12 @@ fn smart_rank_score_with_context(
     }
 
     // 4. Playability, full duration & audio/metadata completeness
-    if song.with_valid_download_url() {
+    let is_resolvable_metadata = song.source.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && song
+            .identifier
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if song.with_valid_download_url() || is_resolvable_metadata {
         score += 14.0;
     } else {
         score -= 18.0;

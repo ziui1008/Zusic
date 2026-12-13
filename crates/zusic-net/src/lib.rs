@@ -27,9 +27,6 @@ pub use transport::{
     TransportResponse,
 };
 
-#[cfg(feature = "tls-impersonate")]
-pub use transport::WreqImpersonateTransport;
-
 pub fn crate_name() -> &'static str {
     "zusic-net"
 }

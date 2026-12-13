@@ -1,4 +1,4 @@
-//! Pluggable async HTTP transport abstraction (`ReqwestTransport`, optional `WreqImpersonateTransport`, `MockTransport`).
+//! Pluggable async HTTP transport abstraction (`ReqwestTransport`, `MockTransport`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -475,24 +475,6 @@ impl HttpTransport for ReqwestTransport {
             set_cookies,
             body: ResponseBody::Reqwest(resp),
         })
-    }
-}
-
-#[cfg(feature = "tls-impersonate")]
-pub struct WreqImpersonateTransport;
-
-#[cfg(feature = "tls-impersonate")]
-#[async_trait]
-impl HttpTransport for WreqImpersonateTransport {
-    async fn send(
-        &self,
-        _req: TransportRequest,
-        _cancel: CancellationToken,
-    ) -> Result<TransportResponse, AppError> {
-        Err(AppError::new(
-            ErrorCode::NetworkError,
-            "WreqImpersonateTransport requires wreq runtime configuration",
-        ))
     }
 }
 

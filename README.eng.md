@@ -43,7 +43,7 @@ A lightweight, pure native Windows desktop multi-source music search and downloa
 - **Full-Flow Async Progress Bars**: Live progress bars and status badges across multi-source search, playlist/episode loading, downloads (including HLS segment tracking), and startup FFmpeg environment check/install.
 - **Startup Dependency Auto-Setup**: Checks runtime paths and `ffmpeg.exe` availability at startup; automatically downloads, extracts (pure Rust `zip`), and verifies `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin` when missing, with status bar indicator and Settings toggles.
 - **Concurrent Download & Tagging Pipeline**: Async `DownloadManager` with dynamic concurrency (`Semaphore`), atomic `.part` write/rename, HLS `.m3u8` segment downloader, audio format probing, `.lrc` lyrics cleaning & sidecar export, and metadata/cover tagging via `lofty` (plus pure-Rust ASF fallback for WMA and `.bak` rollback).
-- **Trait-Isolated Transport Layer**: Uses pure-Rust `reqwest` (`rustls-tls` + `ring`) behind the `HttpTransport` trait by default, with optional `wreq` TLS impersonation isolated behind the `tls-impersonate` Cargo feature.
+- **Trait-Isolated Transport Layer**: Uses pure-Rust `reqwest` (`rustls-tls` + `ring`) behind the `HttpTransport` trait with zero OpenSSL dependency and deterministic `MockTransport` test isolation.
 - **Extensible Registry**: Built-in adapters can be extended or replaced cleanly via `SourceRegistry` and `SourceAdapterFactory`.
 - **CLI Support**: Supports `--help`, `--config <PATH>`, `--log-dir <PATH>`, and `--withdraw` for custom runtime paths and automated smoke checks.
 
@@ -54,7 +54,7 @@ Zusic is organized as a 6-crate Cargo workspace under `crates/`:
 | Crate | Responsibility |
 | :--- | :--- |
 | `zusic-core` | Core domain models (`AppConfig`, `SongInfo`), 4-layer config override merge, `EventBus`, `ErrorCode` / `AppError`, and structured ring-buffer logging |
-| `zusic-net` | `HttpTransport` trait, `ReqwestTransport` (`rustls`), optional `tls-impersonate` feature, cookies, host routing, LRC/text normalization, and audio probing |
+| `zusic-net` | `HttpTransport` trait, pure-Rust `ReqwestTransport` (`rustls` + `ring`), cookie/host isolation, LRC/text normalization, and audio probing |
 | `zusic-sources` | Platform crypto modules, 8 built-in source adapters, playlist/episode parsers, third-party endpoint parsers, and `SourceRegistry` |
 | `zusic-download` | Async `DownloadManager`, `HlsDownloader`, `CREATE_NO_WINDOW` `ffmpeg` integration with graceful fallback, and `TagWriter` (`lofty` + ASF fallback) |
 | `zusic-app` | Headless `ZusicAppService` facade bridging UI requests, source queries, cover fetching, and download orchestration |

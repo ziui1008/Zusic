@@ -2314,3 +2314,68 @@ fn test_smart_ranking_match_popularity_original_and_cross_source() {
         "`(原唱 周杰伦)` and `(女声版)` covers must be downranked below original tracks"
     );
 }
+
+#[test]
+fn test_visible_indices_cache_and_native_episode_picker_render() {
+    use crate::dialogs::EpisodePickerDialog;
+    use crate::playlist_tab::PlaylistTab;
+    use crate::search_tab::SearchTab;
+    use crate::table_utils::{SortOrder, TableSortState, TrackSortColumn};
+
+    let mut search = SearchTab::new();
+    let mut s1 = make_song("NeteaseMusicClient", "晴天", "id1", "");
+    s1.download_url = None;
+    s1.singers = Some("周杰伦".to_string());
+    s1.album = Some("叶惠美".to_string());
+    s1.duration_s = Some(269);
+    s1.ext = Some("flac".to_string());
+
+    let mut s2 = make_song("KuwoMusicClient", "晴天 (翻唱版)", "id2", "");
+    s2.download_url = None;
+    s2.singers = Some("翻唱".to_string());
+    s2.duration_s = Some(260);
+    s2.ext = Some("mp3".to_string());
+
+    search.set_results(vec![s2.clone(), s1.clone()], "晴天".to_string());
+    let first = search.visible_indices();
+    let cached = search.visible_indices();
+    assert_eq!(first, vec![1, 0], "metadata-only original should rank #1");
+    assert_eq!(cached, first);
+
+    search.source_filter = Some("KuwoMusicClient".to_string());
+    assert_eq!(search.visible_indices(), vec![0]);
+
+    search.source_filter = None;
+    search.filter_text = "叶惠美".to_string();
+    assert_eq!(search.visible_indices(), vec![1]);
+
+    search.filter_text.clear();
+    search.sort = TableSortState {
+        column: TrackSortColumn::Title,
+        order: SortOrder::Asc,
+    };
+    assert_eq!(search.visible_indices(), vec![1, 0]);
+    search.sort.order = SortOrder::Desc;
+    assert_eq!(search.visible_indices(), vec![0, 1]);
+
+    let mut pl = PlaylistTab::new();
+    pl.set_tracks(vec![s2.clone(), s1.clone()]);
+    assert_eq!(pl.visible_indices(), vec![0, 1]);
+    pl.filter_text = "周杰伦".to_string();
+    assert_eq!(pl.visible_indices(), vec![1]);
+
+    // Verify native ScrollArea EpisodePickerDialog renders cleanly without egui_extras
+    let parent = SongInfo {
+        source: Some("XimalayaMusicClient".to_string()),
+        song_name: Some("Native Picker Album".to_string()),
+        singers: Some("Host".to_string()),
+        episodes: Some(vec![s1, s2]),
+        ..Default::default()
+    };
+    let mut picker = EpisodePickerDialog::new(parent);
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = picker.show(ctx);
+    });
+    assert_eq!(picker.selected_count(), 2);
+}

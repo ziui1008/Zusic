@@ -1,5 +1,6 @@
 //! Playlist Parser tab for URL resolution, track inspection, and batch downloading.
 
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 
 use egui::{vec2, Color32, CornerRadius, RichText, Sense};
@@ -14,7 +15,7 @@ use crate::player_bar::PlayerBar;
 use crate::search_tab::{paint_modern_checkbox, source_display_name};
 use crate::table_utils::{
     clean_album_display, compute_visible_track_indices, fixed_column_cell, format_song_copy_text,
-    TableSortState, TrackSortColumn,
+    songs_fingerprint, TableSortState, TrackSortColumn,
 };
 use crate::theme::{
     active_theme, glass_elevated_frame, micro_badge, section_card_frame, source_short_name_zh,
@@ -49,6 +50,15 @@ pub enum PlaylistTabAction {
     Status(String),
 }
 
+#[derive(Debug, Default)]
+struct PlaylistVisibleCache {
+    tracks_fp: u64,
+    filter_text: String,
+    sort: TableSortState,
+    indices: Vec<usize>,
+    initialized: bool,
+}
+
 pub struct PlaylistTab {
     pub url_input: String,
     pub active_request_id: Option<String>,
@@ -66,6 +76,7 @@ pub struct PlaylistTab {
     pub filter_text: String,
     pub sort: TableSortState,
     superseded_request_ids: VecDeque<String>,
+    visible_cache: RefCell<PlaylistVisibleCache>,
 }
 
 impl Default for PlaylistTab {
@@ -93,6 +104,7 @@ impl PlaylistTab {
             filter_text: String::new(),
             sort: TableSortState::default(),
             superseded_request_ids: VecDeque::new(),
+            visible_cache: RefCell::new(PlaylistVisibleCache::default()),
         }
     }
 
@@ -302,7 +314,25 @@ impl PlaylistTab {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
-        compute_visible_track_indices(&self.tracks, &self.filter_text, self.sort)
+        let tracks_fp = songs_fingerprint(&self.tracks);
+        {
+            let cache = self.visible_cache.borrow();
+            if cache.initialized
+                && cache.tracks_fp == tracks_fp
+                && cache.filter_text == self.filter_text
+                && cache.sort == self.sort
+            {
+                return cache.indices.clone();
+            }
+        }
+        let computed = compute_visible_track_indices(&self.tracks, &self.filter_text, self.sort);
+        let mut cache = self.visible_cache.borrow_mut();
+        cache.tracks_fp = tracks_fp;
+        cache.filter_text.clone_from(&self.filter_text);
+        cache.sort = self.sort;
+        cache.indices = computed.clone();
+        cache.initialized = true;
+        computed
     }
 
     pub fn visible_songs(&self) -> Vec<SongInfo> {

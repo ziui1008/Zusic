@@ -138,6 +138,8 @@ pub struct SearchOptions {
     pub limit: Option<usize>,
     pub rule: BTreeMap<String, serde_json::Value>,
     pub request_overrides: Option<RequestOverrides>,
+    /// When `true`, skip per-track playable URL resolution during search (two-stage lazy search).
+    pub metadata_only: bool,
 }
 
 #[derive(Clone)]
@@ -744,6 +746,21 @@ impl BaseAdapterHelper {
         is_valid_audio_ext(song.ext.as_deref())
     }
 
+    /// Validity predicate for two-stage lazy search results that carry metadata and an adapter
+    /// identifier without having resolved a playable audio URL yet.
+    pub fn is_valid_metadata_song(song: &SongInfo) -> bool {
+        let has_source = song.source.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_name = song
+            .song_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s != "NULL");
+        let has_ident = song
+            .identifier
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        has_source && has_name && (has_ident || song.with_valid_download_url())
+    }
+
     pub async fn resolve_items_concurrently<T, R, F, Fut>(
         &self,
         items: Vec<T>,
@@ -1141,7 +1158,14 @@ impl BaseAdapterHelper {
         }
 
         let deduped = Self::remove_duplicates(ordered);
-        let mut valid: Vec<SongInfo> = deduped.into_iter().filter(Self::is_valid_song).collect();
+        let mut valid: Vec<SongInfo> = if opts.metadata_only {
+            deduped
+                .into_iter()
+                .filter(Self::is_valid_metadata_song)
+                .collect()
+        } else {
+            deduped.into_iter().filter(Self::is_valid_song).collect()
+        };
         if ctx.config.strict_limit_search_size_per_page && total_limit > 0 {
             valid.truncate(total_limit);
         }
@@ -1326,6 +1350,66 @@ where
         format!("{base}&{qs}")
     } else {
         format!("{base}?{qs}")
+    }
+}
+
+/// Helper to construct a metadata-only `SongInfo` during two-stage lazy search
+/// without probing or fetching an audio stream URL yet.
+#[allow(clippy::too_many_arguments)]
+pub fn build_metadata_song_info(
+    source_id: &str,
+    raw_data: serde_json::Value,
+    song_name: Option<&str>,
+    singers: Option<&str>,
+    album: Option<&str>,
+    ext_hint: Option<&str>,
+    identifier: &str,
+    duration_s: u64,
+    cover_url: Option<String>,
+) -> SongInfo {
+    let ext = ext_hint.and_then(|e| {
+        if e.eq_ignore_ascii_case("NULL") || e.trim().is_empty() {
+            None
+        } else {
+            zusic_core::normalize_ext(Some(e))
+        }
+    });
+    let duration = if duration_s > 0 {
+        Some(zusic_net::seconds_to_hms(duration_s as f64))
+    } else {
+        None
+    };
+
+    SongInfo {
+        raw_data,
+        source: Some(source_id.to_string()),
+        song_name: Some(legalize_string(
+            song_name.unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        )),
+        singers: Some(legalize_string(
+            singers.unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        )),
+        album: Some(legalize_string(
+            album.unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        )),
+        ext,
+        identifier: Some(identifier.to_string()),
+        duration_s: (duration_s > 0).then_some(duration_s),
+        duration,
+        cover_url,
+        ..Default::default()
     }
 }
 

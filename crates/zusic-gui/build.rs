@@ -52,13 +52,13 @@ fn main() {
 
     fs::copy(&icon_src, &staged_icon).expect("copy icon to ASCII staging dir");
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.6.1".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.6.2".to_string());
     let mut parts = pkg_version
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0));
     let ver_major = parts.next().unwrap_or(0);
     let ver_minor = parts.next().unwrap_or(6);
-    let ver_patch = parts.next().unwrap_or(1);
+    let ver_patch = parts.next().unwrap_or(2);
     let file_version_comma = format!("{ver_major},{ver_minor},{ver_patch},0");
 
     let rc_content = format!(

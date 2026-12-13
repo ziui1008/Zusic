@@ -3403,3 +3403,370 @@ async fn test_high320k_resolve_playable_skips_lossless_tiers_in_kugou_and_kuwo()
         "Kuwo High320k must request exhigh tier, got: {kw_urls:?}"
     );
 }
+
+#[tokio::test]
+async fn test_lazy_metadata_only_search_issues_single_request_per_source() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. NetEase metadata_only search
+    let wy_hits = Arc::new(AtomicUsize::new(0));
+    let wy_hits_c = Arc::clone(&wy_hits);
+    let (wy_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        wy_hits_c.fetch_add(1, Ordering::SeqCst);
+        Ok(json_resp(
+            &req.url,
+            json!({
+                "result": {
+                    "songs": [{
+                        "id": 186016,
+                        "name": "晴天",
+                        "ar": [{"name": "周杰伦"}],
+                        "al": {"name": "叶惠美", "picUrl": "https://img.example/yh.jpg"},
+                        "dt": 269000,
+                        "pop": 100,
+                        "sq": {"br": 999000}
+                    }]
+                }
+            }),
+        ))
+    });
+    let wy_songs = NeteaseAdapter::new()
+        .search(
+            &wy_ctx,
+            "晴天",
+            SearchOptions {
+                limit: Some(5),
+                metadata_only: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("NetEase metadata_only search should succeed");
+    assert_eq!(wy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(wy_songs.len(), 1);
+    assert_eq!(wy_songs[0].song_name.as_deref(), Some("晴天"));
+    assert_eq!(wy_songs[0].singers.as_deref(), Some("周杰伦"));
+    assert_eq!(wy_songs[0].album.as_deref(), Some("叶惠美"));
+    assert_eq!(wy_songs[0].duration_s, Some(269));
+    assert_eq!(wy_songs[0].ext.as_deref(), Some("flac"));
+    assert!(wy_songs[0].download_url.is_none());
+    assert!(wy_songs[0].raw_data.get("search").is_some());
+
+    // 2. Kuwo metadata_only search
+    let kw_hits = Arc::new(AtomicUsize::new(0));
+    let kw_hits_c = Arc::clone(&kw_hits);
+    let (kw_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        kw_hits_c.fetch_add(1, Ordering::SeqCst);
+        Ok(json_resp(
+            &req.url,
+            json!({
+                "abslist": [{
+                    "MUSICRID": "MUSIC_228908",
+                    "SONGNAME": "晴天",
+                    "ARTIST": "周杰伦",
+                    "ALBUM": "叶惠美",
+                    "DURATION": "269",
+                    "haslossless": "1",
+                    "web_albumpic_short": "120/1/2/3.jpg"
+                }]
+            }),
+        ))
+    });
+    let kw_songs = KuwoAdapter::new()
+        .search(
+            &kw_ctx,
+            "晴天",
+            SearchOptions {
+                limit: Some(5),
+                metadata_only: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("Kuwo metadata_only search should succeed");
+    assert_eq!(kw_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(kw_songs.len(), 1);
+    assert_eq!(kw_songs[0].identifier.as_deref(), Some("228908"));
+    assert_eq!(kw_songs[0].ext.as_deref(), Some("flac"));
+    assert!(kw_songs[0]
+        .cover_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://img2.kuwo.cn/star/albumcover/")));
+    assert!(kw_songs[0].download_url.is_none());
+
+    // 3. Bilibili metadata_only search strips <em> tags & avoids view/playurl calls
+    let bi_hits = Arc::new(AtomicUsize::new(0));
+    let bi_hits_c = Arc::clone(&bi_hits);
+    let (bi_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        bi_hits_c.fetch_add(1, Ordering::SeqCst);
+        Ok(json_resp(
+            &req.url,
+            json!({
+                "data": {
+                    "result": [{
+                        "bvid": "BV1xx411c7mD",
+                        "title": "<em class=\"keyword\">晴天</em> &amp; Live",
+                        "author": "UP主",
+                        "pic": "//i0.hdslb.com/cover.jpg",
+                        "duration": "4:29"
+                    }]
+                }
+            }),
+        ))
+    });
+    let bi_songs = BilibiliAdapter::new()
+        .search(
+            &bi_ctx,
+            "晴天",
+            SearchOptions {
+                limit: Some(5),
+                metadata_only: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("Bilibili metadata_only search should succeed");
+    assert_eq!(bi_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(bi_songs.len(), 1);
+    assert_eq!(bi_songs[0].identifier.as_deref(), Some("BV1xx411c7mD"));
+    assert_eq!(bi_songs[0].song_name.as_deref(), Some("晴天 & Live"));
+    assert_eq!(bi_songs[0].duration_s, Some(269));
+    assert!(bi_songs[0].download_url.is_none());
+}
+
+#[tokio::test]
+async fn test_resolve_playable_for_migu_qianqian_bilibili_and_ximalaya() {
+    // 1. Migu Standard skips 128->320 rewrite and picks PQ first
+    let migu_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let migu_urls_c = Arc::clone(&migu_urls);
+    let (migu_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        migu_urls_c.lock().unwrap().push(req.url.clone());
+        if req.url.contains("listen-url/h5/v2.4") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "data": {
+                        "url": "https://cdn.migu.test/MP3_128_16_Stero/song.mp3",
+                        "song": { "duration": 210 }
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("MP3_128_16_Stero") {
+            return Ok(audio_head_resp(&req.url, "audio/mpeg", 3_400_000));
+        }
+        Ok(TransportResponse::from_bytes(
+            404,
+            &req.url,
+            BTreeMap::new(),
+            Vec::new(),
+        ))
+    });
+    let migu_song = zusic_core::SongInfo {
+        source: Some("MiguMusicClient".to_string()),
+        identifier: Some("cid-1".to_string()),
+        song_name: Some("Migu Track".to_string()),
+        singers: Some("Migu Singer".to_string()),
+        raw_data: json!({
+            "search": {
+                "contentId": "cid-1",
+                "copyrightId": "cp-1",
+                "name": "Migu Track",
+                "rateFormats": [
+                    {"formatType": "ZQ", "resourceType": "E", "size": "30000000"},
+                    {"formatType": "PQ", "resourceType": "2", "size": "3400000"}
+                ]
+            }
+        }),
+        ..Default::default()
+    };
+    let migu_resolved = MiguAdapter::new()
+        .resolve_playable(
+            &migu_ctx,
+            &migu_song,
+            zusic_core::QualityPreference::Standard,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("Migu resolve_playable should succeed");
+    assert_eq!(
+        migu_resolved.download_url.as_deref(),
+        Some("https://cdn.migu.test/MP3_128_16_Stero/song.mp3")
+    );
+    assert!(
+        migu_urls
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|u| u.contains("toneFlag=PQ")),
+        "Migu Standard should try PQ before ZQ"
+    );
+
+    // 2. Qianqian Standard requests rate=128 first
+    let qq91_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let qq91_urls_c = Arc::clone(&qq91_urls);
+    let (qq91_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        qq91_urls_c.lock().unwrap().push(req.url.clone());
+        if req.url.contains("song/tracklink") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "data": {
+                        "path": "https://cdn.91q.test/128.mp3",
+                        "duration": 200
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("cdn.91q.test") {
+            return Ok(audio_head_resp(&req.url, "audio/mpeg", 3_200_000));
+        }
+        Ok(TransportResponse::from_bytes(
+            404,
+            &req.url,
+            BTreeMap::new(),
+            Vec::new(),
+        ))
+    });
+    let qq91_song = zusic_core::SongInfo {
+        source: Some("QianqianMusicClient".to_string()),
+        identifier: Some("T1001".to_string()),
+        song_name: Some("Qianqian Song".to_string()),
+        singers: Some("Taihe Artist".to_string()),
+        ..Default::default()
+    };
+    let qq91_resolved = QianqianAdapter::new()
+        .resolve_playable(
+            &qq91_ctx,
+            &qq91_song,
+            zusic_core::QualityPreference::Standard,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("Qianqian resolve_playable should succeed");
+    assert_eq!(
+        qq91_resolved.download_url.as_deref(),
+        Some("https://cdn.91q.test/128.mp3")
+    );
+    assert!(qq91_urls
+        .lock()
+        .unwrap()
+        .first()
+        .is_some_and(|u| u.contains("rate=128")));
+
+    // 3. Bilibili resolves bvid -> cid via view -> picks <=160k stream for Standard
+    let (bi_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        if req.url.contains("web-interface/view") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "data": {
+                        "title": "Bili Video",
+                        "pages": [{"cid": 778899, "part": "P1"}]
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("player/playurl") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "data": {
+                        "dash": {
+                            "duration": 240,
+                            "audio": [
+                                {"bandwidth": 320000, "baseUrl": "https://cdn.bili.test/hi.m4s"},
+                                {"bandwidth": 128000, "baseUrl": "https://cdn.bili.test/std.m4s"}
+                            ]
+                        }
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("cdn.bili.test") {
+            return Ok(audio_head_resp(&req.url, "audio/mp4", 3_800_000));
+        }
+        Ok(TransportResponse::from_bytes(
+            404,
+            &req.url,
+            BTreeMap::new(),
+            Vec::new(),
+        ))
+    });
+    let bi_song = zusic_core::SongInfo {
+        source: Some("BilibiliMusicClient".to_string()),
+        identifier: Some("BV1xx411c7mD".to_string()),
+        song_name: Some("Bili Lazy Track".to_string()),
+        singers: Some("UP".to_string()),
+        raw_data: json!({"search": {"bvid": "BV1xx411c7mD", "author": "UP"}}),
+        ..Default::default()
+    };
+    let bi_resolved = BilibiliAdapter::new()
+        .resolve_playable(
+            &bi_ctx,
+            &bi_song,
+            zusic_core::QualityPreference::Standard,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("Bilibili resolve_playable should succeed");
+    assert_eq!(
+        bi_resolved.download_url.as_deref(),
+        Some("https://cdn.bili.test/std.m4s")
+    );
+    assert_eq!(bi_resolved.ext.as_deref(), Some("m4a"));
+
+    // 4. Ximalaya resolves track via v2 fallback when telecom fails
+    let (xm_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        if req.url.contains("m.ximalaya.com/tracks/5566.json") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "ret": 0,
+                    "title": "Podcast Ep",
+                    "duration": 300,
+                    "play_path_64": "https://cdn.xm.test/ep64.m4a"
+                }),
+            ));
+        }
+        if req.url.contains("cdn.xm.test") {
+            return Ok(audio_head_resp(&req.url, "audio/mp4", 2_400_000));
+        }
+        Ok(TransportResponse::from_bytes(
+            404,
+            &req.url,
+            BTreeMap::new(),
+            Vec::new(),
+        ))
+    });
+    let xm_song = zusic_core::SongInfo {
+        source: Some("XimalayaMusicClient".to_string()),
+        identifier: Some("5566".to_string()),
+        song_name: Some("Podcast Ep".to_string()),
+        singers: Some("Anchor".to_string()),
+        ..Default::default()
+    };
+    let xm_resolved = XimalayaAdapter::new(None)
+        .resolve_playable(
+            &xm_ctx,
+            &xm_song,
+            zusic_core::QualityPreference::Standard,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("Ximalaya resolve_playable should succeed");
+    assert_eq!(
+        xm_resolved.download_url.as_deref(),
+        Some("https://cdn.xm.test/ep64.m4a")
+    );
+}

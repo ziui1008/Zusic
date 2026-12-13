@@ -43,7 +43,7 @@
 - **全流程异步加载进度条**：在多源搜索、歌单/剧集加载、文件下载（含 HLS 分片进度）与启动环境自检/FFmpeg 安装四大异步流程中均提供直观进度条与状态徽章。
 - **启动依赖自动检测与安装**：开机自动检测运行目录与 `ffmpeg.exe`，缺失时可在纯原生弹窗中自动从镜像下载并解压至 `%LOCALAPPDATA%\zusic\bin`，支持状态栏快捷入口与设置开关。
 - **高并发下载与标签写入流水线**：支持动态并发控制（`Semaphore`）、`.part` 原子写入与重命名、HLS `.m3u8` 分片下载、音频格式探测、LRC 歌词清洗与伴随文件导出，以及基于 `lofty` 的音频标签与封面写入（附带纯 Rust ASF 回退与 `.bak` 失败回滚）。
-- **Trait 隔离的网络传输层**：默认采用纯 Rust `reqwest`（`rustls-tls` + `ring`）实现 `HttpTransport` trait；`wreq` TLS 指纹模拟能力通过独立的 `tls-impersonate` Cargo feature 按需启用。
+- **Trait 隔离的网络传输层**：采用纯 Rust `reqwest`（`rustls-tls` + `ring`）实现 `HttpTransport` trait，支持零外部 C/OpenSSL 依赖的安全 HTTPS 通信与内置 `MockTransport` 离线测试隔离。
 - **清晰易扩展的分层结构**：通过 `SourceRegistry` 与 `SourceAdapterFactory` 可轻松扩展或替换音源适配器。
 - **命令行参数支持**：支持 `--help`、`--config <PATH>`、`--log-dir <PATH>` 与 `--withdraw`（用于自定义运行目录与自动化冒烟检查）。
 
@@ -54,7 +54,7 @@ Zusic 采用 6 个 crate 分层组织的 Cargo workspace（位于 `crates/`）�
 | Crate | 职责 |
 | :--- | :--- |
 | `zusic-core` | 核心领域模型（`AppConfig`、`SongInfo`）、4 层配置覆盖合并、`EventBus`、`ErrorCode` / `AppError` 与环形缓冲日志 |
-| `zusic-net` | `HttpTransport` trait、纯 Rust `ReqwestTransport`、可选 `tls-impersonate` feature、Cookie/Host 工具、LRC 文本清洗与音频探测 |
+| `zusic-net` | `HttpTransport` trait、纯 Rust `ReqwestTransport`（`rustls` + `ring`）、Cookie/Host 隔离、LRC 文本清洗与音频探测 |
 | `zusic-sources` | 各平台加解密模块、8 个内置音源适配器、歌单/节目单解析器、第三方接口解析与 `SourceRegistry` |
 | `zusic-download` | 异步 `DownloadManager`、`HlsDownloader`、`CREATE_NO_WINDOW` `ffmpeg` 静默调用与降级、以及 `TagWriter`（`lofty` + ASF 回退） |
 | `zusic-app` | 无头应用服务门面 `ZusicAppService`，统一编排搜索、歌单解析、封面获取与下载任务 |
