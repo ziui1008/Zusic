@@ -26,9 +26,9 @@ pub use logging::{
 pub use lrc::{active_lrc_index, format_duration_ms, parse_lrc, LrcLine};
 pub use models::{
     is_valid_audio_ext, lexical_absolute, map_ext_alias, normalize_ext, sanitize_filename_windows,
-    sanitize_filepath_windows, valid_audio_exts, AppError, AudioProbeResult, DownloadTask,
-    ErrorCode, PlaybackSnapshot, PlaybackStatus, PlaylistResult, QualityPreference, SearchRequest,
-    SongInfo, TaskStatus, ThemeMode, VALID_AUDIO_EXTS_LIST,
+    sanitize_filepath_windows, valid_audio_exts, AccentColor, AppError, AudioProbeResult,
+    DownloadTask, ErrorCode, PlaybackSnapshot, PlaybackStatus, PlaylistResult, QualityPreference,
+    SearchRequest, SongInfo, TaskStatus, ThemeMode, VALID_AUDIO_EXTS_LIST,
 };
 
 pub fn crate_name() -> &'static str {

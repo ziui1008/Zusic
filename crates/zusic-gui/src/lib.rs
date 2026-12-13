@@ -4,6 +4,7 @@ pub mod app;
 pub mod cli;
 pub mod dialogs;
 pub mod downloads_tab;
+pub mod icons;
 pub mod player_bar;
 pub mod playlist_tab;
 pub mod search_tab;
@@ -20,7 +21,7 @@ pub use dialogs::{
     EpisodePickerDialog, TrackDetailDialog,
 };
 pub use downloads_tab::DownloadsTab;
-pub use player_bar::PlayerBar;
+pub use player_bar::{PlayMode, PlayerBar, PlayerBarAction};
 pub use playlist_tab::{BannerKind, PlaylistTab};
 pub use search_tab::{CoverDisplayState, CoverLruCache, SearchTab, MAX_COVER_CACHE};
 pub use settings_tab::{SettingsTab, ValidationKind, GLOBAL_OVERRIDE_KEY};

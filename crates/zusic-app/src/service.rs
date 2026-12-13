@@ -12,11 +12,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    default_tools_dir, now_epoch_seconds, song_history_key, AppConfig, AppError, AppEvent,
-    CookieInput, DownloadHistoryEntry, DownloadHistoryStore, DownloadTask, EnvironmentReport,
-    ErrorCode, EventBus, LogEntry, PlaybackSnapshot, PlaylistResult, QualityPreference,
-    RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo, TaskStatus,
-    ThemeMode,
+    default_tools_dir, now_epoch_seconds, song_history_key, AccentColor, AppConfig, AppError,
+    AppEvent, CookieInput, DownloadHistoryEntry, DownloadHistoryStore, DownloadTask,
+    EnvironmentReport, ErrorCode, EventBus, LogEntry, PlaybackSnapshot, PlaylistResult,
+    QualityPreference, RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo,
+    TaskStatus, ThemeMode,
 };
 use zusic_download::{
     check_environment_with_verify, install_ffmpeg_with_options, DownloadCompletedCallback,
@@ -1247,10 +1247,21 @@ impl ZusicAppService {
         self.update_config(cfg, save)
     }
 
-    /// Update only the UI theme mode (Light / Dark Obsidian) and optionally persist to `config.json`.
+    /// Update only the UI theme mode (Light / Dark) and optionally persist to `config.json`.
     pub fn set_theme_mode(&self, theme_mode: ThemeMode, save: bool) -> Result<AppConfig, AppError> {
         let mut cfg = self.config();
         cfg.theme_mode = theme_mode;
+        self.update_config(cfg, save)
+    }
+
+    /// Update only the UI accent color and optionally persist to `config.json`.
+    pub fn set_accent_color(
+        &self,
+        accent_color: AccentColor,
+        save: bool,
+    ) -> Result<AppConfig, AppError> {
+        let mut cfg = self.config();
+        cfg.accent_color = accent_color;
         self.update_config(cfg, save)
     }
 

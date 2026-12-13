@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
 use zusic_app::{SourceMetadata, ZusicAppService, MAINSTREAM_FIVE_IDS};
 use zusic_core::{
-    AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, PlaybackStatus,
+    AccentColor, AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, PlaybackStatus,
     QualityPreference, SearchRequest, SongInfo, ThemeMode,
 };
 
@@ -15,14 +16,16 @@ use crate::dialogs::{
     EpisodePickerDialog, TrackDetailDialog,
 };
 use crate::downloads_tab::DownloadsTab;
-use crate::player_bar::PlayerBar;
+use crate::icons::{icon_button, paint_icon, Icon};
+use crate::player_bar::{PlayerBar, PlayerBarAction};
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
 use crate::settings_tab::{SettingsTab, SettingsTabAction};
 use crate::table_utils::detect_supported_playlist_url;
 use crate::theme::{
-    active_theme, apply_theme_mode, env_stage_zh, glass_progress_bar, paint_liquid_backdrop,
-    quality_preference_zh, set_active_theme_mode, source_display_name_zh, theme_mode_zh,
+    accent_color_zh, accent_swatch_color, active_theme, apply_theme_with_accent, env_stage_zh,
+    paint_liquid_backdrop, quality_preference_zh, set_active_accent_color, set_active_theme_mode,
+    source_display_name_zh, theme_mode_zh, thin_progress_bar,
 };
 
 pub const MAX_LOG_LINES: usize = 1000;
@@ -60,14 +63,16 @@ pub struct GuiApp {
     withdraw_frames_rendered: u8,
     pub shutdown_called: bool,
 
-    // Top bar state
+    // Top bar & theme state
     pub keyword: String,
     pub quality_preference: QualityPreference,
     pub theme_mode: ThemeMode,
-    applied_theme_mode: Option<ThemeMode>,
+    pub accent_color: AccentColor,
+    applied_theme_key: Option<(ThemeMode, AccentColor)>,
     pub detected_playlist_url: Option<String>,
     dismissed_playlist_url: Option<String>,
     focus_keyword_next_frame: bool,
+    source_picker_open: bool,
     pub source_metadata: Vec<SourceMetadata>,
     pub source_checks: BTreeMap<String, bool>,
     pub active_search_id: Option<String>,
@@ -130,10 +135,12 @@ impl GuiApp {
             keyword: String::new(),
             quality_preference: cfg.quality_preference,
             theme_mode: cfg.theme_mode,
-            applied_theme_mode: None,
+            accent_color: cfg.accent_color,
+            applied_theme_key: None,
             detected_playlist_url: None,
             dismissed_playlist_url: None,
             focus_keyword_next_frame: false,
+            source_picker_open: false,
             source_metadata,
             source_checks,
             active_search_id: None,
@@ -160,6 +167,7 @@ impl GuiApp {
         app.load_initial_logs();
         app.refresh_download_history_cache();
         set_active_theme_mode(app.theme_mode);
+        set_active_accent_color(app.accent_color);
         app
     }
 
@@ -528,10 +536,10 @@ impl GuiApp {
         self.settings_tab.working_config.theme_mode = mode;
         set_active_theme_mode(mode);
         if let Some(egui_ctx) = ctx {
-            apply_theme_mode(egui_ctx, mode);
-            self.applied_theme_mode = Some(mode);
+            apply_theme_with_accent(egui_ctx, mode, self.accent_color);
+            self.applied_theme_key = Some((mode, self.accent_color));
         } else {
-            self.applied_theme_mode = None;
+            self.applied_theme_key = None;
         }
         match self.service.set_theme_mode(mode, true) {
             Ok(_) => {
@@ -539,6 +547,27 @@ impl GuiApp {
             }
             Err(err) => {
                 self.status_text = format!("保存界面主题失败: {err}");
+            }
+        }
+    }
+
+    pub fn set_accent_color(&mut self, accent: AccentColor, ctx: Option<&egui::Context>) {
+        self.accent_color = accent;
+        self.settings_tab.accent_color = accent;
+        self.settings_tab.working_config.accent_color = accent;
+        set_active_accent_color(accent);
+        if let Some(egui_ctx) = ctx {
+            apply_theme_with_accent(egui_ctx, self.theme_mode, accent);
+            self.applied_theme_key = Some((self.theme_mode, accent));
+        } else {
+            self.applied_theme_key = None;
+        }
+        match self.service.set_accent_color(accent, true) {
+            Ok(_) => {
+                self.status_text = format!("已切换主题强调色：{}", accent_color_zh(accent));
+            }
+            Err(err) => {
+                self.status_text = format!("保存主题强调色失败: {err}");
             }
         }
     }
@@ -665,6 +694,7 @@ impl GuiApp {
             .song_name
             .clone()
             .unwrap_or_else(|| "未知歌曲".to_string());
+        self.player_bar.ensure_song_in_queue(&song);
         match self.service.start_preview_play(song) {
             Ok(_) => {
                 self.player_bar
@@ -677,11 +707,27 @@ impl GuiApp {
         }
     }
 
+    fn start_preview_from_queue(&mut self, songs: Vec<SongInfo>, song: SongInfo) {
+        if !songs.is_empty() {
+            let start_idx = songs
+                .iter()
+                .position(|s| {
+                    s.source == song.source
+                        && s.identifier == song.identifier
+                        && s.song_name == song.song_name
+                })
+                .unwrap_or(0);
+            self.player_bar.set_queue(songs, start_idx);
+        }
+        self.start_preview_song(song);
+    }
+
     pub fn start_preview_file(&mut self, song: SongInfo, file_path: std::path::PathBuf) {
         let title = song
             .song_name
             .clone()
             .unwrap_or_else(|| "未知歌曲".to_string());
+        self.player_bar.ensure_song_in_queue(&song);
         match self.service.start_preview_file(song, file_path) {
             Ok(_) => {
                 self.player_bar
@@ -700,6 +746,7 @@ impl GuiApp {
     }
 
     pub fn stop_preview(&mut self) {
+        self.player_bar.mark_user_stopped();
         let snap = self.service.preview_stop();
         self.player_bar.sync_snapshot(snap);
     }
@@ -711,18 +758,21 @@ impl GuiApp {
 
     fn on_config_saved(&mut self, new_cfg: &AppConfig) {
         self.quality_preference = new_cfg.quality_preference;
-        if self.theme_mode != new_cfg.theme_mode {
+        if self.theme_mode != new_cfg.theme_mode || self.accent_color != new_cfg.accent_color {
             self.theme_mode = new_cfg.theme_mode;
-            self.applied_theme_mode = None;
+            self.accent_color = new_cfg.accent_color;
+            self.applied_theme_key = None;
             set_active_theme_mode(new_cfg.theme_mode);
+            set_active_accent_color(new_cfg.accent_color);
         }
         self.sync_source_checks_from_config(new_cfg);
         self.status_text = format!(
-            "设置已保存（输出目录: {}，并发线程: {}，音质: {}，外观: {}）。",
+            "设置已保存（输出目录: {}，并发线程: {}，音质: {}，外观: {} · {}）。",
             new_cfg.work_dir,
             new_cfg.default_threads,
             quality_preference_zh(new_cfg.quality_preference),
-            theme_mode_zh(new_cfg.theme_mode)
+            theme_mode_zh(new_cfg.theme_mode),
+            accent_color_zh(new_cfg.accent_color)
         );
     }
 
@@ -1096,8 +1146,14 @@ impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
         if self.player_bar.is_active() {
-            self.player_bar
+            let natural_finish = self
+                .player_bar
                 .sync_snapshot(self.service.playback_snapshot());
+            if natural_finish {
+                if let Some(next) = self.player_bar.next_song(false) {
+                    self.start_preview_song(next);
+                }
+            }
         }
         self.search_tab.poll_decoded_covers(ctx);
         self.settings_tab.poll_folder_picker();
@@ -1110,125 +1166,429 @@ impl eframe::App for GuiApp {
             return;
         }
 
-        if self.applied_theme_mode != Some(self.theme_mode) {
-            apply_theme_mode(ctx, self.theme_mode);
-            self.applied_theme_mode = Some(self.theme_mode);
+        let desired_theme = (self.theme_mode, self.accent_color);
+        if self.applied_theme_key != Some(desired_theme) {
+            apply_theme_with_accent(ctx, self.theme_mode, self.accent_color);
+            self.applied_theme_key = Some(desired_theme);
         }
         self.handle_global_shortcuts(ctx);
 
-        let t = active_theme();
+        // Auto-load album cover art for the currently playing track (feeds both bottom player & lyrics stage)
+        if let Some(playing_song) = self.player_bar.snapshot.song.clone() {
+            let _ = self
+                .search_tab
+                .ensure_cover_for_song(ctx, &self.service, &playing_song);
+        }
+        let playing_cover_tex = self
+            .player_bar
+            .snapshot
+            .song
+            .as_ref()
+            .and_then(|s| self.search_tab.cover_texture_for_song(s))
+            .cloned();
 
-        // Paint static frosted Liquid Glass backdrop FIRST behind all translucent panels
+        let t = active_theme();
         paint_liquid_backdrop(ctx);
 
-        // Top Search & Source Bar
-        egui::TopBottomPanel::top("top_search_panel")
+        // ====================================================================
+        // 1. PERSISTENT FULL-WIDTH UNIFIED BOTTOM PLAYER BAR (LX / Apple style)
+        // ====================================================================
+        let player_bar_action =
+            self.player_bar
+                .show_unified_bar(ctx, &self.service, playing_cover_tex.as_ref());
+        self.handle_player_bar_action(player_bar_action);
+
+        // Optional sleek collapsible log drawer anchored right above the bottom player bar
+        if self.logs_visible {
+            egui::TopBottomPanel::bottom("bottom_status_and_logs")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(t.glass_log_bg)
+                        .stroke(Stroke::new(1.0_f32, t.divider))
+                        .inner_margin(egui::Margin::symmetric(14, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("应用运行日志")
+                                .size(12.0)
+                                .strong()
+                                .color(t.log_fg),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, Icon::Close, 22.0, 11.0, false, "收起日志").clicked()
+                            {
+                                self.toggle_logs();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let row_h = 16.0_f32;
+                    egui::ScrollArea::vertical()
+                        .id_salt("app_log_drawer_scroll")
+                        .max_height(132.0)
+                        .stick_to_bottom(true)
+                        .show_rows(ui, row_h, self.log_lines.len(), |ui, row_range| {
+                            ui.set_width(ui.available_width());
+                            for idx in row_range {
+                                if let Some(line) = self.log_lines.get(idx) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(t.log_fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            }
+                        });
+                });
+        }
+
+        // ====================================================================
+        // 2. LEFT NAVIGATION SIDEBAR (LX Music / Spotify clean 184px rail)
+        // ====================================================================
+        egui::SidePanel::left("left_navigation_sidebar")
+            .exact_width(184.0)
+            .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(t.glass_panel)
-                    .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .fill(t.sidebar_bg)
+                    .inner_margin(egui::Margin::symmetric(12, 14)),
             )
             .show(ctx, |ui| {
-                // Row 1: Keyword + Search + Cancel
+                // Paint crisp 1px hairline right divider
+                let panel_rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        pos2(panel_rect.right() + 12.0, panel_rect.top() - 14.0),
+                        pos2(panel_rect.right() + 12.0, panel_rect.bottom() + 14.0),
+                    ],
+                    Stroke::new(1.0_f32, t.divider),
+                );
+
+                // Brand mark header
                 ui.horizontal(|ui| {
-                    ui.label("关键词：");
-                    let edit_w = (ui.available_width() - 160.0).max(160.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.keyword)
-                            .id(egui::Id::new("top_keyword_search_input"))
-                            .hint_text("搜索歌曲、歌手、专辑，或粘贴歌单链接 (Ctrl+F)...")
-                            .desired_width(edit_w),
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (logo_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(logo_rect, CornerRadius::same(8), t.accent);
+                    paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(logo_rect.center(), vec2(17.0, 17.0)),
+                        Icon::BrandLogo,
+                        t.accent_text,
                     );
-                    if self.focus_keyword_next_frame {
-                        resp.request_focus();
-                        self.focus_keyword_next_frame = false;
-                    }
-                    if resp.changed() {
-                        let typed = self.keyword.clone();
-                        if detect_supported_playlist_url(&typed, &self.service).is_some() {
-                            let _ = self.inspect_pasted_text(&typed);
-                        }
-                    }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.trigger_search();
-                    }
-
-                    let searching = self.active_search_id.is_some();
-                    let search_btn =
-                        egui::Button::new(egui::RichText::new("搜索").color(t.accent_text))
-                            .fill(t.accent);
-                    if ui.add(search_btn).clicked() {
-                        self.trigger_search();
-                    }
-
-                    if ui
-                        .add_enabled(searching, egui::Button::new("取消"))
-                        .clicked()
-                    {
-                        self.cancel_search();
-                    }
+                    ui.label(
+                        RichText::new("Zusic")
+                            .size(17.5)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(10.5)
+                            .color(t.text_muted),
+                    );
                 });
 
-                if let Some(detected_url) = self.detected_playlist_url.clone() {
-                    ui.add_space(5.0);
-                    egui::Frame::NONE
-                        .fill(t.accent_soft)
-                        .stroke(egui::Stroke::new(1.0_f32, t.accent))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("忽略").clicked() {
-                                            self.dismiss_detected_playlist_url();
-                                        }
-                                        let parse_btn = egui::Button::new(
-                                            egui::RichText::new("一键解析歌单")
-                                                .color(t.accent_text),
-                                        )
-                                        .fill(t.accent);
-                                        if ui.add(parse_btn).clicked() {
-                                            self.accept_detected_playlist_url();
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "检测到歌单链接：{detected_url}"
-                                                        ))
-                                                        .color(t.accent),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                            });
-                        });
+                ui.add_space(20.0);
+
+                // Primary navigation items
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for tab in ActiveTab::ALL {
+                    let selected = !self.player_bar.lyrics_panel_open && self.active_tab == tab;
+                    let icon = match tab {
+                        ActiveTab::Search => Icon::Search,
+                        ActiveTab::Playlist => Icon::Playlist,
+                        ActiveTab::Downloads => Icon::Download,
+                        ActiveTab::Settings => Icon::Settings,
+                    };
+                    let badge =
+                        if tab == ActiveTab::Downloads && !self.downloads_tab.tasks.is_empty() {
+                            let (active, total, _) = self.downloads_tab.summary();
+                            if active > 0 {
+                                Some(format!("{active}/{total}"))
+                            } else {
+                                Some(format!("{total}"))
+                            }
+                        } else {
+                            None
+                        };
+                    if render_sidebar_nav_item(ui, icon, tab.title(), badge.as_deref(), selected)
+                        .clicked()
+                    {
+                        self.player_bar.lyrics_panel_open = false;
+                        self.active_tab = tab;
+                    }
                 }
 
-                ui.add_space(6.0);
+                // Bottom anchored utility controls (Theme Mode, 5 Accent Swatches, Logs, Env Status)
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
 
-                // Row 2: Source checkboxes + Quality preference + Theme toggle + All + Mainstream 5
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_btn_label = match self.theme_mode {
-                            ThemeMode::Light => "深色",
-                            ThemeMode::Dark => "浅色",
+                    // Compact status caption
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.status_text)
+                                .size(11.0)
+                                .color(t.text_muted),
+                        )
+                        .truncate(),
+                    );
+
+                    // Startup / FFmpeg progress indicator only while active
+                    if self.startup_prep.checking || self.env_install_state.installing {
+                        let (frac, label) = if self.env_install_state.installing {
+                            let f = (self.env_install_state.progress_pct / 100.0).clamp(0.0, 1.0);
+                            let st = env_stage_zh(&self.env_install_state.stage);
+                            (
+                                f,
+                                format!("FFmpeg {st} {:.0}%", self.env_install_state.progress_pct),
+                            )
+                        } else {
+                            let f = if self.startup_prep.total > 0 {
+                                (self.startup_prep.completed as f32
+                                    / self.startup_prep.total as f32)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.35
+                            };
+                            (f, "正在检测环境...".to_string())
                         };
-                        if ui
-                            .button(theme_btn_label)
-                            .on_hover_text("切换浅色玻璃 / 深色曜石主题")
-                            .clicked()
-                        {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(RichText::new(label).size(10.5).color(t.accent));
+                            thin_progress_bar(ui, frac, 156.0, 3.5, t.accent);
+                        });
+                    }
+
+                    // 5 Accent Color quick-switch dots
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let mut chosen_accent: Option<AccentColor> = None;
+                        for accent in AccentColor::ALL {
+                            let swatch = accent_swatch_color(accent, self.theme_mode);
+                            let is_cur = self.accent_color == accent;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                ui.painter().circle_filled(rect.center(), 6.5, swatch);
+                                if is_cur {
+                                    ui.painter().circle_stroke(
+                                        rect.center(),
+                                        8.5,
+                                        Stroke::new(1.5_f32, swatch),
+                                    );
+                                }
+                            }
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("强调色：{}", accent_color_zh(accent)))
+                                .clicked()
+                            {
+                                chosen_accent = Some(accent);
+                            }
+                        }
+                        if let Some(accent) = chosen_accent {
+                            self.set_accent_color(accent, Some(ctx));
+                        }
+                    });
+
+                    // Utility icon row: Light/Dark · Logs · Environment Health
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mode_icon = match self.theme_mode {
+                            ThemeMode::Light => Icon::Moon,
+                            ThemeMode::Dark => Icon::Sun,
+                        };
+                        let mode_tip = match self.theme_mode {
+                            ThemeMode::Light => "切换到深邃暗黑模式",
+                            ThemeMode::Dark => "切换到纯净浅色模式",
+                        };
+                        if icon_button(ui, mode_icon, 28.0, 15.0, false, mode_tip).clicked() {
                             self.toggle_theme_mode(Some(ctx));
                         }
+
+                        if icon_button(
+                            ui,
+                            Icon::Terminal,
+                            28.0,
+                            15.0,
+                            self.logs_visible,
+                            if self.logs_visible {
+                                "收起运行日志"
+                            } else {
+                                "查看运行日志"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.toggle_logs();
+                        }
+
+                        // Compact environment status pill
+                        let (env_dot, env_text) = if self.env_install_state.installing {
+                            (t.accent, "安装中")
+                        } else if self
+                            .env_report
+                            .as_ref()
+                            .is_some_and(|r| !r.missing_installable_ids.is_empty())
+                        {
+                            (t.warning, "缺FFmpeg")
+                        } else if self.env_report.is_some() {
+                            (t.success, "环境正常")
+                        } else {
+                            (t.text_muted, "环境")
+                        };
+                        let (env_rect, env_resp) =
+                            ui.allocate_exact_size(vec2(82.0, 28.0), Sense::click());
+                        if ui.is_rect_visible(env_rect) {
+                            let bg = if env_resp.hovered() {
+                                t.row_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter()
+                                .rect_filled(env_rect, CornerRadius::same(8), bg);
+                            ui.painter().circle_filled(
+                                pos2(env_rect.left() + 10.0, env_rect.center().y),
+                                3.5,
+                                env_dot,
+                            );
+                            ui.painter().text(
+                                pos2(env_rect.left() + 20.0, env_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                env_text,
+                                egui::FontId::proportional(11.5),
+                                t.text_secondary,
+                            );
+                        }
+                        if env_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("检查运行环境与 FFmpeg 状态")
+                            .clicked()
+                        {
+                            if self.env_install_state.installing {
+                                self.env_dialog_open = true;
+                            } else {
+                                self.trigger_env_check(true);
+                            }
+                        }
+                    });
+
+                    // Subtle hairline separator above bottom utilities
+                    let (div_rect, _) = ui.allocate_exact_size(vec2(160.0, 1.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(div_rect, CornerRadius::ZERO, t.divider);
+                });
+            });
+
+        // ====================================================================
+        // 3. TOP MINIMAL SINGLE-ROW HEADER (Pill Search + Source Popover + Quality)
+        // ====================================================================
+        egui::TopBottomPanel::top("top_search_panel")
+            .frame(egui::Frame::NONE.fill(t.bg).inner_margin(egui::Margin {
+                left: 18,
+                right: 18,
+                top: 10,
+                bottom: 8,
+            }))
+            .show(ctx, |ui| {
+                let searching = self.active_search_id.is_some();
+                let checked_sources_cnt = self.selected_sources().len();
+                let total_sources_cnt = self.source_metadata.len();
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+
+                    // Sleek rounded capsule search bar
+                    let search_w = (ui.available_width() - 256.0).clamp(220.0, 480.0);
+                    egui::Frame::NONE
+                        .fill(t.input_bg)
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(search_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                                paint_icon(ui.painter(), ic_rect, Icon::Search, t.text_muted);
+
+                                let edit_w = (search_w - 64.0).max(120.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.keyword)
+                                        .id(egui::Id::new("top_keyword_search_input"))
+                                        .frame(false)
+                                        .hint_text("搜索歌曲、歌手、专辑，或粘贴歌单链接 (Ctrl+F)")
+                                        .desired_width(edit_w),
+                                );
+                                if self.focus_keyword_next_frame {
+                                    resp.request_focus();
+                                    self.focus_keyword_next_frame = false;
+                                }
+                                if resp.changed() {
+                                    let typed = self.keyword.clone();
+                                    if detect_supported_playlist_url(&typed, &self.service)
+                                        .is_some()
+                                    {
+                                        let _ = self.inspect_pasted_text(&typed);
+                                    }
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    self.player_bar.lyrics_panel_open = false;
+                                    self.trigger_search();
+                                }
+
+                                if searching {
+                                    if icon_button(
+                                        ui,
+                                        Icon::Close,
+                                        20.0,
+                                        11.0,
+                                        true,
+                                        "取消当前搜索",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.cancel_search();
+                                    }
+                                } else if !self.keyword.is_empty()
+                                    && icon_button(ui, Icon::Close, 20.0, 11.0, false, "清空关键词")
+                                        .clicked()
+                                {
+                                    self.keyword.clear();
+                                }
+                            });
+                        });
+
+                    // Compact accent Search button
+                    let search_btn = egui::Button::new(
+                        RichText::new("搜索")
+                            .size(12.5)
+                            .strong()
+                            .color(t.accent_text),
+                    )
+                    .fill(t.accent)
+                    .corner_radius(CornerRadius::same(16))
+                    .min_size(vec2(58.0, 32.0));
+                    if ui
+                        .add(search_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.player_bar.lyrics_panel_open = false;
+                        self.trigger_search();
+                    }
+
+                    // Right side: Clean Source Selector Popover + Quality Preference Pill
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
 
                         let mut selected_quality = self.quality_preference;
                         egui::ComboBox::from_id_salt("top_quality_preference")
@@ -1246,293 +1606,263 @@ impl eframe::App for GuiApp {
                         if selected_quality != self.quality_preference {
                             self.set_quality_preference(selected_quality);
                         }
-                        ui.colored_label(t.text_secondary, "音质：");
 
-                        if ui.button("主流 5 源").clicked() {
-                            self.select_mainstream_five();
+                        // Source Picker Popover Trigger (replaces noisy 10-checkbox row!)
+                        let src_btn_text =
+                            format!("音源 {checked_sources_cnt}/{total_sources_cnt} ▾");
+                        let src_btn =
+                            egui::Button::new(RichText::new(src_btn_text).size(12.0).color(
+                                if self.source_picker_open {
+                                    t.accent
+                                } else {
+                                    t.text_primary
+                                },
+                            ))
+                            .fill(if self.source_picker_open {
+                                t.accent_soft
+                            } else {
+                                t.input_bg
+                            })
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(vec2(92.0, 28.0));
+                        if ui
+                            .add(src_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("选择参与聚合搜索的音乐平台")
+                            .clicked()
+                        {
+                            self.source_picker_open = !self.source_picker_open;
                         }
-                        if ui.button("全选").clicked() {
-                            self.select_all_sources();
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(t.text_secondary, "音源：");
-                                let mut changed_id: Option<(String, bool)> = None;
-                                for meta in &self.source_metadata {
-                                    let mut val = self
-                                        .source_checks
-                                        .get(&meta.source_id)
-                                        .copied()
-                                        .unwrap_or(false);
-                                    let label =
-                                        source_display_name_zh(&meta.source_id, &meta.display_name);
-                                    if ui.checkbox(&mut val, label).changed() {
-                                        changed_id = Some((meta.source_id.clone(), val));
-                                    }
-                                }
-                                if let Some((sid, val)) = changed_id {
-                                    self.set_source_checked(&sid, val);
-                                }
+                    });
+                });
+
+                // Conditional Playlist URL Auto-Detect Strip (zero clutter when absent)
+                if let Some(detected_url) = self.detected_playlist_url.clone() {
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(t.accent_soft)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(ui, Icon::Close, 22.0, 11.0, false, "忽略")
+                                            .clicked()
+                                        {
+                                            self.dismiss_detected_playlist_url();
+                                        }
+                                        let parse_btn = egui::Button::new(
+                                            RichText::new("一键解析歌单")
+                                                .size(12.0)
+                                                .color(t.accent_text),
+                                        )
+                                        .fill(t.accent)
+                                        .corner_radius(CornerRadius::same(12));
+                                        if ui
+                                            .add(parse_btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.player_bar.lyrics_panel_open = false;
+                                            self.accept_detected_playlist_url();
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "识别到歌单链接：{detected_url}"
+                                                        ))
+                                                        .size(12.0)
+                                                        .color(t.accent),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                             });
                         });
-                    });
-                });
+                }
 
+                // Bottom hairline divider under top header
                 ui.add_space(6.0);
+                let (hr, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(hr, CornerRadius::ZERO, t.divider);
+            });
 
-                // Row 3: Segmented Liquid Glass tab pills
-                egui::Frame::NONE
-                    .fill(t.glass_subtle)
-                    .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for tab in ActiveTab::ALL {
-                                let selected = self.active_tab == tab;
-                                let label = if tab == ActiveTab::Downloads
-                                    && !self.downloads_tab.tasks.is_empty()
-                                {
-                                    let (active, total, _) = self.downloads_tab.summary();
-                                    format!("{} ({}/{})", tab.title(), active, total)
-                                } else {
-                                    tab.title().to_string()
-                                };
-                                let btn = if selected {
-                                    egui::Button::new(
-                                        egui::RichText::new(label).strong().color(t.accent_text),
-                                    )
-                                    .fill(t.accent)
-                                    .stroke(egui::Stroke::NONE)
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                } else {
-                                    egui::Button::new(
-                                        egui::RichText::new(label).color(t.text_primary),
-                                    )
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::NONE)
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                };
-                                if ui.add(btn).clicked() {
-                                    self.active_tab = tab;
+        // Clean Source Picker Popover Window (only shown when user clicks "音源 N/M ▾")
+        if self.source_picker_open {
+            let mut open = self.source_picker_open;
+            let screen = ctx.screen_rect();
+            let pop_pos = pos2((screen.right() - 360.0).max(200.0), 54.0);
+            egui::Window::new("聚合搜索音源")
+                .id(egui::Id::new("zusic_source_picker_popover"))
+                .open(&mut open)
+                .fixed_pos(pop_pos)
+                .fixed_size(vec2(336.0, 210.0))
+                .collapsible(false)
+                .resizable(false)
+                .title_bar(false)
+                .frame(crate::theme::glass_elevated_frame())
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("选择聚合搜索音源")
+                                .size(13.5)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, Icon::Close, 22.0, 11.0, false, "关闭").clicked() {
+                                self.source_picker_open = false;
+                            }
+                            if ui.small_button("主流 5 源").clicked() {
+                                self.select_mainstream_five();
+                            }
+                            if ui.small_button("全选").clicked() {
+                                self.select_all_sources();
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    let mut changed_id: Option<(String, bool)> = None;
+                    egui::Grid::new("source_picker_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 8.0])
+                        .show(ui, |ui| {
+                            for (i, meta) in self.source_metadata.iter().enumerate() {
+                                let mut val = self
+                                    .source_checks
+                                    .get(&meta.source_id)
+                                    .copied()
+                                    .unwrap_or(false);
+                                let label =
+                                    source_display_name_zh(&meta.source_id, &meta.display_name);
+                                if ui.checkbox(&mut val, label).changed() {
+                                    changed_id = Some((meta.source_id.clone(), val));
+                                }
+                                if i % 2 == 1 {
+                                    ui.end_row();
                                 }
                             }
                         });
-                    });
-            });
-
-        // Bottom Status Bar + Collapsible Log Drawer
-        egui::TopBottomPanel::bottom("bottom_status_and_logs")
-            .frame(
-                egui::Frame::NONE
-                    .fill(t.glass_panel)
-                    .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
-            )
-            .show(ctx, |ui| {
-                if self.logs_visible {
-                    egui::Frame::NONE
-                        .fill(t.glass_log_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, t.glass_border))
-                        .inner_margin(8.0)
-                        .corner_radius(8.0)
-                        .show(ui, |ui| {
-                            ui.colored_label(t.log_fg, "应用运行日志");
-                            ui.add_space(2.0);
-                            let row_h = 16.0_f32;
-                            egui::ScrollArea::vertical()
-                                .id_salt("app_log_drawer_scroll")
-                                .max_height(140.0)
-                                .stick_to_bottom(true)
-                                .show_rows(ui, row_h, self.log_lines.len(), |ui, row_range| {
-                                    ui.set_width(ui.available_width());
-                                    for idx in row_range {
-                                        if let Some(line) = self.log_lines.get(idx) {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(line)
-                                                        .monospace()
-                                                        .size(11.5)
-                                                        .color(t.log_fg),
-                                                )
-                                                .truncate(),
-                                            );
-                                        }
-                                    }
-                                });
-                        });
-                    ui.add_space(6.0);
-                }
-
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle_text = if self.logs_visible {
-                            "收起日志"
-                        } else {
-                            "查看日志"
-                        };
-                        if ui.button(toggle_text).clicked() {
-                            self.toggle_logs();
-                        }
-
-                        let env_label = if self.env_install_state.installing {
-                            "环境：安装中..."
-                        } else if self
-                            .env_report
-                            .as_ref()
-                            .is_some_and(|r| !r.missing_installable_ids.is_empty())
-                        {
-                            "环境：缺少 FFmpeg"
-                        } else if self.env_report.is_some() {
-                            "环境：正常"
-                        } else {
-                            "运行环境"
-                        };
-                        if ui.button(env_label).clicked() {
-                            if self.env_install_state.installing {
-                                self.env_dialog_open = true;
-                            } else {
-                                self.trigger_env_check(true);
-                            }
-                        }
-
-                        if self.startup_prep.checking || self.env_install_state.installing {
-                            ui.add_space(6.0);
-                            let (frac, bar_label) = if self.env_install_state.installing {
-                                let f =
-                                    (self.env_install_state.progress_pct / 100.0).clamp(0.0, 1.0);
-                                let stage_zh = env_stage_zh(&self.env_install_state.stage);
-                                let txt = if self.env_install_state.total_bytes > 0 {
-                                    format!(
-                                        "FFmpeg {stage_zh}: {:.1}%",
-                                        self.env_install_state.progress_pct
-                                    )
-                                } else {
-                                    format!("FFmpeg {stage_zh}...")
-                                };
-                                (f, txt)
-                            } else {
-                                let f = if self.startup_prep.total > 0 {
-                                    (self.startup_prep.completed as f32
-                                        / self.startup_prep.total as f32)
-                                        .clamp(0.0, 1.0)
-                                } else {
-                                    let t = ui.input(|i| i.time) as f32;
-                                    0.25 + 0.15 * (t * 4.0).sin()
-                                };
-                                let msg = if self.startup_prep.message.trim().is_empty() {
-                                    "正在检测环境..."
-                                } else {
-                                    self.startup_prep.message.as_str()
-                                };
-                                (f, format!("启动准备: {msg}"))
-                            };
-                            glass_progress_bar(ui, frac, &bar_label, 190.0, 16.0);
-                        }
-
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&self.status_text).color(t.text_secondary),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
+                    if let Some((sid, val)) = changed_id {
+                        self.set_source_checked(&sid, val);
+                    }
                 });
-            });
+            self.source_picker_open = open && self.source_picker_open;
+        }
 
-        // Floating Mini Liquid Glass Audio Preview Player Bar (only visible when a track is loaded)
-        self.player_bar.show_bottom_bar(ctx, &self.service);
-
-        // Central Tab Area (TRANSPARENT so Liquid Glass atmospheric backdrop shows through)
+        // ====================================================================
+        // 4. CENTRAL CONTENT STAGE (Immersive Lyrics Stage OR Active Tab)
+        // ====================================================================
+        let mut immersive_action = PlayerBarAction::None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .fill(t.bg)
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
             )
-            .show(ctx, |ui| match self.active_tab {
-                ActiveTab::Search => {
-                    match self
-                        .search_tab
-                        .ui_with_player(ui, &self.service, Some(&self.player_bar))
-                    {
-                        SearchTabAction::None => {}
-                        SearchTabAction::OpenEpisodePicker(song) => {
-                            self.episode_picker = Some(EpisodePickerDialog::new(song));
-                        }
-                        SearchTabAction::OpenTrackDetail(song) => {
-                            self.track_detail = Some(TrackDetailDialog::new(song));
-                        }
-                        SearchTabAction::PreviewPlay(song) => {
-                            self.start_preview_song(song);
-                        }
-                        SearchTabAction::PreviewTogglePause => {
-                            self.toggle_preview_pause();
-                        }
-                        SearchTabAction::PreviewSeek(ms) => {
-                            self.seek_preview(ms);
-                        }
-                        SearchTabAction::TasksEnqueued(tasks) => {
-                            self.on_tasks_enqueued(&tasks);
-                        }
-                        SearchTabAction::Status(msg) => {
-                            self.status_text = msg;
-                        }
-                    }
-                }
-                ActiveTab::Playlist => {
-                    match self.playlist_tab.ui_with_player(
+            .show(ctx, |ui| {
+                if self.player_bar.lyrics_panel_open && self.player_bar.snapshot.song.is_some() {
+                    immersive_action = self.player_bar.show_immersive_view(
                         ui,
                         &self.service,
-                        Some(&self.player_bar),
-                    ) {
-                        PlaylistTabAction::None => {}
-                        PlaylistTabAction::OpenTrackDetail(song) => {
-                            self.track_detail = Some(TrackDetailDialog::new(*song));
-                        }
-                        PlaylistTabAction::PreviewPlay(song) => {
-                            self.start_preview_song(*song);
-                        }
-                        PlaylistTabAction::PreviewTogglePause => {
-                            self.toggle_preview_pause();
-                        }
-                        PlaylistTabAction::TasksEnqueued(tasks) => {
-                            self.on_tasks_enqueued(&tasks);
-                        }
-                        PlaylistTabAction::Status(msg) => {
-                            self.status_text = msg;
-                        }
-                    }
+                        playing_cover_tex.as_ref(),
+                    );
+                    return;
                 }
-                ActiveTab::Downloads => {
-                    self.downloads_tab.ui(ui, &self.service);
-                    if let Some((song, path)) = self.downloads_tab.take_pending_preview() {
-                        self.start_preview_file(song, path);
-                    }
-                    if self.downloads_tab.history_dirty {
-                        self.refresh_download_history_cache();
-                    }
-                }
-                ActiveTab::Settings => match self.settings_tab.ui(ui, &self.service) {
-                    SettingsTabAction::None => {}
-                    SettingsTabAction::OpenCookieHelp => {
-                        self.cookie_help_open = true;
-                    }
-                    SettingsTabAction::OpenEnvDialog => {
-                        self.trigger_env_check(true);
-                    }
-                    SettingsTabAction::ConfigSaved => {
-                        let cfg = self.service.config();
-                        self.on_config_saved(&cfg);
-                    }
-                },
-            });
 
-        // Floating Synchronized LRC Lyrics Window
-        self.player_bar.show_lyrics_window(ctx, &self.service);
+                match self.active_tab {
+                    ActiveTab::Search => {
+                        match self.search_tab.ui_with_player(
+                            ui,
+                            &self.service,
+                            Some(&self.player_bar),
+                        ) {
+                            SearchTabAction::None => {}
+                            SearchTabAction::OpenEpisodePicker(song) => {
+                                self.episode_picker = Some(EpisodePickerDialog::new(song));
+                            }
+                            SearchTabAction::OpenTrackDetail(song) => {
+                                self.track_detail = Some(TrackDetailDialog::new(song));
+                            }
+                            SearchTabAction::PreviewPlay(song) => {
+                                let queue = self.search_tab.visible_songs();
+                                self.start_preview_from_queue(queue, song);
+                            }
+                            SearchTabAction::PreviewTogglePause => {
+                                self.toggle_preview_pause();
+                            }
+                            SearchTabAction::PreviewSeek(ms) => {
+                                self.seek_preview(ms);
+                            }
+                            SearchTabAction::TasksEnqueued(tasks) => {
+                                self.on_tasks_enqueued(&tasks);
+                            }
+                            SearchTabAction::Status(msg) => {
+                                self.status_text = msg;
+                            }
+                        }
+                    }
+                    ActiveTab::Playlist => {
+                        match self.playlist_tab.ui_with_player(
+                            ui,
+                            &self.service,
+                            Some(&self.player_bar),
+                        ) {
+                            PlaylistTabAction::None => {}
+                            PlaylistTabAction::OpenTrackDetail(song) => {
+                                self.track_detail = Some(TrackDetailDialog::new(*song));
+                            }
+                            PlaylistTabAction::PreviewPlay(song) => {
+                                let queue = self.playlist_tab.visible_songs();
+                                self.start_preview_from_queue(queue, *song);
+                            }
+                            PlaylistTabAction::PreviewTogglePause => {
+                                self.toggle_preview_pause();
+                            }
+                            PlaylistTabAction::TasksEnqueued(tasks) => {
+                                self.on_tasks_enqueued(&tasks);
+                            }
+                            PlaylistTabAction::Status(msg) => {
+                                self.status_text = msg;
+                            }
+                        }
+                    }
+                    ActiveTab::Downloads => {
+                        self.downloads_tab.ui(ui, &self.service);
+                        if let Some((song, path)) = self.downloads_tab.take_pending_preview() {
+                            self.start_preview_file(song, path);
+                        }
+                        if self.downloads_tab.history_dirty {
+                            self.refresh_download_history_cache();
+                        }
+                    }
+                    ActiveTab::Settings => match self.settings_tab.ui(ui, &self.service) {
+                        SettingsTabAction::None => {}
+                        SettingsTabAction::OpenCookieHelp => {
+                            self.cookie_help_open = true;
+                        }
+                        SettingsTabAction::OpenEnvDialog => {
+                            self.trigger_env_check(true);
+                        }
+                        SettingsTabAction::ConfigSaved => {
+                            let cfg = self.service.config();
+                            self.on_config_saved(&cfg);
+                        }
+                    },
+                }
+            });
+        self.handle_player_bar_action(immersive_action);
 
         // Modal Dialogs
         if let Some(mut picker) = self.episode_picker.take() {
@@ -1605,4 +1935,110 @@ impl eframe::App for GuiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
     }
+}
+
+impl GuiApp {
+    fn handle_player_bar_action(&mut self, action: PlayerBarAction) {
+        match action {
+            PlayerBarAction::None => {}
+            PlayerBarAction::PlaySong(song) => {
+                self.start_preview_song(song);
+            }
+            PlayerBarAction::DownloadSong(song) => {
+                let query = if !self.search_tab.current_keyword.trim().is_empty() {
+                    self.search_tab.current_keyword.clone()
+                } else {
+                    "preview".to_string()
+                };
+                match self
+                    .service
+                    .enqueue_downloads(std::slice::from_ref(&song), &query)
+                {
+                    Ok(tasks) if !tasks.is_empty() => {
+                        self.on_tasks_enqueued(&tasks);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.status_text = format!("加入下载队列失败: {err}");
+                    }
+                }
+            }
+            PlayerBarAction::OpenTrackDetail(song) => {
+                self.track_detail = Some(TrackDetailDialog::new(song));
+            }
+        }
+    }
+}
+
+fn render_sidebar_nav_item(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    badge: Option<&str>,
+    selected: bool,
+) -> egui::Response {
+    let t = active_theme();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            t.accent_soft
+        } else if resp.hovered() {
+            t.row_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+        }
+        if selected {
+            let pill = Rect::from_min_size(
+                pos2(rect.left() + 2.0, rect.top() + 9.0),
+                vec2(3.0, rect.height() - 18.0),
+            );
+            ui.painter()
+                .rect_filled(pill, CornerRadius::same(2), t.accent);
+        }
+
+        let fg = if selected {
+            t.accent
+        } else if resp.hovered() {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(16.0, 16.0));
+        paint_icon(ui.painter(), icon_rect, icon, fg);
+
+        let font_id = egui::FontId::proportional(13.5);
+        ui.painter().text(
+            pos2(rect.left() + 38.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font_id,
+            fg,
+        );
+
+        if let Some(b) = badge {
+            let b_font = egui::FontId::proportional(10.5);
+            let galley = ui.painter().layout_no_wrap(b.to_string(), b_font, t.accent);
+            let bw = galley.size().x + 10.0;
+            let bh = 18.0;
+            let br = Rect::from_min_size(
+                pos2(rect.right() - bw - 8.0, rect.center().y - bh * 0.5),
+                vec2(bw, bh),
+            );
+            ui.painter()
+                .rect_filled(br, CornerRadius::same(9), t.accent_soft);
+            ui.painter().galley(
+                pos2(
+                    br.center().x - galley.size().x * 0.5,
+                    br.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                t.accent,
+            );
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

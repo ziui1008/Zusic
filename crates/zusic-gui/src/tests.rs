@@ -1721,3 +1721,86 @@ fn test_clipboard_playlist_detection_dark_theme_and_global_shortcuts() {
 
     app.shutdown();
 }
+
+#[test]
+fn test_modern_accent_persistence_playback_queue_and_immersive_lyrics_render() {
+    use crate::player_bar::PlayMode;
+    use zusic_core::{AccentColor, PlaybackSnapshot, PlaybackStatus, ThemeMode};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    let egui_ctx = egui::Context::default();
+    assert_eq!(app.accent_color, AccentColor::Ocean);
+
+    app.set_accent_color(AccentColor::Rose, Some(&egui_ctx));
+    assert_eq!(app.accent_color, AccentColor::Rose);
+    assert_eq!(crate::theme::active_accent_color(), AccentColor::Rose);
+    let reloaded = AppConfig::load(Some(&cfg_path));
+    assert_eq!(reloaded.accent_color, AccentColor::Rose);
+
+    // Queue + play mode transitions (ListLoop -> SingleLoop -> Shuffle)
+    let songs = vec![
+        make_song("NeteaseMusicClient", "Track A", "a", "https://t/a.mp3"),
+        make_song("QQMusicClient", "Track B", "b", "https://t/b.mp3"),
+        make_song("KugouMusicClient", "Track C", "c", "https://t/c.mp3"),
+    ];
+    app.player_bar.set_queue(songs.clone(), 0);
+    assert_eq!(app.player_bar.play_mode, PlayMode::ListLoop);
+    let next1 = app.player_bar.next_song(true).unwrap();
+    assert_eq!(next1.song_name.as_deref(), Some("Track B"));
+    let prev1 = app.player_bar.prev_song().unwrap();
+    assert_eq!(prev1.song_name.as_deref(), Some("Track A"));
+
+    app.player_bar.cycle_play_mode();
+    assert_eq!(app.player_bar.play_mode, PlayMode::SingleLoop);
+    let auto_same = app.player_bar.next_song(false).unwrap();
+    assert_eq!(auto_same.song_name.as_deref(), Some("Track A"));
+
+    app.player_bar.cycle_play_mode();
+    assert_eq!(app.player_bar.play_mode, PlayMode::Shuffle);
+    let shuf = app.player_bar.next_song(true).unwrap();
+    assert_ne!(shuf.song_name.as_deref(), Some("Track A"));
+
+    // Headless render of unified bottom bar + immersive lyrics stage in Dark Rose theme
+    app.set_theme_mode(ThemeMode::Dark, Some(&egui_ctx));
+    let mut active_song = songs[0].clone();
+    active_song.lyric = Some("[00:00.00]First line\n[00:05.00]Second line".to_string());
+    app.player_bar.sync_snapshot(PlaybackSnapshot {
+        status: PlaybackStatus::Paused,
+        song: Some(active_song),
+        position_ms: 5200,
+        duration_ms: Some(180_000),
+        volume: 0.75,
+        muted: false,
+        can_seek: true,
+        error: None,
+    });
+    app.player_bar.lyrics_panel_open = true;
+    app.player_bar.queue_popup_open = true;
+    let _ = egui_ctx.run(egui::RawInput::default(), |ctx| {
+        let _ = app.player_bar.show_unified_bar(ctx, &app.service, None);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = app.player_bar.show_immersive_view(ui, &app.service, None);
+        });
+    });
+    assert_eq!(app.next_repaint_hint(), None);
+
+    app.set_theme_mode(ThemeMode::Light, Some(&egui_ctx));
+    app.set_accent_color(AccentColor::Ocean, Some(&egui_ctx));
+    app.shutdown();
+}

@@ -3,16 +3,25 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use egui_extras::{Column, TableBuilder};
+use egui::{vec2, Color32, CornerRadius, RichText, Sense};
 use zusic_app::ZusicAppService;
 use zusic_core::{AppEvent, DownloadTask, SongInfo, TaskStatus};
 
-use crate::search_tab::source_display_name;
+use crate::icons::{icon_button, paint_icon, Icon};
 use crate::table_utils::format_song_copy_text;
 use crate::theme::{
-    active_theme, glass_card_frame, glass_progress_bar, glass_progress_bar_colored,
-    glass_toolbar_frame, open_folder_in_explorer, reveal_file_in_explorer, task_status_zh,
+    active_theme, glass_pill_badge, micro_badge, open_folder_in_explorer, reveal_file_in_explorer,
+    source_short_name_zh, task_status_zh, thin_progress_bar,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DownloadFilter {
+    #[default]
+    All,
+    Active,
+    Completed,
+    Failed,
+}
 
 pub fn format_bytes(num: u64) -> String {
     if num == 0 {
@@ -49,6 +58,7 @@ pub struct DownloadsTab {
     pub history_count: usize,
     pub history_dirty: bool,
     pub pending_preview: Option<(SongInfo, PathBuf)>,
+    filter: DownloadFilter,
 }
 
 impl Default for DownloadsTab {
@@ -68,6 +78,7 @@ impl DownloadsTab {
             history_count: 0,
             history_dirty: false,
             pending_preview: None,
+            filter: DownloadFilter::All,
         }
     }
 
@@ -293,130 +304,216 @@ impl DownloadsTab {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, service: &ZusicAppService) {
+        let t = active_theme();
         let (active, total, overall_pct) = self.summary();
-
-        // Summary bar
-        glass_toolbar_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let summary_label = format!("{active} 进行中 / 共 {total} 项 · {overall_pct:.0}%");
-                ui.colored_label(active_theme().text_secondary, &summary_label);
-                ui.add_space(8.0);
-                let bar_w = ui.available_width().max(120.0);
-                glass_progress_bar(
-                    ui,
-                    (overall_pct / 100.0).clamp(0.0, 1.0) as f32,
-                    &format!("{overall_pct:.0}%"),
-                    bar_w,
-                    18.0,
-                );
-            });
-        });
-
-        ui.add_space(6.0);
-
-        // Action bar
-        let has_pausable_sel = self.selected_task_ids.iter().any(|tid| {
-            self.tasks
-                .get(tid)
-                .is_some_and(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading))
-        });
-        let has_resumable_sel = self.selected_task_ids.iter().any(|tid| {
-            self.tasks
-                .get(tid)
-                .is_some_and(|t| t.status == TaskStatus::Paused)
-        });
+        let completed_cnt = self
+            .tasks
+            .values()
+            .filter(|tk| tk.status == TaskStatus::Completed)
+            .count();
+        let failed_cnt = self
+            .tasks
+            .values()
+            .filter(|tk| matches!(tk.status, TaskStatus::Failed | TaskStatus::Cancelled))
+            .count();
         let has_any_pausable = self
             .tasks
             .values()
-            .any(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading));
-        let completed_preview_target = self.selected_task_ids.iter().find_map(|tid| {
-            let t = self.tasks.get(tid)?;
-            if t.status != TaskStatus::Completed {
-                return None;
-            }
-            let p = t.output_path.as_deref().map(PathBuf::from)?;
-            p.is_file().then(|| (t.song_info.clone(), p))
-        });
+            .any(|tk| matches!(tk.status, TaskStatus::Queued | TaskStatus::Downloading));
 
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    completed_preview_target.is_some(),
-                    egui::Button::new("▶ 试听本地"),
-                )
-                .clicked()
-            {
-                if let Some(target) = completed_preview_target {
-                    self.pending_preview = Some(target);
+        // 1. Clean Header: Title + Segmented Status Filter Pills + Compact Actions
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (flt, label) in [
+                (DownloadFilter::All, format!("全部 {total}")),
+                (DownloadFilter::Active, format!("进行中 {active}")),
+                (DownloadFilter::Completed, format!("已完成 {completed_cnt}")),
+                (DownloadFilter::Failed, format!("失败/取消 {failed_cnt}")),
+            ] {
+                let sel = self.filter == flt;
+                let btn = egui::Button::new(RichText::new(label).size(12.5).color(if sel {
+                    t.accent
+                } else {
+                    t.text_secondary
+                }))
+                .fill(if sel {
+                    t.accent_soft
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .corner_radius(CornerRadius::same(14));
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.filter = flt;
                 }
-            }
-            ui.separator();
-            if ui
-                .add_enabled(has_pausable_sel, egui::Button::new("暂停所选"))
-                .clicked()
-            {
-                self.pause_selected(service);
-            }
-            if ui
-                .add_enabled(has_resumable_sel, egui::Button::new("继续所选"))
-                .clicked()
-            {
-                self.resume_selected(service);
-            }
-            if ui
-                .add_enabled(has_any_pausable, egui::Button::new("全部暂停"))
-                .clicked()
-            {
-                self.pause_all(service);
-            }
-            ui.separator();
-            if ui.button("取消所选").clicked() {
-                self.cancel_selected(service);
-            }
-            if ui.button("全部取消").clicked() {
-                self.cancel_all(service);
-            }
-            if ui.button("重试失败项").clicked() {
-                self.retry_failed(service);
-            }
-            if ui.button("清除已完成").clicked() {
-                self.clear_completed(service);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("打开输出目录").clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("打开目录").size(12.0).color(t.text_primary),
+                        )
+                        .fill(t.input_bg)
+                        .corner_radius(CornerRadius::same(14)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     let _ = self.open_output_folder(service);
                 }
-                if self.history_count > 0 {
-                    if ui.button("清空历史").clicked() {
-                        match service.clear_download_history() {
-                            Ok(()) => {
-                                self.history_count = 0;
-                                self.history_dirty = true;
-                                self.last_error = None;
-                            }
-                            Err(err) => {
-                                self.last_error = Some(format!("清空下载历史失败: {err}"));
-                            }
+                if self.history_count > 0
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("清空历史 ({})", self.history_count))
+                                    .size(12.0)
+                                    .color(t.text_secondary),
+                            )
+                            .fill(Color32::TRANSPARENT),
+                        )
+                        .clicked()
+                {
+                    match service.clear_download_history() {
+                        Ok(()) => {
+                            self.history_count = 0;
+                            self.history_dirty = true;
+                            self.last_error = None;
+                        }
+                        Err(err) => {
+                            self.last_error = Some(format!("清空下载历史失败: {err}"));
                         }
                     }
-                    ui.colored_label(
-                        active_theme().text_secondary,
-                        format!("历史记录：{} 条", self.history_count),
-                    );
+                }
+                if completed_cnt > 0
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("清除已完成")
+                                    .size(12.0)
+                                    .color(t.text_secondary),
+                            )
+                            .fill(Color32::TRANSPARENT),
+                        )
+                        .clicked()
+                {
+                    self.clear_completed(service);
+                }
+                if failed_cnt > 0
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("重试失败").size(12.0).color(t.accent))
+                                .fill(t.accent_soft)
+                                .corner_radius(CornerRadius::same(14)),
+                        )
+                        .clicked()
+                {
+                    self.retry_failed(service);
+                }
+                if has_any_pausable
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("全部暂停").size(12.0).color(t.text_primary),
+                            )
+                            .fill(t.input_bg)
+                            .corner_radius(CornerRadius::same(14)),
+                        )
+                        .clicked()
+                {
+                    self.pause_all(service);
                 }
             });
         });
 
-        if let Some(ref err) = self.last_error {
-            ui.colored_label(active_theme().danger, err);
+        if active > 0 {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("总进度 {overall_pct:.0}%"))
+                        .size(11.5)
+                        .color(t.text_secondary),
+                );
+                ui.add_space(8.0);
+                thin_progress_bar(
+                    ui,
+                    (overall_pct / 100.0).clamp(0.0, 1.0) as f32,
+                    ui.available_width().max(120.0),
+                    4.0,
+                    t.accent,
+                );
+            });
         }
 
+        if let Some(ref err) = self.last_error {
+            ui.add_space(4.0);
+            ui.colored_label(t.danger, err);
+        }
+
+        ui.add_space(8.0);
+        let (sep_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter()
+            .rect_filled(sep_rect, CornerRadius::ZERO, t.divider);
         ui.add_space(6.0);
 
-        // 10-column live table
-        let avail_h = ui.available_height().max(180.0);
-        let row_count = self.task_order.len();
+        let filtered_ids: Vec<String> = self
+            .task_order
+            .iter()
+            .filter(|tid| {
+                let Some(task) = self.tasks.get(*tid) else {
+                    return false;
+                };
+                match self.filter {
+                    DownloadFilter::All => true,
+                    DownloadFilter::Active => matches!(
+                        task.status,
+                        TaskStatus::Queued
+                            | TaskStatus::Downloading
+                            | TaskStatus::Paused
+                            | TaskStatus::Tagging
+                    ),
+                    DownloadFilter::Completed => task.status == TaskStatus::Completed,
+                    DownloadFilter::Failed => {
+                        matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled)
+                    }
+                }
+            })
+            .cloned()
+            .collect();
+
+        if filtered_ids.is_empty() {
+            let avail_h = ui.available_height().max(180.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space((avail_h * 0.28).max(24.0));
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(icon_rect, CornerRadius::same(14), t.input_bg);
+                paint_icon(
+                    ui.painter(),
+                    egui::Rect::from_center_size(icon_rect.center(), vec2(24.0, 24.0)),
+                    Icon::Download,
+                    t.text_muted,
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("当前没有下载任务")
+                        .size(15.5)
+                        .strong()
+                        .color(t.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("在搜索结果或歌单页点击下载图标，任务会在此显示并支持断点续传")
+                        .size(12.0)
+                        .color(t.text_muted),
+                );
+            });
+            return;
+        }
+
         let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let mut clicked_id: Option<String> = None;
         let mut reveal_path: Option<String> = None;
@@ -425,269 +522,340 @@ impl DownloadsTab {
         let mut ctx_cancel_id: Option<String> = None;
         let mut ctx_retry_failed = false;
         let mut ctx_preview: Option<(SongInfo, PathBuf)> = None;
-        let t = active_theme();
 
-        glass_card_frame()
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_height(avail_h - 16.0);
-                TableBuilder::new(ui)
-                    .striped(true)
-                    .resizable(true)
-                    .sense(egui::Sense::click())
-                    .max_scroll_height(avail_h - 24.0)
-                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(
-                        Column::initial(130.0)
-                            .at_least(75.0)
-                            .resizable(true)
-                            .clip(true),
-                    ) // Title
-                    .column(
-                        Column::initial(92.0)
-                            .at_least(60.0)
-                            .resizable(true)
-                            .clip(true),
-                    ) // Artists
-                    .column(Column::initial(78.0).at_least(56.0).clip(true)) // Source
-                    .column(Column::initial(48.0).at_least(38.0).clip(true)) // Format
-                    .column(Column::initial(104.0).at_least(86.0).clip(true)) // Progress
-                    .column(Column::initial(102.0).at_least(72.0).clip(true)) // Size
-                    .column(Column::initial(72.0).at_least(54.0).clip(true)) // Speed
-                    .column(Column::initial(66.0).at_least(54.0).clip(true)) // Status
-                    .column(
-                        Column::initial(150.0)
-                            .at_least(90.0)
-                            .resizable(true)
-                            .clip(true),
-                    ) // Save Path
-                    .column(Column::remainder().at_least(75.0).clip(true)) // Message
-                    .header(24.0, |mut header| {
-                        for title in [
-                            "歌曲名",
-                            "歌手",
-                            "来源",
-                            "格式",
-                            "进度",
-                            "大小",
-                            "速度",
-                            "状态",
-                            "保存路径",
-                            "说明",
-                        ] {
-                            header.col(|ui| {
-                                ui.strong(title);
-                            });
+        let row_h = 58.0_f32;
+        egui::ScrollArea::vertical()
+            .id_salt("modern_downloads_task_list")
+            .show_rows(ui, row_h, filtered_ids.len(), |ui, range| {
+                ui.set_width(ui.available_width());
+                for pos in range {
+                    let tid = &filtered_ids[pos];
+                    let Some(task) = self.tasks.get(tid) else {
+                        continue;
+                    };
+                    let is_sel = self.selected_task_ids.contains(tid);
+                    let song = &task.song_info;
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                    let hovered = ui.rect_contains_pointer(row_rect);
+
+                    if ui.is_rect_visible(row_rect) {
+                        let bg = if is_sel {
+                            t.selected_bg
+                        } else if hovered {
+                            t.row_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter()
+                                .rect_filled(row_rect, CornerRadius::same(10), bg);
                         }
-                    })
-                    .body(|body| {
-                        body.rows(24.0, row_count, |mut row| {
-                            let idx = row.index();
-                            let tid = &self.task_order[idx];
-                            let Some(task) = self.tasks.get(tid) else {
-                                return;
-                            };
 
-                            let is_sel = self.selected_task_ids.contains(tid);
-                            row.set_selected(is_sel);
+                        let inner = row_rect.shrink2(vec2(12.0, 6.0));
+                        let total_w = inner.width().max(420.0);
+                        let left_w = (total_w * 0.44).clamp(180.0, 380.0);
+                        let actions_w = 136.0_f32;
+                        let mid_w = (total_w - left_w - actions_w - 16.0).max(140.0);
 
-                            let song = &task.song_info;
-                            let size_str = if task.total_bytes > 0 {
-                                format!(
-                                    "{} / {}",
-                                    format_bytes(task.bytes_downloaded),
-                                    format_bytes(task.total_bytes)
-                                )
-                            } else {
-                                format_bytes(task.bytes_downloaded)
-                            };
-                            let msg = task
-                                .error_message
-                                .as_deref()
-                                .or_else(|| self.warnings.get(tid).map(String::as_str))
-                                .unwrap_or("");
-                            let status_color = match task.status {
-                                TaskStatus::Completed => t.success,
-                                TaskStatus::Failed => t.danger,
-                                TaskStatus::Paused | TaskStatus::Cancelled => t.warning,
-                                _ => t.text_primary,
-                            };
+                        let mut rui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        rui.spacing_mut().item_spacing.x = 8.0;
 
-                            row.col(|ui| {
+                        // Left: Title + Format/Source + Artist & Path/Message
+                        rui.allocate_ui_with_layout(
+                            vec2(left_w, inner.height()),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                song.song_name.as_deref().unwrap_or("未知歌曲"),
+                                            )
+                                            .size(13.5)
+                                            .strong()
+                                            .color(t.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if let Some(ext) =
+                                        song.ext.as_deref().filter(|e| !e.trim().is_empty())
+                                    {
+                                        micro_badge(
+                                            ui,
+                                            &ext.to_ascii_uppercase(),
+                                            t.text_secondary,
+                                            t.input_bg,
+                                        );
+                                    }
+                                    if let Some(sid) = song.source.as_deref() {
+                                        micro_badge(
+                                            ui,
+                                            source_short_name_zh(sid, sid),
+                                            t.accent,
+                                            t.accent_soft,
+                                        );
+                                    }
+                                });
+
+                                let msg = task
+                                    .error_message
+                                    .as_deref()
+                                    .or_else(|| self.warnings.get(tid).map(String::as_str))
+                                    .filter(|m| !m.trim().is_empty());
+                                let sub = if let Some(m) = msg {
+                                    format!("{} · {m}", song.singers.as_deref().unwrap_or("—"))
+                                } else {
+                                    song.singers.as_deref().unwrap_or("—").to_string()
+                                };
+                                let sub_col = if task.status == TaskStatus::Failed {
+                                    t.danger
+                                } else {
+                                    t.text_muted
+                                };
                                 ui.add(
-                                    egui::Label::new(song.song_name.as_deref().unwrap_or("未知"))
+                                    egui::Label::new(RichText::new(sub).size(11.5).color(sub_col))
                                         .truncate(),
                                 );
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(song.singers.as_deref().unwrap_or(""))
-                                        .truncate(),
-                                );
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(source_display_name(
-                                        service,
-                                        song.source.as_deref(),
-                                    ))
-                                    .truncate(),
-                                );
-                            });
-                            row.col(|ui| {
+                            },
+                        );
+
+                        // Middle: Sleek progress bar + size / speed / status
+                        rui.allocate_ui_with_layout(
+                            vec2(mid_w, inner.height()),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.add_space(4.0);
+                                let (frac, bar_col) = match task.status {
+                                    TaskStatus::Queued => (0.0, t.accent),
+                                    TaskStatus::Downloading => (
+                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
+                                        t.accent,
+                                    ),
+                                    TaskStatus::Paused => (
+                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
+                                        t.warning,
+                                    ),
+                                    TaskStatus::Tagging => (0.98, t.accent),
+                                    TaskStatus::Completed => (1.0, t.success),
+                                    TaskStatus::Failed => (
+                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
+                                        t.danger,
+                                    ),
+                                    TaskStatus::Cancelled => (
+                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
+                                        t.text_muted,
+                                    ),
+                                };
+                                thin_progress_bar(ui, frac, mid_w, 5.0, bar_col);
+
+                                let size_str = if task.total_bytes > 0 {
+                                    format!(
+                                        "{} / {}",
+                                        format_bytes(task.bytes_downloaded),
+                                        format_bytes(task.total_bytes)
+                                    )
+                                } else {
+                                    format_bytes(task.bytes_downloaded)
+                                };
+                                let detail = if task.status == TaskStatus::Downloading {
+                                    format!(
+                                        "{:.0}% · {} · {}",
+                                        task.progress_pct.clamp(0.0, 100.0),
+                                        size_str,
+                                        format_speed(task.speed_bps)
+                                    )
+                                } else {
+                                    format!("{} · {size_str}", task_status_zh(task.status))
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        song.ext.as_deref().unwrap_or("").to_ascii_uppercase(),
+                                        RichText::new(detail)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(t.text_secondary),
                                     )
                                     .truncate(),
                                 );
-                            });
-                            row.col(|ui| {
-                                let bar_w = ui.available_width().max(86.0);
+                            },
+                        );
+
+                        // Right: Status badge & inline vector controls
+                        rui.allocate_ui_with_layout(
+                            vec2(actions_w, inner.height()),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
                                 match task.status {
-                                    TaskStatus::Queued => {
-                                        glass_progress_bar(ui, 0.0, "排队中", bar_w, 16.0);
+                                    TaskStatus::Completed => {
+                                        if let Some(ref p) = task.output_path {
+                                            if !p.is_empty()
+                                                && icon_button(
+                                                    ui,
+                                                    Icon::Folder,
+                                                    28.0,
+                                                    14.0,
+                                                    false,
+                                                    "在资源管理器中定位文件",
+                                                )
+                                                .clicked()
+                                            {
+                                                reveal_path = Some(p.clone());
+                                            }
+                                            let pb = PathBuf::from(p);
+                                            if pb.is_file()
+                                                && icon_button(
+                                                    ui,
+                                                    Icon::Play,
+                                                    28.0,
+                                                    13.0,
+                                                    false,
+                                                    "试听本地文件",
+                                                )
+                                                .clicked()
+                                            {
+                                                ctx_preview = Some((song.clone(), pb));
+                                            }
+                                        }
+                                        glass_pill_badge(ui, "已完成", t.success, t.success_soft);
                                     }
-                                    TaskStatus::Downloading => {
-                                        let pct = task.progress_pct.clamp(0.0, 100.0);
-                                        glass_progress_bar(
+                                    TaskStatus::Queued | TaskStatus::Downloading => {
+                                        if icon_button(
                                             ui,
-                                            (pct / 100.0) as f32,
-                                            &format!("{pct:.1}%"),
-                                            bar_w,
-                                            16.0,
-                                        );
+                                            Icon::Close,
+                                            26.0,
+                                            12.0,
+                                            false,
+                                            "取消下载",
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx_cancel_id = Some(tid.clone());
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            Icon::Pause,
+                                            28.0,
+                                            13.0,
+                                            false,
+                                            "暂停下载",
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx_pause_id = Some(tid.clone());
+                                        }
                                     }
                                     TaskStatus::Paused => {
-                                        let pct = task.progress_pct.clamp(0.0, 100.0);
-                                        glass_progress_bar_colored(
+                                        if icon_button(
                                             ui,
-                                            (pct / 100.0) as f32,
-                                            &format!("已暂停 {pct:.0}%"),
-                                            bar_w,
-                                            16.0,
-                                            t.warning,
-                                        );
-                                    }
-                                    TaskStatus::Tagging => {
-                                        glass_progress_bar(ui, 0.98, "写入标签", bar_w, 16.0);
-                                    }
-                                    TaskStatus::Completed => {
-                                        glass_progress_bar_colored(
-                                            ui, 1.0, "100%", bar_w, 16.0, t.success,
-                                        );
+                                            Icon::Close,
+                                            26.0,
+                                            12.0,
+                                            false,
+                                            "取消下载",
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx_cancel_id = Some(tid.clone());
+                                        }
+                                        if icon_button(ui, Icon::Play, 28.0, 13.0, true, "继续下载")
+                                            .clicked()
+                                        {
+                                            ctx_resume_id = Some(tid.clone());
+                                        }
                                     }
                                     TaskStatus::Failed => {
-                                        glass_progress_bar_colored(
+                                        if icon_button(
                                             ui,
-                                            (task.progress_pct.clamp(0.0, 100.0) / 100.0) as f32,
-                                            "失败",
-                                            bar_w,
-                                            16.0,
-                                            t.danger,
-                                        );
+                                            Icon::Retry,
+                                            28.0,
+                                            14.0,
+                                            false,
+                                            "重试失败项",
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx_retry_failed = true;
+                                        }
+                                        glass_pill_badge(ui, "失败", t.danger, t.danger_soft);
+                                    }
+                                    TaskStatus::Tagging => {
+                                        glass_pill_badge(ui, "写入标签", t.accent, t.accent_soft);
                                     }
                                     TaskStatus::Cancelled => {
-                                        glass_progress_bar_colored(
-                                            ui,
-                                            (task.progress_pct.clamp(0.0, 100.0) / 100.0) as f32,
-                                            "已取消",
-                                            bar_w,
-                                            16.0,
-                                            t.text_secondary,
-                                        );
+                                        glass_pill_badge(ui, "已取消", t.text_muted, t.input_bg);
                                     }
                                 }
-                            });
-                            row.col(|ui| {
-                                ui.add(egui::Label::new(size_str).truncate());
-                            });
-                            row.col(|ui| {
-                                ui.add(egui::Label::new(format_speed(task.speed_bps)).truncate());
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(task_status_zh(task.status))
-                                            .color(status_color),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(task.output_path.as_deref().unwrap_or(""))
-                                        .truncate(),
-                                );
-                            });
-                            row.col(|ui| {
-                                ui.add(egui::Label::new(msg).truncate());
-                            });
+                            },
+                        );
+                    }
 
-                            let resp = row.response();
-                            if resp.clicked() {
-                                clicked_id = Some(tid.clone());
+                    if row_resp.clicked() {
+                        clicked_id = Some(tid.clone());
+                    }
+                    if row_resp.double_clicked() && task.status == TaskStatus::Completed {
+                        if let Some(ref p) = task.output_path {
+                            let pb = PathBuf::from(p);
+                            if pb.is_file() {
+                                ctx_preview = Some((song.clone(), pb));
+                            } else if !p.is_empty() {
+                                reveal_path = Some(p.clone());
                             }
-                            if resp.double_clicked() && task.status == TaskStatus::Completed {
-                                if let Some(ref p) = task.output_path {
-                                    if !p.is_empty() {
-                                        reveal_path = Some(p.clone());
-                                    }
+                        }
+                    }
+
+                    let row_tid = tid.clone();
+                    let row_status = task.status;
+                    let row_path = task.output_path.clone();
+                    let row_song = song.clone();
+                    row_resp.context_menu(|ui| {
+                        if row_status == TaskStatus::Completed {
+                            if let Some(ref p) = row_path {
+                                let pb = PathBuf::from(p);
+                                if pb.is_file() && ui.button("试听本地").clicked() {
+                                    ctx_preview = Some((row_song.clone(), pb));
+                                    ui.close_menu();
+                                }
+                                if !p.is_empty() && ui.button("在资源管理器中定位").clicked()
+                                {
+                                    reveal_path = Some(p.clone());
+                                    ui.close_menu();
                                 }
                             }
-                            let row_tid = tid.clone();
-                            let row_status = task.status;
-                            let row_path = task.output_path.clone();
-                            let row_song = song.clone();
-                            resp.context_menu(|ui| {
-                                if row_status == TaskStatus::Completed {
-                                    if let Some(ref p) = row_path {
-                                        let pb = PathBuf::from(p);
-                                        if pb.is_file() && ui.button("▶ 试听本地").clicked() {
-                                            ctx_preview = Some((row_song.clone(), pb));
-                                            ui.close_menu();
-                                        }
-                                        if !p.is_empty()
-                                            && ui.button("📂 在资源管理器中定位").clicked()
-                                        {
-                                            reveal_path = Some(p.clone());
-                                            ui.close_menu();
-                                        }
-                                    }
-                                }
-                                if matches!(
-                                    row_status,
-                                    TaskStatus::Queued | TaskStatus::Downloading
-                                ) && ui.button("⏸ 暂停任务").clicked()
-                                {
-                                    ctx_pause_id = Some(row_tid.clone());
-                                    ui.close_menu();
-                                }
-                                if row_status == TaskStatus::Paused
-                                    && ui.button("▶ 继续任务").clicked()
-                                {
-                                    ctx_resume_id = Some(row_tid.clone());
-                                    ui.close_menu();
-                                }
-                                if row_status == TaskStatus::Failed
-                                    && ui.button("🔄 重试失败项").clicked()
-                                {
-                                    ctx_retry_failed = true;
-                                    ui.close_menu();
-                                }
-                                if !row_status.is_terminal() && ui.button("⏹ 取消任务").clicked()
-                                {
-                                    ctx_cancel_id = Some(row_tid.clone());
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button("📋 复制歌名与歌手").clicked() {
-                                    ui.ctx().copy_text(format_song_copy_text(&row_song));
-                                    ui.close_menu();
-                                }
-                            });
-                        });
+                        }
+                        if matches!(row_status, TaskStatus::Queued | TaskStatus::Downloading)
+                            && ui.button("暂停任务").clicked()
+                        {
+                            ctx_pause_id = Some(row_tid.clone());
+                            ui.close_menu();
+                        }
+                        if row_status == TaskStatus::Paused && ui.button("继续任务").clicked() {
+                            ctx_resume_id = Some(row_tid.clone());
+                            ui.close_menu();
+                        }
+                        if row_status == TaskStatus::Failed && ui.button("重试失败项").clicked()
+                        {
+                            ctx_retry_failed = true;
+                            ui.close_menu();
+                        }
+                        if !row_status.is_terminal() && ui.button("取消任务").clicked() {
+                            ctx_cancel_id = Some(row_tid.clone());
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("复制歌名与歌手").clicked() {
+                            ui.ctx().copy_text(format_song_copy_text(&row_song));
+                            ui.close_menu();
+                        }
                     });
+                }
             });
 
         if let Some(tid) = clicked_id {

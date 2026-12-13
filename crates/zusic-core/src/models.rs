@@ -148,6 +148,47 @@ impl ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Ocean,
+    Emerald,
+    Rose,
+    Amber,
+    Violet,
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 5] = [
+        Self::Ocean,
+        Self::Emerald,
+        Self::Rose,
+        Self::Amber,
+        Self::Violet,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ocean => "ocean",
+            Self::Emerald => "emerald",
+            Self::Rose => "rose",
+            Self::Amber => "amber",
+            Self::Violet => "violet",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ocean => Self::Emerald,
+            Self::Emerald => Self::Rose,
+            Self::Rose => Self::Amber,
+            Self::Amber => Self::Violet,
+            Self::Violet => Self::Ocean,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaybackStatus {
     #[default]

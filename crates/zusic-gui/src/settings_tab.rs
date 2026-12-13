@@ -3,14 +3,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+use egui::{vec2, CornerRadius, RichText, Sense, Stroke};
 use zusic_app::ZusicAppService;
 use zusic_core::{
-    AppConfig, CookieInput, ProxyConfig, QualityPreference, SourceOverrideConfig, ThemeMode,
+    AccentColor, AppConfig, CookieInput, ProxyConfig, QualityPreference, SourceOverrideConfig,
+    ThemeMode,
 };
 
+use crate::icons::{paint_icon, Icon};
 use crate::theme::{
-    active_theme, glass_card_frame, glass_toolbar_frame, quality_preference_zh,
-    source_display_name_zh, theme_mode_zh,
+    accent_color_zh, accent_swatch_color, active_theme, glass_card_frame, glass_toolbar_frame,
+    quality_preference_zh, section_card_frame, source_display_name_zh, theme_mode_zh,
 };
 
 pub const GLOBAL_OVERRIDE_KEY: &str = "Global";
@@ -111,6 +114,7 @@ pub struct SettingsTab {
     pub work_dir: String,
     pub quality_preference: QualityPreference,
     pub theme_mode: ThemeMode,
+    pub accent_color: AccentColor,
     pub organize_by_source_and_query: bool,
     pub search_size_per_source: usize,
     pub default_threads: usize,
@@ -163,6 +167,7 @@ impl SettingsTab {
             work_dir: String::new(),
             quality_preference: QualityPreference::default(),
             theme_mode: ThemeMode::default(),
+            accent_color: AccentColor::default(),
             organize_by_source_and_query: true,
             search_size_per_source: 5,
             default_threads: 5,
@@ -245,6 +250,7 @@ impl SettingsTab {
         self.work_dir = cfg.work_dir.clone();
         self.quality_preference = cfg.quality_preference;
         self.theme_mode = cfg.theme_mode;
+        self.accent_color = cfg.accent_color;
         self.organize_by_source_and_query = cfg.organize_by_source_and_query;
         self.search_size_per_source = cfg.search_size_per_source.max(1);
         self.default_threads = cfg.default_threads.max(1);
@@ -530,6 +536,7 @@ impl SettingsTab {
         new_cfg.work_dir = work_dir;
         new_cfg.quality_preference = self.quality_preference;
         new_cfg.theme_mode = self.theme_mode;
+        new_cfg.accent_color = self.accent_color;
         new_cfg.organize_by_source_and_query = self.organize_by_source_and_query;
         new_cfg.search_size_per_source = self.search_size_per_source.max(1);
         new_cfg.strict_limit_search_size_per_page = self.strict_limit_search_size_per_page;
@@ -603,6 +610,108 @@ impl SettingsTab {
         egui::ScrollArea::vertical()
             .id_salt("settings_tab_scroll")
             .show(ui, |ui| {
+                // Visual Appearance & Theme Swatches Card (Pure Light / Deep Obsidian + 5 Accents)
+                let t = active_theme();
+                section_card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("外观与主题")
+                                .size(14.5)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("极简纯净白 / 深邃暗黑双底色 · 5 种强调色实时生效")
+                                .size(12.0)
+                                .color(t.text_muted),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(RichText::new("底色模式").size(12.5).color(t.text_secondary));
+                        for mode in ThemeMode::ALL {
+                            let selected = self.theme_mode == mode;
+                            let btn = egui::Button::new(
+                                RichText::new(theme_mode_zh(mode))
+                                    .size(12.5)
+                                    .color(if selected {
+                                        t.accent_text
+                                    } else {
+                                        t.text_primary
+                                    }),
+                            )
+                            .fill(if selected { t.accent } else { t.bg })
+                            .stroke(if selected {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0_f32, t.divider)
+                            })
+                            .corner_radius(CornerRadius::same(16));
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                                && self.theme_mode != mode
+                            {
+                                self.theme_mode = mode;
+                                if let Ok(cfg) = service.set_theme_mode(mode, true) {
+                                    self.working_config.theme_mode = cfg.theme_mode;
+                                    action = SettingsTabAction::ConfigSaved;
+                                }
+                            }
+                        }
+
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new("主题强调色")
+                                .size(12.5)
+                                .color(t.text_secondary),
+                        );
+                        for accent in AccentColor::ALL {
+                            let swatch = accent_swatch_color(accent, self.theme_mode);
+                            let selected = self.accent_color == accent;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                let p = ui.painter();
+                                p.circle_filled(rect.center(), 10.5, swatch);
+                                if selected {
+                                    p.circle_stroke(
+                                        rect.center(),
+                                        12.5,
+                                        Stroke::new(1.8_f32, swatch),
+                                    );
+                                    paint_icon(
+                                        p,
+                                        egui::Rect::from_center_size(
+                                            rect.center(),
+                                            vec2(11.0, 11.0),
+                                        ),
+                                        Icon::Check,
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                            }
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(accent_color_zh(accent))
+                                .clicked()
+                                && self.accent_color != accent
+                            {
+                                self.accent_color = accent;
+                                if let Ok(cfg) = service.set_accent_color(accent, true) {
+                                    self.working_config.accent_color = cfg.accent_color;
+                                    action = SettingsTabAction::ConfigSaved;
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
                 // Top 2-column grid
                 ui.columns(2, |cols| {
                     // Left: General & Output
