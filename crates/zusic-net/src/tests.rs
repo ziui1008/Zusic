@@ -89,14 +89,29 @@ fn test_hosts_matching_and_golden() {
     );
     assert_eq!(obtain_hostname(""), None);
 
-    assert!(host_matches_suffix(Some("music.163.com"), NETEASE_MUSIC_HOSTS));
+    assert!(host_matches_suffix(
+        Some("music.163.com"),
+        NETEASE_MUSIC_HOSTS
+    ));
     assert!(host_matches_suffix(Some("sub.y.qq.com"), QQ_MUSIC_HOSTS));
-    assert!(host_matches_suffix(Some("www.kugou.com"), KUGOU_MUSIC_HOSTS));
+    assert!(host_matches_suffix(
+        Some("www.kugou.com"),
+        KUGOU_MUSIC_HOSTS
+    ));
     assert!(host_matches_suffix(Some("m.kuwo.cn"), KUWO_MUSIC_HOSTS));
     assert!(host_matches_suffix(Some("music.migu.cn"), MIGU_MUSIC_HOSTS));
-    assert!(host_matches_suffix(Some("music.91q.com"), QIANQIAN_MUSIC_HOSTS));
-    assert!(host_matches_suffix(Some("www.bilibili.com"), BILIBILI_HOSTS));
-    assert!(host_matches_suffix(Some("www.ximalaya.com"), XIMALAYA_HOSTS));
+    assert!(host_matches_suffix(
+        Some("music.91q.com"),
+        QIANQIAN_MUSIC_HOSTS
+    ));
+    assert!(host_matches_suffix(
+        Some("www.bilibili.com"),
+        BILIBILI_HOSTS
+    ));
+    assert!(host_matches_suffix(
+        Some("www.ximalaya.com"),
+        XIMALAYA_HOSTS
+    ));
     assert!(!host_matches_suffix(
         Some("evil-music.163.com.attacker.example"),
         NETEASE_MUSIC_HOSTS
@@ -111,10 +126,7 @@ fn test_hosts_matching_and_golden() {
             Some(case["expected_host"].as_str().unwrap())
         );
         if let Some(m) = case["matches_netease"].as_bool() {
-            assert_eq!(
-                host_matches_suffix(host.as_deref(), NETEASE_MUSIC_HOSTS),
-                m
-            );
+            assert_eq!(host_matches_suffix(host.as_deref(), NETEASE_MUSIC_HOSTS), m);
         }
         if let Some(m) = case["matches_qq"].as_bool() {
             assert_eq!(host_matches_suffix(host.as_deref(), QQ_MUSIC_HOSTS), m);
@@ -140,10 +152,7 @@ async fn test_http_client_concurrent_isolated_requests_and_owned_options() {
     source_overrides.insert(
         "NeteaseMusicClient".to_string(),
         SourceOverrideConfig {
-            search_cookies: CookieInput::Map(BTreeMap::from([(
-                "MUSIC_U".into(),
-                "u1".into(),
-            )])),
+            search_cookies: CookieInput::Map(BTreeMap::from([("MUSIC_U".into(), "u1".into())])),
             headers: BTreeMap::from([("Referer".into(), "https://music.163.com/".into())]),
             ..Default::default()
         },
@@ -175,7 +184,11 @@ async fn test_http_client_concurrent_isolated_requests_and_owned_options() {
                 ..Default::default()
             };
             let resp = c
-                .get(&format!("https://example.com/{idx}"), opts, CancellationToken::new())
+                .get(
+                    &format!("https://example.com/{idx}"),
+                    opts,
+                    CancellationToken::new(),
+                )
                 .await
                 .unwrap();
             assert_eq!(resp.status_code, 200);
@@ -656,7 +669,8 @@ async fn test_audio_probe_head_get_and_magic_sniffing() {
 
 #[test]
 fn test_audio_and_text_helpers_and_golden() {
-    let raw_lrc = "\u{feff}[00:01.00]\r\n[00:02.50]Hello World\r\n[00:05.00]  \n[01:02.300]Line Two\n";
+    let raw_lrc =
+        "\u{feff}[00:01.00]\r\n[00:02.50]Hello World\r\n[00:05.00]  \n[01:02.300]Line Two\n";
     let cleaned = clean_lrc(Some(raw_lrc));
     assert_eq!(cleaned, "[00:02.50]Hello World\n[01:02.300]Line Two");
     let dur = extract_duration_seconds_from_lrc(Some(&cleaned)).unwrap();
@@ -664,7 +678,10 @@ fn test_audio_and_text_helpers_and_golden() {
 
     // Pure-music placeholders, credit-only lines, and [99:00.00] sentinels must NOT produce bogus 5s/99m durations
     let instrumental_lrc = "[00:00.00] 编曲 : Richard Clayderman\n[00:01.00] 制作人 : Richard Clayderman\n[00:02.00] 作曲 : Paul de Senneville\n[00:05.00]纯音乐，请欣赏\n";
-    assert_eq!(extract_duration_seconds_from_lrc(Some(instrumental_lrc)), None);
+    assert_eq!(
+        extract_duration_seconds_from_lrc(Some(instrumental_lrc)),
+        None
+    );
     let sentinel_lrc = "[00:00.00]此歌曲为没有填词的纯音乐，请您欣赏\n[99:00.00]纯音乐，请欣赏\n";
     assert_eq!(extract_duration_seconds_from_lrc(Some(sentinel_lrc)), None);
 
@@ -712,10 +729,10 @@ fn test_audio_and_text_helpers_and_golden() {
         serde_json::json!({"name": "test"})
     );
 
-    let nested = serde_json::json!({"data": {"items": [{"url": "u1"}, {"url": "u2"}, {"url": "u1"}]}});
+    let nested =
+        serde_json::json!({"data": {"items": [{"url": "u1"}, {"url": "u2"}, {"url": "u1"}]}});
     assert_eq!(
-        safe_extract_from_dict(&nested, &["data", "items", "0", "url"])
-            .and_then(|v| v.as_str()),
+        safe_extract_from_dict(&nested, &["data", "items", "0", "url"]).and_then(|v| v.as_str()),
         Some("u1")
     );
     assert_eq!(safe_extract_from_dict(&nested, &["missing"]), None);
@@ -971,7 +988,11 @@ async fn test_http_request_options_min_timeout_clamping_respects_overrides() {
         ..Default::default()
     };
     client_default
-        .get("https://example.com/fast", fast_opts, CancellationToken::new())
+        .get(
+            "https://example.com/fast",
+            fast_opts,
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
 
@@ -990,7 +1011,11 @@ async fn test_http_request_options_min_timeout_clamping_respects_overrides() {
         ..Default::default()
     };
     client_small
-        .get("https://example.com/small", fast_opts2, CancellationToken::new())
+        .get(
+            "https://example.com/small",
+            fast_opts2,
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
 
@@ -1076,10 +1101,7 @@ async fn test_p0_cookie_isolation_206_range_size_and_non_retryable_404() {
         "content-range".to_string(),
         "bytes 0-8191/12345678".to_string(),
     );
-    assert_eq!(
-        AudioProbe::parse_size_from_headers(&hdrs),
-        Some(12_345_678)
-    );
+    assert_eq!(AudioProbe::parse_size_from_headers(&hdrs), Some(12_345_678));
 
     // 3. Permanent 404 does not burn retries
     let attempts = Arc::new(AtomicUsize::new(0));

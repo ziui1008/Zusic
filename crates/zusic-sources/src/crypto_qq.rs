@@ -169,7 +169,9 @@ impl Default for Device {
             device: "sagit".to_string(),
             board: "eomam".to_string(),
             model: "MI 6".to_string(),
-            fingerprint: format!("xiaomi/iarim/sagit:10/eomam.200122.001/{rand7}:user/release-keys"),
+            fingerprint: format!(
+                "xiaomi/iarim/sagit:10/eomam.200122.001/{rand7}:user/release-keys"
+            ),
             boot_id: Uuid::new_v4().to_string(),
             proc_version: format!("Linux 5.4.0-54-generic-{suffix} (android-build@google.com)"),
             imei,
@@ -508,23 +510,17 @@ impl QQCryptoUtils {
             5.0
         };
 
-        let (result, expires_at) = match Self::fetch_qimei_inner(
-            client,
-            ver,
-            dev,
-            request_overrides,
-            cancel,
-            eff_timeout,
-        )
-        .await
-        {
-            Ok(res) => (res, None),
-            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(_) => (
-                QimeiResult::default(),
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
-            ),
-        };
+        let (result, expires_at) =
+            match Self::fetch_qimei_inner(client, ver, dev, request_overrides, cancel, eff_timeout)
+                .await
+            {
+                Ok(res) => (res, None),
+                Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
+                Err(_) => (
+                    QimeiResult::default(),
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+                ),
+            };
 
         *cached_guard = Some((result.clone(), expires_at));
         Ok(result)
@@ -550,8 +546,11 @@ impl QQCryptoUtils {
 
         let rsa_enc = Self::rsa_encrypt(crypt_key.as_bytes())?;
         let key = BASE64_STANDARD.encode(rsa_enc);
-        let payload_bytes = serde_json::to_string(&payload).unwrap_or_default().into_bytes();
-        let params = BASE64_STANDARD.encode(Self::aes_encrypt(crypt_key.as_bytes(), &payload_bytes));
+        let payload_bytes = serde_json::to_string(&payload)
+            .unwrap_or_default()
+            .into_bytes();
+        let params =
+            BASE64_STANDARD.encode(Self::aes_encrypt(crypt_key.as_bytes(), &payload_bytes));
         let extra = format!("{{\"appKey\":\"{APP_KEY}\"}}");
         let ts_ms_str = (ts * 1000).to_string();
         let sign = Self::calc_md5(&[
@@ -615,10 +614,7 @@ impl QQCryptoUtils {
             .await?;
 
         let outer = resp2json(&resp.bytes().await?);
-        let inner_str = outer
-            .get("data")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let inner_str = outer.get("data").and_then(|v| v.as_str()).unwrap_or("");
         let inner_val: Value = serde_json::from_str(inner_str).unwrap_or(Value::Null);
         let data = inner_val.get("data").unwrap_or(&Value::Null);
         let q16 = data
@@ -682,7 +678,10 @@ impl QQCryptoUtils {
             if cred.musicid != 0 && !cred.musickey.is_empty() {
                 common.insert("qq".to_string(), json!(cred.musicid.to_string()));
                 common.insert("authst".to_string(), json!(cred.musickey));
-                common.insert("tmeLoginType".to_string(), json!(cred.login_type.to_string()));
+                common.insert(
+                    "tmeLoginType".to_string(),
+                    json!(cred.login_type.to_string()),
+                );
             }
         }
         if let Some(ov) = common_override {

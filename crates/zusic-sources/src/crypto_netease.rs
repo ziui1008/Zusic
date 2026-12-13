@@ -14,14 +14,7 @@ type Aes128EcbEnc = ecb::Encryptor<aes::Aes128>;
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
 pub const MUSIC_QUALITIES: &[&str] = &[
-    "jymaster",
-    "jyeffect",
-    "sky",
-    "hires",
-    "lossless",
-    "dolby",
-    "exhigh",
-    "standard",
+    "jymaster", "jyeffect", "sky", "hires", "lossless", "dolby", "exhigh", "standard",
 ];
 
 pub static DEFAULT_COOKIES: Lazy<BTreeMap<String, String>> = Lazy::new(|| {
@@ -136,7 +129,8 @@ impl EapiCryptoUtils {
             .unwrap_or_else(|_| url.to_string());
         let url_path = parsed_path.replacen("/eapi/", "/api/", 1);
         let payload_json = python_json_dumps_ascii(payload);
-        let digest = Self::hashhexdigest(&format!("nobody{url_path}use{payload_json}md5forencrypt"));
+        let digest =
+            Self::hashhexdigest(&format!("nobody{url_path}use{payload_json}md5forencrypt"));
         let params = format!("{url_path}-36cd479b6b5-{payload_json}-36cd479b6b5-{digest}");
         let raw = params.as_bytes();
         let mut buf = vec![0u8; raw.len() + 16];

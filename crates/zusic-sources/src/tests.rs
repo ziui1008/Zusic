@@ -58,7 +58,10 @@ fn json_resp(url: &str, val: Value) -> TransportResponse {
 
 fn text_resp(url: &str, text: &str) -> TransportResponse {
     let mut headers = BTreeMap::new();
-    headers.insert("content-type".to_string(), "text/plain; charset=utf-8".to_string());
+    headers.insert(
+        "content-type".to_string(),
+        "text/plain; charset=utf-8".to_string(),
+    );
     TransportResponse::from_bytes(200, url, headers, text.as_bytes().to_vec())
 }
 
@@ -121,7 +124,12 @@ fn encrypt_ximalaya_url(plain_url: &str, iv: &[u8; 16]) -> String {
 #[test]
 fn test_sources_dependency_boundary() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_manifest = manifest_dir.parent().unwrap().parent().unwrap().join("Cargo.toml");
+    let workspace_manifest = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("Cargo.toml");
 
     let mut cmd = cargo_metadata::MetadataCommand::new();
     cmd.manifest_path(&workspace_manifest);
@@ -398,7 +406,10 @@ fn test_golden_crypto_netease_qq_kugou_kuwo_and_inline() {
 
     // 3) Kugou
     let kg = load_golden("crypto_kugou.json");
-    assert_eq!(crate::crypto_kugou::APPID, kg["constants"]["appid"].as_u64().unwrap());
+    assert_eq!(
+        crate::crypto_kugou::APPID,
+        kg["constants"]["appid"].as_u64().unwrap()
+    );
     assert_eq!(
         crate::crypto_kugou::CLIENTVER,
         kg["constants"]["clientver"].as_u64().unwrap()
@@ -413,7 +424,9 @@ fn test_golden_crypto_netease_qq_kugou_kuwo_and_inline() {
     );
     assert_eq!(
         crate::crypto_kugou::SIGNATURE_ANDROID_SECRET,
-        kg["constants"]["signature_android_secret"].as_str().unwrap()
+        kg["constants"]["signature_android_secret"]
+            .as_str()
+            .unwrap()
     );
     let sa_params: BTreeMap<String, Value> = kg["signature_android"]["params"]
         .as_object()
@@ -422,7 +435,10 @@ fn test_golden_crypto_netease_qq_kugou_kuwo_and_inline() {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     assert_eq!(
-        KugouCryptoUtils::signature_android(&sa_params, kg["signature_android"]["data"].as_str().unwrap()),
+        KugouCryptoUtils::signature_android(
+            &sa_params,
+            kg["signature_android"]["data"].as_str().unwrap()
+        ),
         kg["signature_android"]["expected"].as_str().unwrap()
     );
     let sas_params: BTreeMap<String, Value> = kg["signature_android_with_secret"]["params"]
@@ -434,10 +450,16 @@ fn test_golden_crypto_netease_qq_kugou_kuwo_and_inline() {
     assert_eq!(
         KugouCryptoUtils::signature_android_with_secret(
             &sas_params,
-            kg["signature_android_with_secret"]["data"].as_str().unwrap(),
-            kg["signature_android_with_secret"]["secret"].as_str().unwrap(),
+            kg["signature_android_with_secret"]["data"]
+                .as_str()
+                .unwrap(),
+            kg["signature_android_with_secret"]["secret"]
+                .as_str()
+                .unwrap(),
         ),
-        kg["signature_android_with_secret"]["expected"].as_str().unwrap()
+        kg["signature_android_with_secret"]["expected"]
+            .as_str()
+            .unwrap()
     );
     let sw_params: BTreeMap<String, Value> = kg["signature_web"]["params"]
         .as_object()
@@ -535,7 +557,9 @@ fn test_golden_crypto_netease_qq_kugou_kuwo_and_inline() {
     }
     assert_eq!(
         XimalayaAdapter::get_xm_sign_with_random(
-            inline["ximalaya"]["get_xm_sign"]["now_ms"].as_u64().unwrap(),
+            inline["ximalaya"]["get_xm_sign"]["now_ms"]
+                .as_u64()
+                .unwrap(),
             inline["ximalaya"]["get_xm_sign"]["random_hex"]
                 .as_str()
                 .unwrap(),
@@ -572,16 +596,24 @@ fn test_golden_crypto_netease_qq_kugou_kuwo_and_inline() {
     );
     assert_eq!(
         znnu_sig,
-        inline["netease_znnu"]["expected_signature"].as_str().unwrap()
+        inline["netease_znnu"]["expected_signature"]
+            .as_str()
+            .unwrap()
     );
     let gcm = &inline["netease_znnu"]["aes_gcm"];
     let dec = znnu_aes_gcm_decrypt(
-        &BASE64_STANDARD.decode(gcm["key_base64"].as_str().unwrap()).unwrap(),
-        &BASE64_STANDARD.decode(gcm["iv_base64"].as_str().unwrap()).unwrap(),
+        &BASE64_STANDARD
+            .decode(gcm["key_base64"].as_str().unwrap())
+            .unwrap(),
+        &BASE64_STANDARD
+            .decode(gcm["iv_base64"].as_str().unwrap())
+            .unwrap(),
         &BASE64_STANDARD
             .decode(gcm["ciphertext_base64"].as_str().unwrap())
             .unwrap(),
-        &BASE64_STANDARD.decode(gcm["tag_base64"].as_str().unwrap()).unwrap(),
+        &BASE64_STANDARD
+            .decode(gcm["tag_base64"].as_str().unwrap())
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -595,8 +627,14 @@ fn test_golden_crypto_netease_qq_kugou_kuwo_and_inline() {
         inline["qqovo"]["timestamp"].as_str().unwrap(),
         inline["qqovo"]["nonce"].as_str().unwrap(),
     );
-    assert_eq!(qo_payload, inline["qqovo"]["expected_payload"].as_str().unwrap());
-    assert_eq!(qo_sig, inline["qqovo"]["expected_signature"].as_str().unwrap());
+    assert_eq!(
+        qo_payload,
+        inline["qqovo"]["expected_payload"].as_str().unwrap()
+    );
+    assert_eq!(
+        qo_sig,
+        inline["qqovo"]["expected_signature"].as_str().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1067,7 +1105,10 @@ async fn test_qq_search_encrypted_endpoint_fallback_and_playlist() {
         }
         if req.url.contains("musics.fcg") || req.url.contains("musicu.fcg") {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
-            if body.get("music.search.SearchCgiService.DoSearchForQQMusicMobile").is_some() {
+            if body
+                .get("music.search.SearchCgiService.DoSearchForQQMusicMobile")
+                .is_some()
+            {
                 return Ok(json_resp(
                     &req.url,
                     json!({
@@ -1180,17 +1221,20 @@ async fn test_qq_search_encrypted_endpoint_fallback_and_playlist() {
         .unwrap();
     assert_eq!(enc_songs.len(), 1);
     assert_eq!(enc_songs[0].ext.as_deref(), Some("mflac"));
-    assert_eq!(
-        enc_songs[0].raw_data["ekey"].as_str(),
-        Some("ek-1")
-    );
+    assert_eq!(enc_songs[0].raw_data["ekey"].as_str(), Some("ek-1"));
 
     // Playlist checks
     assert!(adapter.can_handle_playlist("https://y.qq.com/n/ryqq/playlist/987654"));
-    assert!(adapter.can_handle_playlist("https://i.y.qq.com/n2/m/share/details/taoge.html?id=987654"));
+    assert!(
+        adapter.can_handle_playlist("https://i.y.qq.com/n2/m/share/details/taoge.html?id=987654")
+    );
     assert!(!adapter.can_handle_playlist("https://y.qq.com/n/ryqq/songDetail/001ABC"));
     assert!(adapter
-        .can_handle_playlist_async(&ctx, "https://c6.y.qq.com/base/fcgi-bin/u?__=abc", CancellationToken::new())
+        .can_handle_playlist_async(
+            &ctx,
+            "https://c6.y.qq.com/base/fcgi-bin/u?__=abc",
+            CancellationToken::new()
+        )
         .await
         .unwrap());
 
@@ -1259,7 +1303,10 @@ async fn test_kugou_search_playlist_url_validation_and_metadata_fallback() {
                 json!({"content": BASE64_STANDARD.encode("[00:03.00]Kugou LRC")}),
             ));
         }
-        if req.url.contains("gatewayretry.kugou.com/v2/get_other_list_file") {
+        if req
+            .url
+            .contains("gatewayretry.kugou.com/v2/get_other_list_file")
+        {
             assert!(req.url.contains("signature="));
             return Ok(json_resp(
                 &req.url,
@@ -1298,7 +1345,10 @@ async fn test_kugou_search_playlist_url_validation_and_metadata_fallback() {
                 }),
             ));
         }
-        if req.url.contains("www.kugou.com/yy/special/single/6914288.html") {
+        if req
+            .url
+            .contains("www.kugou.com/yy/special/single/6914288.html")
+        {
             return Ok(text_resp(
                 &req.url,
                 r#"<script>var specialInfo = {"name": "Kugou Special"};</script>"#,
@@ -1404,7 +1454,10 @@ async fn test_multipage_search_strict_limit_and_playlist_cancel() {
         if req.url.contains("cdn.example.com/song.mp3") {
             return Ok(audio_head_resp(&req.url, "audio/mpeg", 7_200_000));
         }
-        if req.url.contains("gatewayretry.kugou.com/v2/get_other_list_file") {
+        if req
+            .url
+            .contains("gatewayretry.kugou.com/v2/get_other_list_file")
+        {
             pl_cancel_c.cancel();
             return Ok(json_resp(
                 &req.url,
@@ -1449,8 +1502,14 @@ async fn test_multipage_search_strict_limit_and_playlist_cancel() {
     );
     {
         let calls = progress_calls.lock().unwrap();
-        assert_eq!(calls.first().unwrap(), &("KugouMusicClient".to_string(), 0, 2));
-        assert_eq!(calls.last().unwrap(), &("KugouMusicClient".to_string(), 2, 2));
+        assert_eq!(
+            calls.first().unwrap(),
+            &("KugouMusicClient".to_string(), 0, 2)
+        );
+        assert_eq!(
+            calls.last().unwrap(),
+            &("KugouMusicClient".to_string(), 2, 2)
+        );
     }
 
     let cancel_err = adapter
@@ -1537,7 +1596,10 @@ async fn test_kuwo_search_html_fallback_third_party_and_playlist() {
                 lrc_bytes.clone(),
             ));
         }
-        if req.url.contains("newh5app/wapi/api/www/playlist/playListInfo") {
+        if req
+            .url
+            .contains("newh5app/wapi/api/www/playlist/playListInfo")
+        {
             return Ok(json_resp(
                 &req.url,
                 json!({
@@ -1789,10 +1851,7 @@ async fn test_migu_decrypt_search_skip_z3d_rewrite_and_playlist() {
         songs[0].cover_url.as_deref(),
         Some("https://d.musicapp.migu.cn/cover/100.jpg")
     );
-    assert_eq!(
-        songs[0].lyric.as_deref(),
-        Some("[00:05.00]Migu Lyric Line")
-    );
+    assert_eq!(songs[0].lyric.as_deref(), Some("[00:05.00]Migu Lyric Line"));
     {
         let lu = listen_urls.lock().unwrap();
         assert_eq!(lu.len(), 1);
@@ -2457,7 +2516,10 @@ async fn test_third_party_circuit_breaker_no_false_positive_and_all_open_fallbac
             return Ok(audio_head_resp(&req.url, "audio/mpeg", 3_145_728));
         }
         if req.url.contains("fail.test") {
-            return Err(AppError::new(ErrorCode::NetworkError, "HTTP 502 Bad Gateway"));
+            return Err(AppError::new(
+                ErrorCode::NetworkError,
+                "HTTP 502 Bad Gateway",
+            ));
         }
         let _ = idx;
         Ok(json_resp(&req.url, json!({})))
@@ -2474,9 +2536,15 @@ async fn test_third_party_circuit_breaker_no_false_positive_and_all_open_fallbac
         )
         .await
         .unwrap();
-        assert!(matches!(out, crate::third_party::EndpointAttempt::NoHit(None)));
+        assert!(matches!(
+            out,
+            crate::third_party::EndpointAttempt::NoHit(None)
+        ));
     }
-    assert!(!ctx.http_client.health_tracker().is_circuit_open("netease:tmetu"));
+    assert!(!ctx
+        .http_client
+        .health_tracker()
+        .is_circuit_open("netease:tmetu"));
 
     // 2. 2 consecutive endpoint errors trip circuit -> 3rd attempt skips without calling op
     for _ in 0..2 {
@@ -2485,13 +2553,18 @@ async fn test_third_party_circuit_breaker_no_false_positive_and_all_open_fallbac
             "netease:tmetu",
             false,
             |v: &Option<String>| v.is_some(),
-            || async { Err::<Option<String>, _>(AppError::new(ErrorCode::NetworkError, "HTTP 503")) },
+            || async {
+                Err::<Option<String>, _>(AppError::new(ErrorCode::NetworkError, "HTTP 503"))
+            },
         )
         .await
         .unwrap();
         assert!(matches!(out, crate::third_party::EndpointAttempt::Failed));
     }
-    assert!(ctx.http_client.health_tracker().is_circuit_open("netease:tmetu"));
+    assert!(ctx
+        .http_client
+        .health_tracker()
+        .is_circuit_open("netease:tmetu"));
     let skipped = crate::third_party::run_endpoint_attempt(
         &ctx,
         "netease:tmetu",
@@ -2501,7 +2574,10 @@ async fn test_third_party_circuit_breaker_no_false_positive_and_all_open_fallbac
     )
     .await
     .unwrap();
-    assert!(matches!(skipped, crate::third_party::EndpointAttempt::Skipped));
+    assert!(matches!(
+        skipped,
+        crate::third_party::EndpointAttempt::Skipped
+    ));
 
     // 3. All-open fallback guard in KugouAdapter::parse_with_third_party_apis
     let tracker = ctx.http_client.health_tracker();
@@ -2531,7 +2607,10 @@ async fn test_third_party_circuit_breaker_no_false_positive_and_all_open_fallbac
         .await
         .unwrap();
     assert!(song.with_valid_download_url());
-    assert_eq!(song.download_url.as_deref(), Some("https://cdn.test/baka.mp3"));
+    assert_eq!(
+        song.download_url.as_deref(),
+        Some("https://cdn.test/baka.mp3")
+    );
     assert!(!tracker.is_circuit_open("kugou:baka"));
 }
 
@@ -2584,7 +2663,10 @@ async fn test_ximalaya_20_episode_cap_and_bilibili_bounded_pages_no_stale_cookie
                 }),
             ));
         }
-        if req.url.contains("mobile.ximalaya.com/mobile/v1/album/track/") {
+        if req
+            .url
+            .contains("mobile.ximalaya.com/mobile/v1/album/track/")
+        {
             xm_pages_c.fetch_add(1, Ordering::SeqCst);
             let list: Vec<Value> = (1..=30)
                 .map(|i| json!({"trackId": 10_000 + i, "title": format!("Ep {i}"), "nickname": "Narrator", "duration": 30}))
@@ -2613,7 +2695,10 @@ async fn test_ximalaya_20_episode_cap_and_bilibili_bounded_pages_no_stale_cookie
         if req.url.contains("aod.xmcdn.com/") {
             return Ok(audio_head_resp(&req.url, "audio/mp4", 1_048_576));
         }
-        Err(AppError::new(ErrorCode::NetworkError, format!("Unexpected {}", req.url)))
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("Unexpected {}", req.url),
+        ))
     });
 
     let xm = XimalayaAdapter::new(None);
@@ -2685,7 +2770,10 @@ async fn test_ximalaya_20_episode_cap_and_bilibili_bounded_pages_no_stale_cookie
         if req.url.contains("upos.bilivideo.com/") {
             return Ok(audio_head_resp(&req.url, "audio/mp4", 2_000_000));
         }
-        Err(AppError::new(ErrorCode::NetworkError, format!("Unexpected {}", req.url)))
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("Unexpected {}", req.url),
+        ))
     });
 
     let bili = BilibiliAdapter::new();
@@ -2708,7 +2796,14 @@ async fn test_ximalaya_20_episode_cap_and_bilibili_bounded_pages_no_stale_cookie
 
     let sent_cookies = &search_cookies_cap.lock().unwrap()[0];
     assert!(sent_cookies.contains_key("buvid3"));
-    for stale_key in ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "bili_ticket", "bili_ticket_expires"] {
+    for stale_key in [
+        "SESSDATA",
+        "bili_jct",
+        "DedeUserID",
+        "DedeUserID__ckMd5",
+        "bili_ticket",
+        "bili_ticket_expires",
+    ] {
         assert!(
             !sent_cookies.contains_key(stale_key),
             "Stale session cookie {stale_key} must not be present in default Bilibili cookies"

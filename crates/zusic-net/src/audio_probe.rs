@@ -149,7 +149,10 @@ impl AudioProbe {
                 "url(original_url_suffix)",
                 Self::extract_suffix_from_url(Some(original_url)),
             ),
-            ("url(final_url_suffix)", Self::extract_suffix_from_url(final_url)),
+            (
+                "url(final_url_suffix)",
+                Self::extract_suffix_from_url(final_url),
+            ),
         ];
 
         if let Some(cd_name) = Self::extract_filename_from_cd(content_disposition) {
@@ -160,10 +163,11 @@ impl AudioProbe {
             candidates.push(("url(content_disposition_filename)", ext));
         }
 
-        let orig_mime = mime_guess::from_path(original_url.split('?').next().unwrap_or(original_url))
-            .first_raw()
-            .map(|m| m.to_ascii_lowercase())
-            .unwrap_or_default();
+        let orig_mime =
+            mime_guess::from_path(original_url.split('?').next().unwrap_or(original_url))
+                .first_raw()
+                .map(|m| m.to_ascii_lowercase())
+                .unwrap_or_default();
         let final_mime = final_url
             .and_then(|u| {
                 mime_guess::from_path(u.split('?').next().unwrap_or(u))
@@ -192,12 +196,12 @@ impl AudioProbe {
         if let Some(ref ctype) = normalized_ctype {
             if let Some(exts) = mime_guess::get_mime_extensions_str(ctype) {
                 for &raw in exts {
-                    let mapped = if raw == "mp4" && matches!(ctype.as_str(), "audio/mp4" | "video/mp4")
-                    {
-                        "m4a"
-                    } else {
-                        raw
-                    };
+                    let mapped =
+                        if raw == "mp4" && matches!(ctype.as_str(), "audio/mp4" | "video/mp4") {
+                            "m4a"
+                        } else {
+                            raw
+                        };
                     candidates.push((
                         "mime_guess::get_mime_extensions(content_type)",
                         Some(mapped.to_string()),
@@ -375,10 +379,7 @@ impl AudioProbe {
         }
 
         // 2) GET stream fallback (read up to 8192 bytes using Range to preserve keep-alive)
-        if !eff_headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("range"))
-        {
+        if !eff_headers.keys().any(|k| k.eq_ignore_ascii_case("range")) {
             eff_headers.insert("Range".to_string(), "bytes=0-8191".to_string());
         }
         let get_opts = HttpRequestOptions {

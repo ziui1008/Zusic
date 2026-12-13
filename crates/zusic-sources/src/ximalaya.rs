@@ -33,19 +33,19 @@ pub const KEY_A: [u8; 32] = [
 ];
 
 pub const SBOX_O: [u8; 256] = [
-    183, 174, 108, 16, 131, 159, 250, 5, 239, 110, 193, 202, 153, 137, 251, 176, 119, 150, 47,
-    204, 97, 237, 1, 71, 177, 42, 88, 218, 166, 82, 87, 94, 14, 195, 69, 127, 215, 240, 225, 197,
-    238, 142, 123, 44, 219, 50, 190, 29, 181, 186, 169, 98, 139, 185, 152, 13, 141, 76, 6, 157,
-    200, 132, 182, 49, 20, 116, 136, 43, 155, 194, 101, 231, 162, 242, 151, 213, 53, 60, 26, 134,
-    211, 56, 28, 223, 107, 161, 199, 15, 229, 61, 96, 41, 66, 158, 254, 21, 165, 253, 103, 89, 3,
-    168, 40, 246, 81, 95, 58, 31, 172, 78, 99, 45, 148, 187, 222, 124, 55, 203, 235, 64, 68, 149,
-    180, 35, 113, 207, 118, 111, 91, 38, 247, 214, 7, 212, 209, 189, 241, 18, 115, 173, 25, 236,
-    121, 249, 75, 57, 216, 10, 175, 112, 234, 164, 70, 206, 198, 255, 140, 230, 12, 32, 83, 46,
-    245, 0, 62, 227, 72, 191, 156, 138, 248, 114, 220, 90, 84, 170, 128, 19, 24, 122, 146, 80, 39,
-    37, 8, 34, 22, 11, 93, 130, 63, 154, 244, 160, 144, 79, 23, 133, 92, 54, 102, 210, 65, 67, 27,
-    196, 201, 106, 143, 52, 74, 100, 217, 179, 48, 233, 126, 117, 184, 226, 85, 171, 167, 86, 2,
-    147, 17, 135, 228, 252, 105, 30, 192, 129, 178, 120, 36, 145, 51, 163, 77, 205, 73, 4, 188,
-    125, 232, 33, 243, 109, 224, 104, 208, 221, 59, 9,
+    183, 174, 108, 16, 131, 159, 250, 5, 239, 110, 193, 202, 153, 137, 251, 176, 119, 150, 47, 204,
+    97, 237, 1, 71, 177, 42, 88, 218, 166, 82, 87, 94, 14, 195, 69, 127, 215, 240, 225, 197, 238,
+    142, 123, 44, 219, 50, 190, 29, 181, 186, 169, 98, 139, 185, 152, 13, 141, 76, 6, 157, 200,
+    132, 182, 49, 20, 116, 136, 43, 155, 194, 101, 231, 162, 242, 151, 213, 53, 60, 26, 134, 211,
+    56, 28, 223, 107, 161, 199, 15, 229, 61, 96, 41, 66, 158, 254, 21, 165, 253, 103, 89, 3, 168,
+    40, 246, 81, 95, 58, 31, 172, 78, 99, 45, 148, 187, 222, 124, 55, 203, 235, 64, 68, 149, 180,
+    35, 113, 207, 118, 111, 91, 38, 247, 214, 7, 212, 209, 189, 241, 18, 115, 173, 25, 236, 121,
+    249, 75, 57, 216, 10, 175, 112, 234, 164, 70, 206, 198, 255, 140, 230, 12, 32, 83, 46, 245, 0,
+    62, 227, 72, 191, 156, 138, 248, 114, 220, 90, 84, 170, 128, 19, 24, 122, 146, 80, 39, 37, 8,
+    34, 22, 11, 93, 130, 63, 154, 244, 160, 144, 79, 23, 133, 92, 54, 102, 210, 65, 67, 27, 196,
+    201, 106, 143, 52, 74, 100, 217, 179, 48, 233, 126, 117, 184, 226, 85, 171, 167, 86, 2, 147,
+    17, 135, 228, 252, 105, 30, 192, 129, 178, 120, 36, 145, 51, 163, 77, 205, 73, 4, 188, 125,
+    232, 33, 243, 109, 224, 104, 208, 221, 59, 9,
 ];
 
 const QUALITY_ORDER: &[&str] = &["M4A_128", "MP3_64", "MP3_32"];
@@ -261,11 +261,8 @@ impl XimalayaAdapter {
 
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-        let opts = third_party_request_options(
-            &self.metadata.source_id,
-            headers,
-            request_overrides,
-        );
+        let opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
@@ -286,14 +283,19 @@ impl XimalayaAdapter {
             if !cand.is_object() {
                 continue;
             }
-            let Some(cand_url) =
-                json_as_string(cand.get("url")).filter(|u| u.starts_with("http"))
+            let Some(cand_url) = json_as_string(cand.get("url")).filter(|u| u.starts_with("http"))
             else {
                 continue;
             };
             let probe = self
                 .helper
-                .probe_audio(ctx, &cand_url, RequestPhase::Parse, request_overrides, cancel)
+                .probe_audio(
+                    ctx,
+                    &cand_url,
+                    RequestPhase::Parse,
+                    request_overrides,
+                    cancel,
+                )
                 .await?;
             let dur_s = json_as_f64(download_result.get("AudioLen"))
                 .or_else(|| json_as_f64(search_result.get("duration")))
@@ -784,8 +786,8 @@ impl XimalayaAdapter {
             if !track.is_object() {
                 continue;
             }
-            let Some(tid) = json_as_string(track.get("trackId"))
-                .or_else(|| json_as_string(track.get("id")))
+            let Some(tid) =
+                json_as_string(track.get("trackId")).or_else(|| json_as_string(track.get("id")))
             else {
                 continue;
             };
@@ -982,12 +984,10 @@ impl SourceAdapter for XimalayaAdapter {
                             )
                             .await?;
                         let json_val = resp2json(&resp.bytes().await?);
-                        let search_results = safe_extract_from_dict(
-                            &json_val,
-                            &["data", "result", "response"],
-                        )
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
+                        let search_results =
+                            safe_extract_from_dict(&json_val, &["data", "result", "response"])
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
                         if !search_results.is_object() {
                             return Ok(Vec::new());
                         }

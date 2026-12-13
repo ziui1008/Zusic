@@ -11,8 +11,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase,
-    SongInfo,
+    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, extract_duration_seconds_from_lrc, host_matches_suffix, legalize_string,
@@ -32,8 +31,7 @@ use crate::third_party::{
     parse_json_payload, run_endpoint_attempt, third_party_request_options, EndpointAttempt,
 };
 
-const NON_PLAYLIST_SEGMENTS: &[&str] =
-    &["songdetail", "albumdetail", "singer", "mv", "toplist"];
+const NON_PLAYLIST_SEGMENTS: &[&str] = &["songdetail", "albumdetail", "singer", "mv", "toplist"];
 
 pub struct QQAdapter {
     metadata: SourceMetadata,
@@ -190,12 +188,11 @@ impl QQAdapter {
         {
             Ok(resp) => {
                 let json_val = resp2json(&resp.bytes().await?);
-                Ok(safe_extract_from_dict(
-                    &json_val,
-                    &["songinfo", "data", "track_info"],
+                Ok(
+                    safe_extract_from_dict(&json_val, &["songinfo", "data", "track_info"])
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
                 )
-                .cloned()
-                .unwrap_or_else(|| json!({})))
             }
             Err(e) if e.code == ErrorCode::Cancelled => Err(e),
             Err(_) => Ok(json!({})),
@@ -276,15 +273,17 @@ impl QQAdapter {
             .or_else(|| json_as_string(safe_extract_from_dict(search_result, &["album", "title"])))
             .or_else(|| json_as_string(search_result.get("albumname")));
         let cover_url = cover_url_override.or_else(|| {
-            let album_mid = json_as_string(safe_extract_from_dict(search_result, &["album", "mid"]))
-                .or_else(|| json_as_string(search_result.get("albummid")))
-                .unwrap_or_default();
+            let album_mid =
+                json_as_string(safe_extract_from_dict(search_result, &["album", "mid"]))
+                    .or_else(|| json_as_string(search_result.get("albummid")))
+                    .unwrap_or_default();
             Some(format!(
                 "https://y.gtimg.cn/music/photo_new/T002R800x800M000{album_mid}.jpg"
             ))
         });
 
-        let mut raw_data = json!({"search": search_result, "download": download_result, "lyric": {}});
+        let mut raw_data =
+            json!({"search": search_result, "download": download_result, "lyric": {}});
         if let Some(ek) = ekey {
             if let Some(obj) = raw_data.as_object_mut() {
                 obj.insert("ekey".to_string(), Value::String(ek));
@@ -353,7 +352,9 @@ impl QQAdapter {
             let resp = ctx
                 .http_client
                 .get(
-                    &format!("https://api.vkeys.cn/music/tencent/song/link?mid={song_id}&quality={q}"),
+                    &format!(
+                        "https://api.vkeys.cn/music/tencent/song/link?mid={song_id}&quality={q}"
+                    ),
                     opts,
                     cancel.clone(),
                 )
@@ -503,8 +504,11 @@ impl QQAdapter {
                 dur_override,
                 if lyric.is_empty() { None } else { Some(lyric) },
                 json_as_string(safe_extract_from_dict(&download_result, &["data", "title"])),
-                json_as_string(safe_extract_from_dict(&download_result, &["data", "singer"]))
-                    .map(|s| s.replace('/', ", ")),
+                json_as_string(safe_extract_from_dict(
+                    &download_result,
+                    &["data", "singer"],
+                ))
+                .map(|s| s.replace('/', ", ")),
                 json_as_string(safe_extract_from_dict(
                     &download_result,
                     &["data", "album_name"],
@@ -534,9 +538,15 @@ impl QQAdapter {
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
-        let Some((download_result, probe)) =
-            fetch_qqovo_raw(&self.helper, ctx, &song_id, "tencent", request_overrides, cancel)
-                .await?
+        let Some((download_result, probe)) = fetch_qqovo_raw(
+            &self.helper,
+            ctx,
+            &song_id,
+            "tencent",
+            request_overrides,
+            cancel,
+        )
+        .await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -717,7 +727,8 @@ impl QQAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
-        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        let opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
@@ -905,9 +916,9 @@ impl QQAdapter {
             let search_result = self
                 .ensure_song_meta(ctx, search_result, request_overrides, cancel)
                 .await?;
-            let cookies = self
-                .helper
-                .effective_cookies(ctx, RequestPhase::Parse, request_overrides);
+            let cookies =
+                self.helper
+                    .effective_cookies(ctx, RequestPhase::Parse, request_overrides);
             let credential = Credential::from_cookies_dict(&cookies);
 
             let (qualities, module, method, endpoint) = if self.use_encrypted_endpoint {
@@ -1019,7 +1030,13 @@ impl QQAdapter {
 
                 let probe = self
                     .helper
-                    .probe_audio(ctx, &full_url, RequestPhase::Parse, request_overrides, cancel)
+                    .probe_audio(
+                        ctx,
+                        &full_url,
+                        RequestPhase::Parse,
+                        request_overrides,
+                        cancel,
+                    )
                     .await?;
                 song_info = self.build_song_from_meta(
                     &search_result,
@@ -1110,9 +1127,10 @@ impl QQAdapter {
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
-        let lossless_is_sufficient = !self
-            .helper
-            .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
+        let lossless_is_sufficient =
+            !self
+                .helper
+                .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
         let song_info_flac = self
             .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
             .await?;
@@ -1163,10 +1181,7 @@ impl QQAdapter {
             frag_parsed.as_ref().map(|u| u.path()).unwrap_or("")
         )
         .to_ascii_lowercase();
-        let path_segments: Vec<&str> = combined_path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let path_segments: Vec<&str> = combined_path.split('/').filter(|s| !s.is_empty()).collect();
         if path_segments
             .iter()
             .any(|seg| NON_PLAYLIST_SEGMENTS.contains(seg))
@@ -1464,15 +1479,16 @@ impl SourceAdapter for QQAdapter {
             )
             .await?;
         let playlist_result = resp2json(&resp.bytes().await?);
-        let tracks_in_playlist = safe_extract_from_dict(&playlist_result, &["cdlist", "0", "songlist"])
-            .or_else(|| safe_extract_from_dict(&playlist_result, &["cdlist", "0", "list"]))
-            .or_else(|| safe_extract_from_dict(&playlist_result, &["songlist"]))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|v| v.is_object())
-            .collect::<Vec<_>>();
+        let tracks_in_playlist =
+            safe_extract_from_dict(&playlist_result, &["cdlist", "0", "songlist"])
+                .or_else(|| safe_extract_from_dict(&playlist_result, &["cdlist", "0", "list"]))
+                .or_else(|| safe_extract_from_dict(&playlist_result, &["songlist"]))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| v.is_object())
+                .collect::<Vec<_>>();
 
         let raw_pl_name = json_as_string(safe_extract_from_dict(
             &playlist_result,

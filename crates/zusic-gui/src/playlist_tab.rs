@@ -295,7 +295,11 @@ impl PlaylistTab {
         self.checked.iter().filter(|&&c| c).count()
     }
 
-    fn enqueue(&self, songs: &[SongInfo], service: &ZusicAppService) -> Result<Vec<DownloadTask>, AppError> {
+    fn enqueue(
+        &self,
+        songs: &[SongInfo],
+        service: &ZusicAppService,
+    ) -> Result<Vec<DownloadTask>, AppError> {
         if songs.is_empty() {
             return Ok(Vec::new());
         }
@@ -307,7 +311,10 @@ impl PlaylistTab {
         service.enqueue_downloads(songs, ctx_label)
     }
 
-    pub fn download_selected(&self, service: &ZusicAppService) -> Result<Vec<DownloadTask>, AppError> {
+    pub fn download_selected(
+        &self,
+        service: &ZusicAppService,
+    ) -> Result<Vec<DownloadTask>, AppError> {
         let chosen: Vec<SongInfo> = self
             .tracks
             .iter()
@@ -343,10 +350,9 @@ impl PlaylistTab {
                     self.trigger_parse(service);
                 }
 
-                let parse_btn = egui::Button::new(
-                    egui::RichText::new("解析歌单").color(Palette::ACCENT_TEXT),
-                )
-                .fill(Palette::ACCENT);
+                let parse_btn =
+                    egui::Button::new(egui::RichText::new("解析歌单").color(Palette::ACCENT_TEXT))
+                        .fill(Palette::ACCENT);
                 if ui.add_enabled(!is_parsing, parse_btn).clicked() {
                     self.trigger_parse(service);
                 }
@@ -424,21 +430,18 @@ impl PlaylistTab {
                             action = PlaylistTabAction::TasksEnqueued(tasks);
                         }
                         Ok(_) => {
-                            action = PlaylistTabAction::Status(
-                                "当前没有可下载的歌单曲目。".to_string(),
-                            );
+                            action =
+                                PlaylistTabAction::Status("当前没有可下载的歌单曲目。".to_string());
                         }
                         Err(err) => {
-                            action = PlaylistTabAction::Status(format!(
-                                "歌单下载加入队列失败: {err}"
-                            ));
+                            action =
+                                PlaylistTabAction::Status(format!("歌单下载加入队列失败: {err}"));
                         }
                     }
                 }
-                let dl_sel = egui::Button::new(
-                    egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT),
-                )
-                .fill(Palette::ACCENT);
+                let dl_sel =
+                    egui::Button::new(egui::RichText::new("下载所选").color(Palette::ACCENT_TEXT))
+                        .fill(Palette::ACCENT);
                 if ui.add(dl_sel).clicked() {
                     match self.download_selected(service) {
                         Ok(tasks) if !tasks.is_empty() => {
@@ -450,9 +453,8 @@ impl PlaylistTab {
                             );
                         }
                         Err(err) => {
-                            action = PlaylistTabAction::Status(format!(
-                                "歌单下载加入队列失败: {err}"
-                            ));
+                            action =
+                                PlaylistTabAction::Status(format!("歌单下载加入队列失败: {err}"));
                         }
                     }
                 }
@@ -485,9 +487,24 @@ impl PlaylistTab {
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(36.0).at_least(30.0).clip(true)) // Pick
                     .column(Column::initial(36.0).at_least(28.0).clip(true)) // #
-                    .column(Column::initial(190.0).at_least(100.0).resizable(true).clip(true)) // Title
-                    .column(Column::initial(125.0).at_least(70.0).resizable(true).clip(true)) // Artists
-                    .column(Column::initial(125.0).at_least(70.0).resizable(true).clip(true)) // Album
+                    .column(
+                        Column::initial(190.0)
+                            .at_least(100.0)
+                            .resizable(true)
+                            .clip(true),
+                    ) // Title
+                    .column(
+                        Column::initial(125.0)
+                            .at_least(70.0)
+                            .resizable(true)
+                            .clip(true),
+                    ) // Artists
+                    .column(
+                        Column::initial(125.0)
+                            .at_least(70.0)
+                            .resizable(true)
+                            .clip(true),
+                    ) // Album
                     .column(Column::initial(64.0).at_least(50.0).clip(true)) // Duration
                     .column(Column::initial(70.0).at_least(54.0).clip(true)) // Size
                     .column(Column::initial(54.0).at_least(42.0).clip(true)) // Format
@@ -495,8 +512,16 @@ impl PlaylistTab {
                     .column(Column::remainder().at_least(60.0).clip(true)) // Episodes
                     .header(24.0, |mut header| {
                         for title in [
-                            "选", "#", "歌曲名", "歌手", "专辑", "时长", "大小",
-                            "格式", "来源", "剧集",
+                            "选",
+                            "#",
+                            "歌曲名",
+                            "歌手",
+                            "专辑",
+                            "时长",
+                            "大小",
+                            "格式",
+                            "来源",
+                            "剧集",
                         ] {
                             header.col(|ui| {
                                 ui.strong(title);
@@ -528,10 +553,8 @@ impl PlaylistTab {
                             });
                             row.col(|ui| {
                                 ui.add(
-                                    egui::Label::new(
-                                        song.song_name.as_deref().unwrap_or("未知"),
-                                    )
-                                    .truncate(),
+                                    egui::Label::new(song.song_name.as_deref().unwrap_or("未知"))
+                                        .truncate(),
                                 );
                             });
                             row.col(|ui| {
@@ -558,10 +581,7 @@ impl PlaylistTab {
                             row.col(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        song.ext
-                                            .as_deref()
-                                            .unwrap_or("")
-                                            .to_ascii_uppercase(),
+                                        song.ext.as_deref().unwrap_or("").to_ascii_uppercase(),
                                     )
                                     .truncate(),
                                 );

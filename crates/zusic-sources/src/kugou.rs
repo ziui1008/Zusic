@@ -273,7 +273,12 @@ impl KugouAdapter {
 
     fn extract_song_fields(
         search_result: &Value,
-    ) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
         let song_name = [
             "songname",
             "SongName",
@@ -336,7 +341,8 @@ impl KugouAdapter {
         album_override: Option<String>,
         cover_url_override: Option<String>,
     ) -> SongInfo {
-        let (def_name, def_singers, def_album, def_cover) = Self::extract_song_fields(search_result);
+        let (def_name, def_singers, def_album, def_cover) =
+            Self::extract_song_fields(search_result);
         let dur_s = duration_s_override
             .filter(|&d| d > 0)
             .unwrap_or_else(|| Self::extract_duration_seconds(search_result));
@@ -401,7 +407,9 @@ impl KugouAdapter {
         let resp = ctx
             .http_client
             .get_stream(
-                &format!("https://api.baka.plus/meting/?server=kugou&type=url&id={file_hash}&br=2000"),
+                &format!(
+                    "https://api.baka.plus/meting/?server=kugou&type=url&id={file_hash}&br=2000"
+                ),
                 opts,
                 cancel.clone(),
             )
@@ -443,9 +451,15 @@ impl KugouAdapter {
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
-        let Some((download_result, probe)) =
-            fetch_qqovo_raw(&self.helper, ctx, &file_hash, "kugou", request_overrides, cancel)
-                .await?
+        let Some((download_result, probe)) = fetch_qqovo_raw(
+            &self.helper,
+            ctx,
+            &file_hash,
+            "kugou",
+            request_overrides,
+            cancel,
+        )
+        .await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -478,8 +492,15 @@ impl KugouAdapter {
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
-        let Some((download_result, probe)) =
-            fetch_lzmhhh_raw(&self.helper, ctx, &file_hash, "kg", request_overrides, cancel).await?
+        let Some((download_result, probe)) = fetch_lzmhhh_raw(
+            &self.helper,
+            ctx,
+            &file_hash,
+            "kg",
+            request_overrides,
+            cancel,
+        )
+        .await?
         else {
             return Ok(self.empty_song(&search_result, json!({})));
         };
@@ -550,7 +571,8 @@ impl KugouAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
-        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        let opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
@@ -604,7 +626,9 @@ impl KugouAdapter {
         for q in ["hires", "lossless", "exhigh"] {
             self.helper.check_cancelled(cancel)?;
             let urls = [
-                format!("https://musicapi.haitangw.net/kgqq/kg.php?type=json&id={file_hash}&level={q}"),
+                format!(
+                    "https://musicapi.haitangw.net/kgqq/kg.php?type=json&id={file_hash}&level={q}"
+                ),
                 format!("https://music.haitangw.cc/kgqq/kg.php?type=json&id={file_hash}&level={q}"),
             ];
             let Some((dr, probe)) =
@@ -651,23 +675,18 @@ impl KugouAdapter {
         self.helper.check_cancelled(cancel)?;
         let mut init_headers = BTreeMap::new();
         init_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-        let init_opts = third_party_request_options(
-            &self.metadata.source_id,
-            init_headers,
-            request_overrides,
-        );
+        let init_opts =
+            third_party_request_options(&self.metadata.source_id, init_headers, request_overrides);
         let init_resp = ctx
             .http_client
             .get(BASE_URL, init_opts, cancel.clone())
             .await?;
-        let init_cookies: BTreeMap<String, String> = init_resp.set_cookies.iter().cloned().collect();
+        let init_cookies: BTreeMap<String, String> =
+            init_resp.set_cookies.iter().cloned().collect();
 
         let mut headers = BTreeMap::new();
         headers.insert("Origin".to_string(), "https://www.jbsou.cn".to_string());
-        headers.insert(
-            "X-Requested-With".to_string(),
-            "XMLHttpRequest".to_string(),
-        );
+        headers.insert("X-Requested-With".to_string(), "XMLHttpRequest".to_string());
         headers.insert("Referer".to_string(), BASE_URL.to_string());
         headers.insert(
             "Accept".to_string(),
@@ -697,9 +716,10 @@ impl KugouAdapter {
             .post(BASE_URL, post_opts, cancel.clone())
             .await?;
         let download_result = parse_json_payload(&resp.bytes().await?)?;
-        let Some(raw_url) =
-            json_as_string(safe_extract_from_dict(&download_result, &["data", "0", "url"]))
-        else {
+        let Some(raw_url) = json_as_string(safe_extract_from_dict(
+            &download_result,
+            &["data", "0", "url"],
+        )) else {
             return Ok(self.empty_song(&search_result, download_result));
         };
         let joined = Url::parse(BASE_URL)
@@ -716,22 +736,26 @@ impl KugouAdapter {
                 cancel.clone(),
             )
             .await?;
-        let cover_url =
-            json_as_string(safe_extract_from_dict(&download_result, &["data", "0", "cover"]))
-                .and_then(|c| {
-                    Url::parse(BASE_URL)
-                        .and_then(|b| b.join(&c))
-                        .ok()
-                        .map(|u| u.to_string())
-                });
-        let lyric_url =
-            json_as_string(safe_extract_from_dict(&download_result, &["data", "0", "lrc"]))
-                .and_then(|l| {
-                    Url::parse(BASE_URL)
-                        .and_then(|b| b.join(&l))
-                        .ok()
-                        .map(|u| u.to_string())
-                });
+        let cover_url = json_as_string(safe_extract_from_dict(
+            &download_result,
+            &["data", "0", "cover"],
+        ))
+        .and_then(|c| {
+            Url::parse(BASE_URL)
+                .and_then(|b| b.join(&c))
+                .ok()
+                .map(|u| u.to_string())
+        });
+        let lyric_url = json_as_string(safe_extract_from_dict(
+            &download_result,
+            &["data", "0", "lrc"],
+        ))
+        .and_then(|l| {
+            Url::parse(BASE_URL)
+                .and_then(|b| b.join(&l))
+                .ok()
+                .map(|u| u.to_string())
+        });
 
         let probe = self
             .helper
@@ -744,7 +768,10 @@ impl KugouAdapter {
             &file_hash,
             None,
             None,
-            json_as_string(safe_extract_from_dict(&download_result, &["data", "0", "name"])),
+            json_as_string(safe_extract_from_dict(
+                &download_result,
+                &["data", "0", "name"],
+            )),
             json_as_string(safe_extract_from_dict(
                 &download_result,
                 &["data", "0", "artist"],
@@ -763,11 +790,7 @@ impl KugouAdapter {
             );
             lrc_opts.base_cookies = Some(CookieInput::Map(init_cookies));
             lrc_opts.allow_redirects = true;
-            if let Ok(lrc_resp) = ctx
-                .http_client
-                .get(&l_url, lrc_opts, cancel.clone())
-                .await
-            {
+            if let Ok(lrc_resp) = ctx.http_client.get(&l_url, lrc_opts, cancel.clone()).await {
                 let txt = lrc_resp.text().await?;
                 let after = txt.split("</script>").last().unwrap_or(&txt);
                 let lrc = clean_lrc(Some(after));
@@ -1005,9 +1028,9 @@ impl KugouAdapter {
             let search_result = self
                 .ensure_song_meta(ctx, search_result, request_overrides, cancel)
                 .await?;
-            let cookies = self
-                .helper
-                .effective_cookies(ctx, RequestPhase::Parse, request_overrides);
+            let cookies =
+                self.helper
+                    .effective_cookies(ctx, RequestPhase::Parse, request_overrides);
 
             let album_id = json_as_string(search_result.get("AlbumID"))
                 .or_else(|| json_as_string(search_result.get("album_id")))
@@ -1169,7 +1192,10 @@ impl KugouAdapter {
             Ok(krc_resp) => {
                 let mut lrc_json = resp2json(&krc_resp.bytes().await?);
                 if let (Some(cand_id), Some(accesskey)) = (
-                    json_as_string(safe_extract_from_dict(&lrc_json, &["candidates", "0", "id"])),
+                    json_as_string(safe_extract_from_dict(
+                        &lrc_json,
+                        &["candidates", "0", "id"],
+                    )),
                     json_as_string(safe_extract_from_dict(
                         &lrc_json,
                         &["candidates", "0", "accesskey"],
@@ -1197,8 +1223,7 @@ impl KugouAdapter {
                         }
                         if let Some(content_b64) = json_as_string(dl_json.get("content")) {
                             if let Ok(decoded) = BASE64_STANDARD.decode(content_b64.trim()) {
-                                let lrc_txt =
-                                    clean_lrc(Some(&String::from_utf8_lossy(&decoded)));
+                                let lrc_txt = clean_lrc(Some(&String::from_utf8_lossy(&decoded)));
                                 if let Some(obj) = chosen.raw_data.as_object_mut() {
                                     obj.insert("lyric".to_string(), lrc_json);
                                 }
@@ -1225,9 +1250,10 @@ impl KugouAdapter {
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
-        let lossless_is_sufficient = !self
-            .helper
-            .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
+        let lossless_is_sufficient =
+            !self
+                .helper
+                .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
         let song_info_flac = self
             .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
             .await?;
@@ -1263,7 +1289,11 @@ impl KugouAdapter {
             return None;
         }
         let parsed = Url::parse(&normalized).ok()?;
-        if !parsed.path().to_ascii_lowercase().contains("special/single/") {
+        if !parsed
+            .path()
+            .to_ascii_lowercase()
+            .contains("special/single/")
+        {
             return None;
         }
         let frag_parsed = parsed.fragment().and_then(|f| {
@@ -1292,7 +1322,8 @@ impl KugouAdapter {
                 .trim_end_matches(".html")
                 .trim_end_matches(".htm")
                 .trim();
-            if !cand.is_empty() && !matches!(cand.to_ascii_lowercase().as_str(), "single" | "special")
+            if !cand.is_empty()
+                && !matches!(cand.to_ascii_lowercase().as_str(), "single" | "special")
             {
                 return Some(cand.to_string());
             }
@@ -1475,7 +1506,10 @@ impl SourceAdapter for KugouAdapter {
             let api_url = format!(
                 "http://gatewayretry.kugou.com/v2/get_other_list_file?specialid={playlist_id}&need_sort=1&module=CloudMusic&clientver=11239&pagesize=300&specalidpgc={playlist_id}&userid=0&page={page}&type=0&area_code=1&appid=1005"
             );
-            let signed_url = format!("{api_url}&signature={}", Self::kugou_playlist_signature(&api_url));
+            let signed_url = format!(
+                "{api_url}&signature={}",
+                Self::kugou_playlist_signature(&api_url)
+            );
             let resp = match self
                 .helper
                 .get(

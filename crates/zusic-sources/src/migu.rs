@@ -9,8 +9,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase,
-    SongInfo,
+    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
@@ -153,7 +152,8 @@ impl MiguAdapter {
             params.insert("sort".to_string(), "1".to_string());
             params.insert(
                 "searchSwitch".to_string(),
-                r#"{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1}"#.to_string(),
+                r#"{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1}"#
+                    .to_string(),
             );
             for (k, v) in rule {
                 let vs = match v {
@@ -338,7 +338,9 @@ impl MiguAdapter {
                 });
             if let Some(ref c) = cover_url {
                 if !c.starts_with("http") {
-                    if let Ok(joined) = Url::parse("https://d.musicapp.migu.cn").and_then(|b| b.join(c)) {
+                    if let Ok(joined) =
+                        Url::parse("https://d.musicapp.migu.cn").and_then(|b| b.join(c))
+                    {
                         cover_url = Some(joined.to_string());
                     }
                 }
@@ -390,8 +392,7 @@ impl MiguAdapter {
                 .await
             {
                 let meta_json = resp2json(&meta_resp.bytes().await?);
-                lyric_url =
-                    json_as_string(safe_extract_from_dict(&meta_json, &["data", "lrcUrl"]));
+                lyric_url = json_as_string(safe_extract_from_dict(&meta_json, &["data", "lrcUrl"]));
             }
         }
         if let Some(l_url) = lyric_url.filter(|u| u.starts_with("http")) {
@@ -450,10 +451,7 @@ impl MiguAdapter {
             frag_parsed.as_ref().map(|u| u.path()).unwrap_or("")
         )
         .to_ascii_lowercase();
-        let path_segments: Vec<&str> = combined_path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let path_segments: Vec<&str> = combined_path.split('/').filter(|s| !s.is_empty()).collect();
         if path_segments
             .iter()
             .any(|seg| NON_PLAYLIST_SEGMENTS.contains(seg))
@@ -601,7 +599,12 @@ impl SourceAdapter for MiguAdapter {
                                     let ro = ro_c.clone();
                                     async move {
                                         adapter
-                                            .parse_with_official_api(&ctx, &item, ro.as_ref(), &cancel)
+                                            .parse_with_official_api(
+                                                &ctx,
+                                                &item,
+                                                ro.as_ref(),
+                                                &cancel,
+                                            )
                                             .await
                                     }
                                 },
@@ -696,9 +699,11 @@ impl SourceAdapter for MiguAdapter {
                 }
             }
             page += 1;
-            let total_count =
-                json_as_f64(safe_extract_from_dict(&playlist_result, &["data", "totalCount"]))
-                    .unwrap_or(0.0);
+            let total_count = json_as_f64(safe_extract_from_dict(
+                &playlist_result,
+                &["data", "totalCount"],
+            ))
+            .unwrap_or(0.0);
             if total_count <= tracks_in_playlist.len() as f64 {
                 break;
             }
@@ -720,7 +725,9 @@ impl SourceAdapter for MiguAdapter {
             .helper
             .get(
                 ctx,
-                &format!("https://app.c.nf.migu.cn/resource/playlist/v2.0?playlistId={playlist_id}"),
+                &format!(
+                    "https://app.c.nf.migu.cn/resource/playlist/v2.0?playlistId={playlist_id}"
+                ),
                 RequestPhase::Parse,
                 None,
                 None,
@@ -730,8 +737,7 @@ impl SourceAdapter for MiguAdapter {
             .await
         {
             let meta_json = resp2json(&meta_resp.bytes().await?);
-            playlist_title =
-                json_as_string(safe_extract_from_dict(&meta_json, &["data", "title"]));
+            playlist_title = json_as_string(safe_extract_from_dict(&meta_json, &["data", "title"]));
         }
 
         let playlist_name = legalize_string(

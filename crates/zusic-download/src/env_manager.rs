@@ -42,7 +42,10 @@ fn sha256_file_hex(path: &Path) -> Result<String, AppError> {
     let mut f = fs::File::open(path).map_err(|e| {
         AppError::new(
             ErrorCode::DownloadFailed,
-            format!("Failed opening {} for SHA-256 verification: {e}", path.display()),
+            format!(
+                "Failed opening {} for SHA-256 verification: {e}",
+                path.display()
+            ),
         )
     })?;
     let mut hasher = Sha256::new();
@@ -51,7 +54,10 @@ fn sha256_file_hex(path: &Path) -> Result<String, AppError> {
         let n = io::Read::read(&mut f, &mut buf).map_err(|e| {
             AppError::new(
                 ErrorCode::DownloadFailed,
-                format!("Failed reading {} for SHA-256 verification: {e}", path.display()),
+                format!(
+                    "Failed reading {} for SHA-256 verification: {e}",
+                    path.display()
+                ),
             )
         })?;
         if n == 0 {
@@ -358,14 +364,17 @@ pub fn check_environment_with_verify(
         DependencyStatus::Missing
     };
     let ffmpeg_detail = match (&ffmpeg_path_str, &ffmpeg_version, ffmpeg_ready) {
-        (Some(_), Some(ver), true) => format!("FFmpeg {ver} 已就绪，可用于无损 HLS（.m3u8）流混流。"),
-        (Some(_), None, true) => "已检测到 FFmpeg 可执行文件，可用于 HLS（.m3u8）流混流。".to_string(),
+        (Some(_), Some(ver), true) => {
+            format!("FFmpeg {ver} 已就绪，可用于无损 HLS（.m3u8）流混流。")
+        }
+        (Some(_), None, true) => {
+            "已检测到 FFmpeg 可执行文件，可用于 HLS（.m3u8）流混流。".to_string()
+        }
         (Some(_), _, false) => {
             "检测到 FFmpeg 文件但运行校验失败（文件可能损坏），可点击重新下载修复。".to_string()
         }
         (None, _, _) => {
-            "常规音频下载不强制依赖；用于 HLS（.m3u8）无损混流，可点击自动下载安装。"
-                .to_string()
+            "常规音频下载不强制依赖；用于 HLS（.m3u8）无损混流，可点击自动下载安装。".to_string()
         }
     };
 
@@ -403,8 +412,12 @@ fn is_safe_zip_relative_path(name: &str) -> bool {
     if p.is_absolute() {
         return false;
     }
-    !p.components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    !p.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
 }
 
 fn extract_ffmpeg_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<PathBuf, AppError> {
@@ -516,7 +529,10 @@ fn extract_ffmpeg_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<PathBuf, 
         let _ = fs::remove_file(&part_path);
         return Err(AppError::new(
             ErrorCode::DownloadFailed,
-            format!("Failed to place FFmpeg binary at {}: {err}", dest_exe.display()),
+            format!(
+                "Failed to place FFmpeg binary at {}: {err}",
+                dest_exe.display()
+            ),
         ));
     }
 
@@ -561,7 +577,10 @@ fn install_downloaded_payload(payload_path: &Path, dest_exe: &Path) -> Result<Pa
             fs::copy(payload_path, dest_exe).map_err(|e| {
                 AppError::new(
                     ErrorCode::DownloadFailed,
-                    format!("Failed to copy FFmpeg binary to {}: {e}", dest_exe.display()),
+                    format!(
+                        "Failed to copy FFmpeg binary to {}: {e}",
+                        dest_exe.display()
+                    ),
                 )
             })?;
             let _ = fs::remove_file(payload_path);
@@ -606,7 +625,10 @@ async fn download_archive_to_part(
     let mut file = tokio::fs::File::create(zip_part).await.map_err(|e| {
         AppError::new(
             ErrorCode::DownloadFailed,
-            format!("Failed to create temporary archive {}: {e}", zip_part.display()),
+            format!(
+                "Failed to create temporary archive {}: {e}",
+                zip_part.display()
+            ),
         )
     })?;
 
@@ -724,7 +746,10 @@ pub async fn install_ffmpeg_with_options(
     tokio::fs::create_dir_all(&tools_dir).await.map_err(|e| {
         AppError::new(
             ErrorCode::DownloadFailed,
-            format!("Failed to create tools directory {}: {e}", tools_dir.display()),
+            format!(
+                "Failed to create tools directory {}: {e}",
+                tools_dir.display()
+            ),
         )
     })?;
 
@@ -853,7 +878,10 @@ pub async fn install_ffmpeg_with_options(
             let _ = tokio::fs::remove_file(&staged).await;
             last_err = Some(AppError::new(
                 ErrorCode::DownloadFailed,
-                format!("Staged {} failed `-version` verification.", staged.display()),
+                format!(
+                    "Staged {} failed `-version` verification.",
+                    staged.display()
+                ),
             ));
             continue;
         }
@@ -869,7 +897,10 @@ pub async fn install_ffmpeg_with_options(
                 let _ = tokio::fs::remove_file(&staged).await;
                 last_err = Some(AppError::new(
                     ErrorCode::DownloadFailed,
-                    format!("Failed to stage backup of existing {}: {err}", dest_exe.display()),
+                    format!(
+                        "Failed to stage backup of existing {}: {err}",
+                        dest_exe.display()
+                    ),
                 ));
                 continue;
             }
@@ -881,7 +912,10 @@ pub async fn install_ffmpeg_with_options(
             let _ = tokio::fs::remove_file(&staged).await;
             last_err = Some(AppError::new(
                 ErrorCode::DownloadFailed,
-                format!("Failed to install verified FFmpeg at {}: {err}", dest_exe.display()),
+                format!(
+                    "Failed to install verified FFmpeg at {}: {err}",
+                    dest_exe.display()
+                ),
             ));
             continue;
         }

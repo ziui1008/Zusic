@@ -18,7 +18,25 @@ pub fn cookies_str_to_dict(raw: &str) -> BTreeMap<String, String> {
 }
 
 fn is_python_cookie_legal_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' | ':')
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+                | ':'
+        )
 }
 
 /// Format a single `key=value` cookie pair matching Python `http.cookies.SimpleCookie._quote`.
@@ -94,7 +112,9 @@ pub fn cookies_pairs_to_string(pairs: &[(String, String)]) -> String {
 }
 
 /// Convenience parser returning `Result` for callers validating explicit inputs.
-pub fn try_cookies_from_json_value(val: &serde_json::Value) -> Result<BTreeMap<String, String>, AppError> {
+pub fn try_cookies_from_json_value(
+    val: &serde_json::Value,
+) -> Result<BTreeMap<String, String>, AppError> {
     match val {
         serde_json::Value::Null => Ok(BTreeMap::new()),
         serde_json::Value::String(s) => Ok(parse_cookies_str_to_map(s)),

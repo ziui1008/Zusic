@@ -55,7 +55,9 @@ fn format_sample_track(song: &SongInfo) -> String {
 #[test]
 #[ignore = "live network benchmark across all 8 built-in sources"]
 fn live_benchmark_all_8_sources() {
-    println!("=== ZUSIC LIVE SOURCE BENCHMARK (keyword={KEYWORD:?}, limit={SEARCH_SIZE_PER_SOURCE}) ===");
+    println!(
+        "=== ZUSIC LIVE SOURCE BENCHMARK (keyword={KEYWORD:?}, limit={SEARCH_SIZE_PER_SOURCE}) ==="
+    );
     println!();
     println!("--- Part A: Individual search_sync (45s per-source guard) ---");
 
@@ -144,7 +146,9 @@ fn live_benchmark_all_8_sources() {
     };
 
     let started = Instant::now();
-    let op_id = service.start_search(req).expect("start_search should succeed");
+    let op_id = service
+        .start_search(req)
+        .expect("start_search should succeed");
     let mut completed = false;
     let mut completed_results: Vec<SongInfo> = Vec::new();
     let mut completed_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -195,9 +199,8 @@ fn live_benchmark_all_8_sources() {
                     error_code,
                     ..
                 } if search_id == op_id => {
-                    let line = format!(
-                        "[{ms}ms] SearchFailed {source} [{error_code}]: {error_message}"
-                    );
+                    let line =
+                        format!("[{ms}ms] SearchFailed {source} [{error_code}]: {error_message}");
                     println!("{line}");
                     failed_events.push(line);
                 }

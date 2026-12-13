@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use zusic_app::{HttpTransport, MockTransport, ZusicAppService, TransportResponse};
+use zusic_app::{HttpTransport, MockTransport, TransportResponse, ZusicAppService};
 use zusic_core::{
     build_logging_subscriber, has_valid_stderr_handle, now_epoch_seconds, AppConfig, AppEvent,
     AudioProbeResult, CookieInput, EventBus, LoggingConfig, SongInfo, TaskStatus,
@@ -123,12 +123,7 @@ fn test_cargo_metadata_dependency_boundaries_and_compliance_audit() {
     }
 
     let net_deps = normal_deps("zusic-net");
-    for forbidden in [
-        "zusic-sources",
-        "zusic-download",
-        "zusic-app",
-        "zusic-gui",
-    ] {
+    for forbidden in ["zusic-sources", "zusic-download", "zusic-app", "zusic-gui"] {
         assert!(
             !net_deps.contains(forbidden),
             "zusic-net must not depend on {forbidden}"
@@ -331,10 +326,7 @@ fn test_headless_gui_app_full_e2e_workflow() {
         }
         if req.url.contains("audio") {
             let mut headers = BTreeMap::new();
-            headers.insert(
-                "Content-Length".to_string(),
-                audio_clone.len().to_string(),
-            );
+            headers.insert("Content-Length".to_string(), audio_clone.len().to_string());
             return Ok(TransportResponse::from_bytes(
                 200,
                 &req.url,
@@ -442,10 +434,7 @@ fn test_headless_gui_app_full_e2e_workflow() {
         Duration::from_secs(5),
     ));
     assert!(app.open_focused_track_detail());
-    assert_eq!(
-        app.track_detail.as_ref().unwrap().metadata_rows().len(),
-        14
-    );
+    assert_eq!(app.track_detail.as_ref().unwrap().metadata_rows().len(), 14);
     app.close_dialogs();
     assert!(app.track_detail.is_none());
 
@@ -558,7 +547,9 @@ fn test_headless_gui_app_full_e2e_workflow() {
     app.save_settings().expect("clear global cookies");
     assert!(service.config().global_cookies.is_empty());
 
-    assert!(app.settings_tab.select_override_target("NeteaseMusicClient"));
+    assert!(app
+        .settings_tab
+        .select_override_target("NeteaseMusicClient"));
     app.settings_tab.ov_headers_json = "{bad".to_string();
     assert!(app.save_settings().is_err());
     assert_eq!(app.settings_tab.validation_kind, ValidationKind::Error);
@@ -773,8 +764,8 @@ fn test_cli_withdraw_live_smoke_subprocess() {
 #[test]
 fn test_pe_binary_header_audit() {
     let exe_path = Path::new(env!("CARGO_BIN_EXE_Zusic"));
-    let data = fs::read(exe_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", exe_path.display()));
+    let data =
+        fs::read(exe_path).unwrap_or_else(|e| panic!("failed to read {}: {e}", exe_path.display()));
 
     let read_u16 = |off: usize| -> u16 { u16::from_le_bytes([data[off], data[off + 1]]) };
     let read_u32 = |off: usize| -> u32 {
@@ -826,7 +817,10 @@ fn test_pe_binary_header_audit() {
             break;
         }
     }
-    assert!(found_rsrc, "Missing non-empty .rsrc PE section (embedded icon/manifest)");
+    assert!(
+        found_rsrc,
+        "Missing non-empty .rsrc PE section (embedded icon/manifest)"
+    );
 }
 
 // ============================================================================
@@ -874,7 +868,10 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
         zusic_gui::theme::source_display_name_zh("NeteaseMusicClient", "NetEase"),
         "网易云音乐"
     );
-    assert_eq!(zusic_gui::theme::task_status_zh(TaskStatus::Tagging), "写入标签");
+    assert_eq!(
+        zusic_gui::theme::task_status_zh(TaskStatus::Tagging),
+        "写入标签"
+    );
     assert_eq!(zusic_gui::theme::env_stage_zh("extracting"), "正在解压安装");
 
     // Headless egui render pass across all 4 tabs + EnvCheckDialog
@@ -885,6 +882,7 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
                 work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
                 ..Default::default()
             })
+            .env_search_exe_dir(false)
             .env_search_system_path(false)
             .env_verify_exec(false)
             .build(),
@@ -905,12 +903,22 @@ fn test_liquid_glass_no_vsync_spinners_and_headless_render_all_tabs() {
     app.downloads_tab.add_tasks(vec![
         zusic_core::DownloadTask::new(
             "dl-q".to_string(),
-            make_song("QQMusicClient", "Queued Track", "q1", "https://cdn.test/q1.mp3"),
+            make_song(
+                "QQMusicClient",
+                "Queued Track",
+                "q1",
+                "https://cdn.test/q1.mp3",
+            ),
         ),
         {
             let mut t = zusic_core::DownloadTask::new(
                 "dl-d".to_string(),
-                make_song("MiguMusicClient", "Active Track", "m1", "https://cdn.test/m1.mp3"),
+                make_song(
+                    "MiguMusicClient",
+                    "Active Track",
+                    "m1",
+                    "https://cdn.test/m1.mp3",
+                ),
             );
             t.status = TaskStatus::Downloading;
             t.progress_pct = 62.5;

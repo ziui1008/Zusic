@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, StrokeKind, Visuals};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, StrokeKind, Visuals,
+};
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
@@ -171,17 +173,42 @@ pub fn paint_liquid_backdrop(ctx: &egui::Context) {
     let span = rect.width().max(rect.height()).max(600.0);
 
     // Top-left soft sky cyan orb
-    let c1 = egui::pos2(rect.left() + rect.width() * 0.16, rect.top() + rect.height() * 0.14);
-    painter.circle_filled(c1, span * 0.34, Color32::from_rgba_unmultiplied(110, 185, 255, 28));
-    painter.circle_filled(c1, span * 0.21, Color32::from_rgba_unmultiplied(140, 205, 255, 16));
+    let c1 = egui::pos2(
+        rect.left() + rect.width() * 0.16,
+        rect.top() + rect.height() * 0.14,
+    );
+    painter.circle_filled(
+        c1,
+        span * 0.34,
+        Color32::from_rgba_unmultiplied(110, 185, 255, 28),
+    );
+    painter.circle_filled(
+        c1,
+        span * 0.21,
+        Color32::from_rgba_unmultiplied(140, 205, 255, 16),
+    );
 
     // Top-right cool periwinkle orb
-    let c2 = egui::pos2(rect.left() + rect.width() * 0.84, rect.top() + rect.height() * 0.18);
-    painter.circle_filled(c2, span * 0.30, Color32::from_rgba_unmultiplied(145, 165, 255, 22));
+    let c2 = egui::pos2(
+        rect.left() + rect.width() * 0.84,
+        rect.top() + rect.height() * 0.18,
+    );
+    painter.circle_filled(
+        c2,
+        span * 0.30,
+        Color32::from_rgba_unmultiplied(145, 165, 255, 22),
+    );
 
     // Bottom-center mint-ice orb
-    let c3 = egui::pos2(rect.left() + rect.width() * 0.52, rect.bottom() - rect.height() * 0.10);
-    painter.circle_filled(c3, span * 0.32, Color32::from_rgba_unmultiplied(120, 220, 210, 20));
+    let c3 = egui::pos2(
+        rect.left() + rect.width() * 0.52,
+        rect.bottom() - rect.height() * 0.10,
+    );
+    painter.circle_filled(
+        c3,
+        span * 0.32,
+        Color32::from_rgba_unmultiplied(120, 220, 210, 20),
+    );
 }
 
 /// Reusable Liquid Glass elevated workspace card frame.
@@ -277,7 +304,9 @@ pub fn glass_progress_bar_colored(
 
         let base_clip = painter.clip_rect();
         let fill_rect = if clamped > 0.001 {
-            let fill_w = (rect.width() * clamped).max(h.min(rect.width()) * 0.55).min(rect.width());
+            let fill_w = (rect.width() * clamped)
+                .max(h.min(rect.width()) * 0.55)
+                .min(rect.width());
             let fr = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
             painter.rect_filled(fr, corner, fill_color);
 
@@ -311,7 +340,8 @@ pub fn glass_progress_bar_colored(
 
         if !text.is_empty() {
             let font_id = egui::FontId::proportional((h * 0.66).clamp(10.5, 12.5));
-            let text_dark = painter.layout_no_wrap(text.to_string(), font_id.clone(), Palette::TEXT_PRIMARY);
+            let text_dark =
+                painter.layout_no_wrap(text.to_string(), font_id.clone(), Palette::TEXT_PRIMARY);
             let text_pos = egui::pos2(
                 rect.center().x - text_dark.size().x * 0.5,
                 rect.center().y - text_dark.size().y * 0.5,
@@ -328,25 +358,27 @@ pub fn glass_progress_bar_colored(
                             Palette::ACCENT_TEXT,
                         );
                     }
-                    let unfilled = egui::Rect::from_min_max(
-                        egui::pos2(fr.right(), rect.top()),
-                        rect.max,
-                    );
+                    let unfilled =
+                        egui::Rect::from_min_max(egui::pos2(fr.right(), rect.top()), rect.max);
                     if unfilled.width() > 0.5 {
                         let unfilled_clip = base_clip.intersect(unfilled);
                         if unfilled_clip.is_positive() {
-                            painter
-                                .with_clip_rect(unfilled_clip)
-                                .galley(text_pos, text_dark, Palette::TEXT_PRIMARY);
+                            painter.with_clip_rect(unfilled_clip).galley(
+                                text_pos,
+                                text_dark,
+                                Palette::TEXT_PRIMARY,
+                            );
                         }
                     }
                 }
                 None => {
                     let rect_clip = base_clip.intersect(rect);
                     if rect_clip.is_positive() {
-                        painter
-                            .with_clip_rect(rect_clip)
-                            .galley(text_pos, text_dark, Palette::TEXT_PRIMARY);
+                        painter.with_clip_rect(rect_clip).galley(
+                            text_pos,
+                            text_dark,
+                            Palette::TEXT_PRIMARY,
+                        );
                     }
                 }
             }

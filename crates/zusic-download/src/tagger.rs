@@ -145,7 +145,10 @@ where
         let _ = fs::rename(&backup_path, audio_path);
         return Err(AppError::with_cause(
             ErrorCode::TaggingFailed,
-            format!("Failed swapping edited file into {}: {e}", audio_path.display()),
+            format!(
+                "Failed swapping edited file into {}: {e}",
+                audio_path.display()
+            ),
             None,
             e,
         ));
@@ -156,7 +159,10 @@ where
         let _ = fs::rename(&backup_path, audio_path);
         return Err(AppError::new(
             ErrorCode::TaggingFailed,
-            format!("Post-swap verification failed for {}; rolled back", audio_path.display()),
+            format!(
+                "Post-swap verification failed for {}; rolled back",
+                audio_path.display()
+            ),
         ));
     }
 
@@ -388,8 +394,10 @@ impl TagWriter {
         if let Some(ref lrc) = lyrics_text {
             let p = audio_path.to_path_buf();
             let lrc_clone = lrc.clone();
-            match tokio::task::spawn_blocking(move || Self::save_lrc_to_file(&p, &lrc_clone, overwrite))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                Self::save_lrc_to_file(&p, &lrc_clone, overwrite)
+            })
+            .await
             {
                 Ok(Ok(saved)) => result.lrc_saved = saved,
                 Ok(Err(e)) => {
@@ -480,7 +488,13 @@ impl TagWriter {
                     }
                 }
                 if t.is_some() || al.is_some() || ar.is_some() {
-                    match Self::embed_basic_tags(tmp, overwrite, t.as_deref(), al.as_deref(), ar.as_deref()) {
+                    match Self::embed_basic_tags(
+                        tmp,
+                        overwrite,
+                        t.as_deref(),
+                        al.as_deref(),
+                        ar.as_deref(),
+                    ) {
                         Ok(ok) => basic_ok = ok,
                         Err(e) => step_warnings.push(format!(
                             "[{}] Embedding basic tags failed: {}",
@@ -547,7 +561,10 @@ impl TagWriter {
     ) -> Result<(Vec<u8>, String), AppError> {
         let trimmed = cover.trim();
         if trimmed.is_empty() {
-            return Err(AppError::new(ErrorCode::TaggingFailed, "Empty cover source"));
+            return Err(AppError::new(
+                ErrorCode::TaggingFailed,
+                "Empty cover source",
+            ));
         }
 
         if !trimmed.starts_with("http") {
@@ -985,7 +1002,14 @@ fn detect_lofty_file_type(path: &Path) -> Result<FileType, AppError> {
     let probe = Probe::open(path)
         .map_err(lofty_err)?
         .guess_file_type()
-        .map_err(|e| AppError::with_cause(ErrorCode::TaggingFailed, format!("Probe error: {e}"), None, e))?;
+        .map_err(|e| {
+            AppError::with_cause(
+                ErrorCode::TaggingFailed,
+                format!("Probe error: {e}"),
+                None,
+                e,
+            )
+        })?;
     probe.file_type().ok_or_else(|| {
         AppError::new(
             ErrorCode::TaggingFailed,

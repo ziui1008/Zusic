@@ -168,7 +168,10 @@ impl QianqianAdapter {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            urls.push(build_url_with_query("https://music.91q.com/v1/search", refs));
+            urls.push(build_url_with_query(
+                "https://music.91q.com/v1/search",
+                refs,
+            ));
             count += page_size;
         }
         urls
@@ -228,13 +231,14 @@ impl QianqianAdapter {
             };
 
             let download_result = resp2json(&resp.bytes().await?);
-            let dl_url = json_as_string(safe_extract_from_dict(&download_result, &["data", "path"]))
-                .or_else(|| {
-                    json_as_string(safe_extract_from_dict(
-                        &download_result,
-                        &["data", "trail_audio_info", "path"],
-                    ))
-                });
+            let dl_url =
+                json_as_string(safe_extract_from_dict(&download_result, &["data", "path"]))
+                    .or_else(|| {
+                        json_as_string(safe_extract_from_dict(
+                            &download_result,
+                            &["data", "trail_audio_info", "path"],
+                        ))
+                    });
             let Some(dl_url) = dl_url.filter(|u| u.starts_with("http")) else {
                 continue;
             };
@@ -243,9 +247,11 @@ impl QianqianAdapter {
                 .helper
                 .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
                 .await?;
-            let dur_s =
-                json_as_f64(safe_extract_from_dict(&download_result, &["data", "duration"]))
-                    .unwrap_or(0.0) as u64;
+            let dur_s = json_as_f64(safe_extract_from_dict(
+                &download_result,
+                &["data", "duration"],
+            ))
+            .unwrap_or(0.0) as u64;
             let singers = search_result
                 .get("artist")
                 .and_then(|v| v.as_array())
@@ -353,10 +359,7 @@ impl QianqianAdapter {
             frag_parsed.as_ref().map(|u| u.path()).unwrap_or("")
         )
         .to_ascii_lowercase();
-        let path_segments: Vec<&str> = combined_path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let path_segments: Vec<&str> = combined_path.split('/').filter(|s| !s.is_empty()).collect();
         if path_segments
             .iter()
             .any(|seg| NON_PLAYLIST_SEGMENTS.contains(seg))
@@ -495,7 +498,12 @@ impl SourceAdapter for QianqianAdapter {
                                     let ro = ro_c.clone();
                                     async move {
                                         adapter
-                                            .parse_with_official_api(&ctx, &item, ro.as_ref(), &cancel)
+                                            .parse_with_official_api(
+                                                &ctx,
+                                                &item,
+                                                ro.as_ref(),
+                                                &cancel,
+                                            )
                                             .await
                                     }
                                 },
@@ -605,9 +613,11 @@ impl SourceAdapter for QianqianAdapter {
                 }
             }
             page += 1;
-            let total_count =
-                json_as_f64(safe_extract_from_dict(&playlist_result, &["data", "trackCount"]))
-                    .unwrap_or(0.0);
+            let total_count = json_as_f64(safe_extract_from_dict(
+                &playlist_result,
+                &["data", "trackCount"],
+            ))
+            .unwrap_or(0.0);
             if total_count <= tracks_in_playlist.len() as f64 {
                 break;
             }
@@ -616,8 +626,8 @@ impl SourceAdapter for QianqianAdapter {
         let mut unique_tracks = Vec::new();
         let mut seen = HashSet::new();
         for item in tracks_in_playlist {
-            let key = json_as_string(item.get("TSID"))
-                .unwrap_or_else(|| unique_tracks.len().to_string());
+            let key =
+                json_as_string(item.get("TSID")).unwrap_or_else(|| unique_tracks.len().to_string());
             if seen.insert(key) {
                 unique_tracks.push(item);
             }

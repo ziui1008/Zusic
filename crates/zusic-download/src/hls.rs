@@ -217,7 +217,10 @@ impl HlsDownloader {
         tokio::fs::create_dir_all(&base_parent).await.map_err(|e| {
             AppError::with_cause(
                 ErrorCode::DownloadFailed,
-                format!("Failed creating HLS parent dir {}: {e}", base_parent.display()),
+                format!(
+                    "Failed creating HLS parent dir {}: {e}",
+                    base_parent.display()
+                ),
                 self.source_id.as_deref(),
                 e,
             )
@@ -558,10 +561,7 @@ impl HlsDownloader {
                 Ok(Err(err)) => {
                     join_set.abort_all();
                     if err.code == ErrorCode::Cancelled || cancel.is_cancelled() {
-                        return Err(AppError::cancelled(
-                            err.message,
-                            self.source_id.as_deref(),
-                        ));
+                        return Err(AppError::cancelled(err.message, self.source_id.as_deref()));
                     }
                     return Err(err);
                 }
@@ -681,7 +681,10 @@ impl HlsDownloader {
         let key_uri = key_spec.uri.as_deref().ok_or_else(|| {
             AppError::with_source(
                 ErrorCode::DownloadFailed,
-                format!("Encrypted segment is missing key URI at index {}", spec.index),
+                format!(
+                    "Encrypted segment is missing key URI at index {}",
+                    spec.index
+                ),
                 self.source_id.as_deref(),
             )
         })?;
@@ -703,7 +706,8 @@ impl HlsDownloader {
         );
 
         let Some((length, offset)) = spec.byterange else {
-            let plaintext = Self::decrypt_whole_segment(raw_ciphertext, mode, &key_bytes, &base_iv)?;
+            let plaintext =
+                Self::decrypt_whole_segment(raw_ciphertext, mode, &key_bytes, &base_iv)?;
             return Ok(if mode == "CBC" {
                 Self::maybe_remove_pkcs7_padding(&plaintext)
             } else {
@@ -870,16 +874,24 @@ impl HlsDownloader {
         if remux {
             if let Some(ref ffmpeg) = self.ffmpeg_path {
                 let remux_temp = temp_dir.join(format!("remuxed{target_extension}"));
-                match self.ffmpeg_copy_audio(ffmpeg, merged_path, &remux_temp, cancel).await {
+                match self
+                    .ffmpeg_copy_audio(ffmpeg, merged_path, &remux_temp, cancel)
+                    .await
+                {
                     Ok(()) => {
-                        atomic_replace_file(&remux_temp, &destination).await.map_err(|e| {
-                            AppError::with_cause(
-                                ErrorCode::DownloadFailed,
-                                format!("Failed moving remuxed file to {}: {e}", destination.display()),
-                                self.source_id.as_deref(),
-                                e,
-                            )
-                        })?;
+                        atomic_replace_file(&remux_temp, &destination)
+                            .await
+                            .map_err(|e| {
+                                AppError::with_cause(
+                                    ErrorCode::DownloadFailed,
+                                    format!(
+                                        "Failed moving remuxed file to {}: {e}",
+                                        destination.display()
+                                    ),
+                                    self.source_id.as_deref(),
+                                    e,
+                                )
+                            })?;
                         return Ok((destination, true, target_extension));
                     }
                     Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
@@ -897,7 +909,10 @@ impl HlsDownloader {
             .map_err(|e| {
                 AppError::with_cause(
                     ErrorCode::DownloadFailed,
-                    format!("Failed moving merged file to {}: {e}", destination.display()),
+                    format!(
+                        "Failed moving merged file to {}: {e}",
+                        destination.display()
+                    ),
                     self.source_id.as_deref(),
                     e,
                 )
@@ -1090,7 +1105,10 @@ impl HlsDownloader {
         parent.join(format!("{stem}{target_extension}"))
     }
 
-    fn make_http_options(&self, extra_headers: Option<BTreeMap<String, String>>) -> HttpRequestOptions {
+    fn make_http_options(
+        &self,
+        extra_headers: Option<BTreeMap<String, String>>,
+    ) -> HttpRequestOptions {
         let mut base_headers = self.headers.clone();
         if let Some(extra) = extra_headers {
             for (k, v) in extra {
@@ -1136,7 +1154,10 @@ impl HlsDownloader {
             m
         });
         let opts = self.make_http_options(extra);
-        let mut resp = self.http_client.get_stream(url, opts, cancel.clone()).await?;
+        let mut resp = self
+            .http_client
+            .get_stream(url, opts, cancel.clone())
+            .await?;
         let resp_status = resp.status_code;
         let mut out = Vec::new();
         loop {
@@ -1268,13 +1289,12 @@ impl HlsDownloader {
         if trimmed.contains(&0u8) {
             return trimmed.to_vec();
         }
-        let hex_candidate = if trimmed.len() >= 2
-            && (trimmed.starts_with(b"0x") || trimmed.starts_with(b"0X"))
-        {
-            &trimmed[2..]
-        } else {
-            trimmed
-        };
+        let hex_candidate =
+            if trimmed.len() >= 2 && (trimmed.starts_with(b"0x") || trimmed.starts_with(b"0X")) {
+                &trimmed[2..]
+            } else {
+                trimmed
+            };
         if matches!(hex_candidate.len(), 32 | 48 | 64)
             && hex_candidate.iter().all(|b| b.is_ascii_hexdigit())
         {
@@ -1284,9 +1304,9 @@ impl HlsDownloader {
         }
         if !trimmed.is_empty()
             && trimmed.len().is_multiple_of(4)
-            && trimmed
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n'))
+            && trimmed.iter().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n')
+            })
         {
             let cleaned: Vec<u8> = trimmed
                 .iter()
@@ -1392,21 +1412,51 @@ impl HlsDownloader {
         match key.len() {
             16 => {
                 cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-128-CBC init error: {e}")))?
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-128-CBC init error: {e}"),
+                        )
+                    })?
                     .decrypt_padded_mut::<NoPadding>(&mut buf)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-128-CBC decrypt error: {e}")))?;
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-128-CBC decrypt error: {e}"),
+                        )
+                    })?;
             }
             24 => {
                 cbc::Decryptor::<aes::Aes192>::new_from_slices(key, iv)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-192-CBC init error: {e}")))?
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-192-CBC init error: {e}"),
+                        )
+                    })?
                     .decrypt_padded_mut::<NoPadding>(&mut buf)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-192-CBC decrypt error: {e}")))?;
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-192-CBC decrypt error: {e}"),
+                        )
+                    })?;
             }
             32 => {
                 cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-256-CBC init error: {e}")))?
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-256-CBC init error: {e}"),
+                        )
+                    })?
                     .decrypt_padded_mut::<NoPadding>(&mut buf)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-256-CBC decrypt error: {e}")))?;
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-256-CBC decrypt error: {e}"),
+                        )
+                    })?;
             }
             other => {
                 return Err(AppError::new(
@@ -1423,17 +1473,32 @@ impl HlsDownloader {
         match key.len() {
             16 => {
                 ctr::Ctr128BE::<aes::Aes128>::new_from_slices(key, iv)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-128-CTR init error: {e}")))?
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-128-CTR init error: {e}"),
+                        )
+                    })?
                     .apply_keystream(&mut buf);
             }
             24 => {
                 ctr::Ctr128BE::<aes::Aes192>::new_from_slices(key, iv)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-192-CTR init error: {e}")))?
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-192-CTR init error: {e}"),
+                        )
+                    })?
                     .apply_keystream(&mut buf);
             }
             32 => {
                 ctr::Ctr128BE::<aes::Aes256>::new_from_slices(key, iv)
-                    .map_err(|e| AppError::new(ErrorCode::DownloadFailed, format!("AES-256-CTR init error: {e}")))?
+                    .map_err(|e| {
+                        AppError::new(
+                            ErrorCode::DownloadFailed,
+                            format!("AES-256-CTR init error: {e}"),
+                        )
+                    })?
                     .apply_keystream(&mut buf);
             }
             other => {
@@ -1550,7 +1615,11 @@ pub async fn run_cancellable_command(
 
 pub fn find_ffmpeg_in_path() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(exe_name);
         if cand.is_file() {

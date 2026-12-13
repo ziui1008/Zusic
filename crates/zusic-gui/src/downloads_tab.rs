@@ -235,7 +235,8 @@ impl DownloadsTab {
         self.task_order.retain(|tid| active_ids.contains(tid));
         self.tasks.retain(|tid, _| active_ids.contains(tid));
         self.warnings.retain(|tid, _| active_ids.contains(tid));
-        self.selected_task_ids.retain(|tid| active_ids.contains(tid));
+        self.selected_task_ids
+            .retain(|tid| active_ids.contains(tid));
         removed
     }
 
@@ -317,15 +318,30 @@ impl DownloadsTab {
                     .sense(egui::Sense::click())
                     .max_scroll_height(avail_h - 24.0)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(130.0).at_least(75.0).resizable(true).clip(true)) // Title
-                    .column(Column::initial(92.0).at_least(60.0).resizable(true).clip(true)) // Artists
+                    .column(
+                        Column::initial(130.0)
+                            .at_least(75.0)
+                            .resizable(true)
+                            .clip(true),
+                    ) // Title
+                    .column(
+                        Column::initial(92.0)
+                            .at_least(60.0)
+                            .resizable(true)
+                            .clip(true),
+                    ) // Artists
                     .column(Column::initial(78.0).at_least(56.0).clip(true)) // Source
                     .column(Column::initial(48.0).at_least(38.0).clip(true)) // Format
                     .column(Column::initial(104.0).at_least(86.0).clip(true)) // Progress
                     .column(Column::initial(102.0).at_least(72.0).clip(true)) // Size
                     .column(Column::initial(72.0).at_least(54.0).clip(true)) // Speed
                     .column(Column::initial(66.0).at_least(54.0).clip(true)) // Status
-                    .column(Column::initial(150.0).at_least(90.0).resizable(true).clip(true)) // Save Path
+                    .column(
+                        Column::initial(150.0)
+                            .at_least(90.0)
+                            .resizable(true)
+                            .clip(true),
+                    ) // Save Path
                     .column(Column::remainder().at_least(75.0).clip(true)) // Message
                     .header(24.0, |mut header| {
                         for title in [
@@ -380,10 +396,8 @@ impl DownloadsTab {
 
                             row.col(|ui| {
                                 ui.add(
-                                    egui::Label::new(
-                                        song.song_name.as_deref().unwrap_or("未知"),
-                                    )
-                                    .truncate(),
+                                    egui::Label::new(song.song_name.as_deref().unwrap_or("未知"))
+                                        .truncate(),
                                 );
                             });
                             row.col(|ui| {
@@ -404,10 +418,7 @@ impl DownloadsTab {
                             row.col(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        song.ext
-                                            .as_deref()
-                                            .unwrap_or("")
-                                            .to_ascii_uppercase(),
+                                        song.ext.as_deref().unwrap_or("").to_ascii_uppercase(),
                                     )
                                     .truncate(),
                                 );

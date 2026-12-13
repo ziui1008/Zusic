@@ -79,7 +79,8 @@ impl EpisodePickerDialog {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or(&self.parent_folder);
-            let sanitized_folder = SongInfo::sanitize_component(Some(raw_folder), &self.parent_folder);
+            let sanitized_folder =
+                SongInfo::sanitize_component(Some(raw_folder), &self.parent_folder);
             ep_copy.parent_folder = Some(sanitized_folder.clone());
             if let Some(obj) = ep_copy.raw_data.as_object_mut() {
                 obj.entry("parent_folder".to_string())
@@ -163,7 +164,8 @@ impl EpisodePickerDialog {
                             .column(Column::initial(80.0).at_least(56.0).clip(true))
                             .column(Column::initial(60.0).at_least(46.0).clip(true))
                             .header(24.0, |mut header| {
-                                for h in ["选", "#", "剧集标题", "时长", "大小", "格式"] {
+                                for h in ["选", "#", "剧集标题", "时长", "大小", "格式"]
+                                {
                                     header.col(|ui| {
                                         ui.strong(h);
                                     });
@@ -222,7 +224,11 @@ impl EpisodePickerDialog {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         Palette::TEXT_SECONDARY,
-                        format!("已选 {} / 共 {} 集", self.selected_count(), self.episodes.len()),
+                        format!(
+                            "已选 {} / 共 {} 集",
+                            self.selected_count(),
+                            self.episodes.len()
+                        ),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("取消").clicked() {
@@ -272,11 +278,7 @@ impl TrackDetailDialog {
             ("标识 ID", self.song.identifier.clone().unwrap_or_default()),
             (
                 "格式",
-                self.song
-                    .ext
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_uppercase(),
+                self.song.ext.as_deref().unwrap_or("").to_ascii_uppercase(),
             ),
             (
                 "时长",

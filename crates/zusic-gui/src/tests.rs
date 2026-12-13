@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zusic_app::{HttpTransport, MockTransport, ZusicAppService, TransportResponse};
+use tempfile::TempDir;
+use zusic_app::{HttpTransport, MockTransport, TransportResponse, ZusicAppService};
 use zusic_core::{
     build_logging_subscriber, now_epoch_seconds, AppConfig, AppEvent, AudioProbeResult,
     CookieInput, LoggingConfig, SongInfo, TaskStatus,
 };
-use tempfile::TempDir;
 
 use crate::cli::{is_help_or_version_requested, parse_cli_args};
 use crate::dialogs::{CookieHelpDialog, TrackDetailDialog};
@@ -240,10 +240,7 @@ fn test_gui_app_full_e2e_workflow_headless() {
         }
         if req.url.contains("audio") {
             let mut headers = BTreeMap::new();
-            headers.insert(
-                "Content-Length".to_string(),
-                audio_clone.len().to_string(),
-            );
+            headers.insert("Content-Length".to_string(), audio_clone.len().to_string());
             return Ok(TransportResponse::from_bytes(
                 200,
                 &req.url,
@@ -458,7 +455,9 @@ fn test_gui_app_full_e2e_workflow_headless() {
     app.settings_tab.default_threads = 4;
     app.settings_tab.http_proxy = "http://127.0.0.1:8888".to_string();
 
-    assert!(app.settings_tab.select_override_target("NeteaseMusicClient"));
+    assert!(app
+        .settings_tab
+        .select_override_target("NeteaseMusicClient"));
     app.settings_tab.ov_headers_json = "{bad json".to_string();
     assert!(app.save_settings().is_err());
     assert_eq!(app.settings_tab.validation_kind, ValidationKind::Error);
@@ -506,7 +505,8 @@ fn test_gui_app_full_e2e_workflow_headless() {
     }));
 
     // Subsequent download writes directly into new_out (organize_by_source_and_query = false)
-    app.search_tab.set_results(vec![single_track.clone()], "after_settings".to_string());
+    app.search_tab
+        .set_results(vec![single_track.clone()], "after_settings".to_string());
     app.search_tab.select_all();
     let dl_after = app.enqueue_selected_search_tracks().unwrap();
     assert_eq!(dl_after.len(), 1);
@@ -576,14 +576,21 @@ fn test_settings_override_enable_global_cookie_clear_and_cover_lru_eviction() {
         .ov_search_cookies
         .contains("SESSION=initial_cookie"));
     app.settings_tab.ov_search_cookies.clear();
-    app.save_settings().expect("save after clearing global cookies");
+    app.save_settings()
+        .expect("save after clearing global cookies");
     assert!(service.config().global_cookies.is_empty());
 
     // 1b. Typing into ov_shared_cookies ("通用 Cookie") directly without clicking Sync also saves
     app.settings_tab.ov_shared_cookies = "MUSIC_U=typed_in_shared".to_string();
-    app.save_settings().expect("save after typing shared global cookie");
+    app.save_settings()
+        .expect("save after typing shared global cookie");
     assert_eq!(
-        service.config().global_cookies.to_map().get("MUSIC_U").map(String::as_str),
+        service
+            .config()
+            .global_cookies
+            .to_map()
+            .get("MUSIC_U")
+            .map(String::as_str),
         Some("typed_in_shared")
     );
     assert!(
@@ -714,9 +721,9 @@ fn test_startup_env_check_auto_downloads_and_installs_missing_ffmpeg() {
 
     let mut hdrs = BTreeMap::new();
     hdrs.insert("content-length".to_string(), zip_bytes.len().to_string());
-    let transport = Arc::new(MockTransport::from_responses(vec![
-        Ok(TransportResponse::from_bytes(200, "https://mock.env/ffmpeg.zip", hdrs, zip_bytes)),
-    ]));
+    let transport = Arc::new(MockTransport::from_responses(vec![Ok(
+        TransportResponse::from_bytes(200, "https://mock.env/ffmpeg.zip", hdrs, zip_bytes),
+    )]));
 
     let service = Arc::new(
         ZusicAppService::builder()
@@ -725,6 +732,7 @@ fn test_startup_env_check_auto_downloads_and_installs_missing_ffmpeg() {
             .transport(transport)
             .tools_dir(tools_dir.clone())
             .ffmpeg_download_urls(vec!["https://mock.env/ffmpeg.zip".to_string()])
+            .env_search_exe_dir(false)
             .env_search_system_path(false)
             .env_verify_exec(false)
             .build(),
@@ -769,6 +777,7 @@ fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
     let service = Arc::new(
         ZusicAppService::builder()
             .config(cfg)
+            .env_search_exe_dir(false)
             .env_search_system_path(false)
             .env_verify_exec(false)
             .build(),
@@ -800,7 +809,12 @@ fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
     });
     assert!(app.search_tab.progress.fraction() > 0.0);
 
-    let streamed_qq = make_song("QQMusicClient", "QQ Hit", "qq-1", "https://cdn.test/qq1.mp3");
+    let streamed_qq = make_song(
+        "QQMusicClient",
+        "QQ Hit",
+        "qq-1",
+        "https://cdn.test/qq1.mp3",
+    );
     app.handle_event(AppEvent::SearchSourceCompleted {
         timestamp: now_epoch_seconds(),
         search_id: "s-r2".to_string(),
@@ -848,7 +862,10 @@ fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
         elapsed_ms: 15000,
     });
     assert_eq!(
-        app.search_tab.progress.source_states.get("XimalayaMusicClient"),
+        app.search_tab
+            .progress
+            .source_states
+            .get("XimalayaMusicClient"),
         Some(&SourceSearchStatus::TimedOut)
     );
     assert!((app.search_tab.progress.fraction() - 1.0).abs() < 1e-4);
@@ -876,10 +893,7 @@ fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
         request_id: "pl-r2".to_string(),
         playlist_url: "https://music.163.com/playlist?id=1".to_string(),
     });
-    assert_eq!(
-        app.playlist_tab.active_request_id.as_deref(),
-        Some("pl-r2")
-    );
+    assert_eq!(app.playlist_tab.active_request_id.as_deref(), Some("pl-r2"));
     assert_eq!(app.playlist_tab.progress_total, 0);
 
     app.handle_event(AppEvent::PlaylistProgress {
@@ -917,7 +931,12 @@ fn test_r2_four_workflow_progress_states_and_startup_prep_strict_resets() {
     assert_eq!(app.playlist_tab.progress_total, 5);
 
     // --- Workflow 3: DownloadsTab progress & active task summary ---
-    let dl_song = make_song("NeteaseMusicClient", "DL", "dl-1", "https://cdn.test/dl.mp3");
+    let dl_song = make_song(
+        "NeteaseMusicClient",
+        "DL",
+        "dl-1",
+        "https://cdn.test/dl.mp3",
+    );
     app.handle_event(AppEvent::DownloadStateChanged {
         timestamp: now_epoch_seconds(),
         task_id: "t-1".to_string(),
@@ -1014,6 +1033,7 @@ fn test_r3_repaint_control_idle_vs_active_and_headless_egui_context() {
 
     let service = Arc::new(
         ZusicAppService::builder()
+            .env_search_exe_dir(false)
             .env_search_system_path(false)
             .env_verify_exec(false)
             .build(),
@@ -1124,6 +1144,7 @@ fn test_rapid_trigger_search_rejects_late_stale_search_completed_after_new_searc
         ZusicAppService::builder()
             .config(cfg)
             .transport(Arc::clone(&transport) as Arc<dyn HttpTransport>)
+            .env_search_exe_dir(false)
             .env_search_system_path(false)
             .env_verify_exec(false)
             .build(),
@@ -1249,4 +1270,98 @@ fn test_rapid_trigger_search_rejects_late_stale_search_completed_after_new_searc
     );
 
     app.shutdown();
+}
+
+#[test]
+fn test_search_tab_async_cover_decode_and_corrupt_eviction() {
+    use std::io::Cursor;
+
+    let mut png_bytes = Vec::new();
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([64, 128, 255, 255]),
+    ));
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .expect("encode test PNG");
+
+    let ctx = egui::Context::default();
+    let mut tab = crate::SearchTab::new();
+    tab.active_cover_id = Some("good-1".to_string());
+    tab.handle_cover_fetched("good-1", "https://img.test/good.png", &png_bytes, None);
+
+    // 1. Valid PNG decodes off-thread into cover_textures and clears pending flag.
+    tab.schedule_cover_decode(Some(&ctx), "good-1", &png_bytes);
+    assert!(tab.has_pending_cover_decode());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && tab.has_pending_cover_decode() {
+        tab.poll_decoded_covers(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    tab.poll_decoded_covers(&ctx);
+    assert!(!tab.has_pending_cover_decode());
+    assert!(tab.has_decoded_texture("good-1"));
+
+    // 2. Corrupt payload is evicted from cover_cache and marks display Invalid.
+    let corrupt = b"not-a-valid-image-payload";
+    tab.active_cover_id = Some("bad-1".to_string());
+    tab.handle_cover_fetched("bad-1", "https://img.test/bad.png", corrupt, None);
+    assert!(tab.cover_cache.contains_key("bad-1"));
+
+    tab.schedule_cover_decode(Some(&ctx), "bad-1", corrupt);
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 && tab.has_pending_cover_decode() {
+        tab.poll_decoded_covers(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    tab.poll_decoded_covers(&ctx);
+    assert!(!tab.has_pending_cover_decode());
+    assert!(!tab.cover_cache.contains_key("bad-1"));
+    assert!(!tab.has_decoded_texture("bad-1"));
+    assert_eq!(tab.cover_display, CoverDisplayState::Invalid);
+}
+
+#[test]
+fn test_settings_tab_non_blocking_folder_picker_polling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let initial_dir = tmp.path().join("initial");
+    let chosen_dir = tmp.path().join("chosen_music");
+
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: initial_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut tab = crate::SettingsTab::new(&service);
+    assert!(!tab.is_folder_picker_open());
+
+    // 1. Selecting a directory updates work_dir and clears picker state.
+    let (tx, rx) = std::sync::mpsc::channel();
+    tab.attach_folder_picker_receiver_for_test(rx);
+    assert!(tab.is_folder_picker_open());
+    assert!(!tab.poll_folder_picker());
+
+    tx.send(Some(chosen_dir.clone())).unwrap();
+    assert!(tab.poll_folder_picker());
+    assert!(!tab.is_folder_picker_open());
+    assert_eq!(tab.work_dir, chosen_dir.to_string_lossy());
+
+    // 2. Cancelling the dialog (None) restores idle state without altering work_dir.
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    tab.attach_folder_picker_receiver_for_test(rx2);
+    assert!(tab.is_folder_picker_open());
+    tx2.send(None).unwrap();
+    assert!(!tab.poll_folder_picker());
+    assert!(!tab.is_folder_picker_open());
+    assert_eq!(tab.work_dir, chosen_dir.to_string_lossy());
+
+    service.shutdown(true);
 }

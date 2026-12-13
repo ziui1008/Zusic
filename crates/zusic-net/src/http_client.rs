@@ -113,7 +113,10 @@ impl HttpClient {
     }
 
     pub fn config(&self) -> AppConfig {
-        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn update_config(&self, config: AppConfig) {
@@ -150,7 +153,12 @@ impl HttpClient {
         DESKTOP_USER_AGENTS[idx]
     }
 
-    fn should_use_impersonate(&self, cfg: &AppConfig, phase: RequestPhase, explicit: Option<bool>) -> bool {
+    fn should_use_impersonate(
+        &self,
+        cfg: &AppConfig,
+        phase: RequestPhase,
+        explicit: Option<bool>,
+    ) -> bool {
         let requested = explicit.unwrap_or_else(|| cfg.enable_tls_impersonate(phase));
         if !requested {
             return false;
@@ -208,7 +216,9 @@ impl HttpClient {
         merged.headers = deduped_headers;
 
         if opts.isolate_cookies {
-            merged.headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+            merged
+                .headers
+                .retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
             merged.cookies = merge_request_overrides(
                 None,
                 None,
@@ -230,9 +240,10 @@ impl HttpClient {
             merged
                 .headers
                 .retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
-            merged
-                .headers
-                .insert("User-Agent".to_string(), Self::random_user_agent().to_string());
+            merged.headers.insert(
+                "User-Agent".to_string(),
+                Self::random_user_agent().to_string(),
+            );
         }
 
         merged
@@ -246,7 +257,11 @@ impl HttpClient {
             || msg.contains("handshake")
     }
 
-    fn scope_key(source_id: Option<&str>, use_impersonate: bool, url: &str) -> (String, bool, String) {
+    fn scope_key(
+        source_id: Option<&str>,
+        use_impersonate: bool,
+        url: &str,
+    ) -> (String, bool, String) {
         let scope = source_id
             .filter(|s| !s.is_empty())
             .unwrap_or("_global")
@@ -423,8 +438,7 @@ impl HttpClient {
                                 }
                                 if opts.raise_for_status && resp.status_code >= 400 {
                                     retry_after = resp.header("retry-after").map(str::to_string);
-                                    non_retryable =
-                                        Self::is_non_retryable_status(resp.status_code);
+                                    non_retryable = Self::is_non_retryable_status(resp.status_code);
                                     last_err = Some(AppError::with_source(
                                         ErrorCode::NetworkError,
                                         format!("HTTP {} for {}", resp.status_code, resp.url),
@@ -541,7 +555,10 @@ impl HttpClient {
         };
 
         if cancel.is_cancelled() {
-            return Err(AppError::cancelled("Redirect resolution cancelled", source_id));
+            return Err(AppError::cancelled(
+                "Redirect resolution cancelled",
+                source_id,
+            ));
         }
 
         let head_opts = HttpRequestOptions {
@@ -555,7 +572,12 @@ impl HttpClient {
         };
 
         match self
-            .request(reqwest::Method::HEAD, &normalized, head_opts, cancel.clone())
+            .request(
+                reqwest::Method::HEAD,
+                &normalized,
+                head_opts,
+                cancel.clone(),
+            )
             .await
         {
             Ok(resp) => {
@@ -568,7 +590,10 @@ impl HttpClient {
         }
 
         if cancel.is_cancelled() {
-            return Err(AppError::cancelled("Redirect resolution cancelled", source_id));
+            return Err(AppError::cancelled(
+                "Redirect resolution cancelled",
+                source_id,
+            ));
         }
 
         let get_opts = HttpRequestOptions {

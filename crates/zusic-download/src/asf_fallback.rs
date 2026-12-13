@@ -170,7 +170,10 @@ fn parse_asf_header(data: &[u8]) -> Result<ParsedHeader, AppError> {
         ));
     }
     let num_objects = read_u32_le(data, 24).ok_or_else(|| {
-        AppError::new(ErrorCode::TaggingFailed, "Truncated ASF Header object count")
+        AppError::new(
+            ErrorCode::TaggingFailed,
+            "Truncated ASF Header object count",
+        )
     })?;
     let reserved1 = data[28];
     let reserved2 = data[29];
@@ -185,7 +188,10 @@ fn parse_asf_header(data: &[u8]) -> Result<ParsedHeader, AppError> {
     let mut objects = Vec::with_capacity((num_objects as usize).min(64));
     for _ in 0..num_objects {
         let sub_header_end = cursor.checked_add(24).ok_or_else(|| {
-            AppError::new(ErrorCode::TaggingFailed, "ASF Header sub-object offset overflow")
+            AppError::new(
+                ErrorCode::TaggingFailed,
+                "ASF Header sub-object offset overflow",
+            )
         })?;
         if sub_header_end > header_end {
             return Err(AppError::new(
@@ -196,7 +202,10 @@ fn parse_asf_header(data: &[u8]) -> Result<ParsedHeader, AppError> {
         let mut guid = [0u8; 16];
         guid.copy_from_slice(&data[cursor..cursor + 16]);
         let obj_size_u64 = read_u64_le(data, cursor + 16).ok_or_else(|| {
-            AppError::new(ErrorCode::TaggingFailed, "Truncated ASF Header sub-object size")
+            AppError::new(
+                ErrorCode::TaggingFailed,
+                "Truncated ASF Header sub-object size",
+            )
         })?;
         let obj_size = usize::try_from(obj_size_u64).map_err(|_| {
             AppError::new(
@@ -242,7 +251,9 @@ pub fn validate_asf_file(path: &Path) -> bool {
     }
     // If there is data after the header, verify the Data Object GUID starts at header_end
     if let Some(min_data_end) = parsed.header_end.checked_add(24) {
-        if data.len() >= min_data_end && data[parsed.header_end..parsed.header_end + 16] != ASF_DATA_GUID {
+        if data.len() >= min_data_end
+            && data[parsed.header_end..parsed.header_end + 16] != ASF_DATA_GUID
+        {
             return false;
         }
     }
@@ -431,7 +442,8 @@ fn encode_extended_descriptors(items: &[ExtDescriptor]) -> Result<Vec<u8>, AppEr
 pub fn pack_wm_picture(cover_bytes: &[u8], mime: &str) -> Vec<u8> {
     let mime_bytes = encode_utf16le_null(mime);
     let desc_bytes = encode_utf16le_null("Cover");
-    let mut out = Vec::with_capacity(1 + 4 + mime_bytes.len() + desc_bytes.len() + cover_bytes.len());
+    let mut out =
+        Vec::with_capacity(1 + 4 + mime_bytes.len() + desc_bytes.len() + cover_bytes.len());
     out.push(3u8); // PictureType::COVER_FRONT
     out.extend_from_slice(&(cover_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&mime_bytes);
@@ -492,7 +504,8 @@ pub fn read_asf_info(path: &Path) -> Result<AsfAudioInfo, AppError> {
                         info.samplerate = Some(sample_rate);
                     }
                     if info.bitrate_kbps.is_none() && avg_bytes_per_sec > 0 {
-                        info.bitrate_kbps = Some(((u64::from(avg_bytes_per_sec) * 8) / 1000) as u32);
+                        info.bitrate_kbps =
+                            Some(((u64::from(avg_bytes_per_sec) * 8) / 1000) as u32);
                     }
                     info.codec = Some(match format_tag {
                         0x0160..=0x0163 => "wma".to_string(),

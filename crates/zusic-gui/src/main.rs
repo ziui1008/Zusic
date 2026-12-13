@@ -6,9 +6,7 @@ use std::sync::Arc;
 use clap::Parser;
 use zusic_app::ZusicAppService;
 use zusic_core::{default_config_path, setup_logging, EventBus, LoggingConfig};
-use zusic_gui::cli::{
-    attach_console_if_needed_for_help, attach_parent_console_if_needed, CliArgs,
-};
+use zusic_gui::cli::{attach_console_if_needed_for_help, attach_parent_console_if_needed, CliArgs};
 use zusic_gui::theme::{apply_theme, configure_fonts, load_app_icon, set_app_user_model_id};
 use zusic_gui::GuiApp;
 

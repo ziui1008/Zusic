@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-use zusic_core::{AppError, AudioProbeResult, CookieInput, ErrorCode, RequestOverrides, RequestPhase};
+use zusic_core::{
+    AppError, AudioProbeResult, CookieInput, ErrorCode, RequestOverrides, RequestPhase,
+};
 use zusic_net::{resp2json, safe_extract_from_dict, HttpRequestOptions, DEFAULT_USER_AGENT};
 
 use crate::base::{encode_form_pairs, json_as_string, AdapterContext, BaseAdapterHelper};
@@ -108,8 +110,8 @@ pub fn sign_qqovo_request(
         .join("&");
 
     let payload = format!("GET\n{path}\n{query}\n\n{timestamp}\n{nonce}");
-    let mut mac = HmacSha256::new_from_slice(api_sign_key.as_bytes())
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        HmacSha256::new_from_slice(api_sign_key.as_bytes()).expect("HMAC accepts any key length");
     mac.update(payload.as_bytes());
     let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     (payload, sig)
@@ -241,7 +243,10 @@ pub(crate) async fn fetch_lzmhhh_raw(
     helper.check_cancelled(cancel)?;
     let mut headers = BTreeMap::new();
     headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-    headers.insert("Referer".to_string(), "https://music.lzmhhh.com/".to_string());
+    headers.insert(
+        "Referer".to_string(),
+        "https://music.lzmhhh.com/".to_string(),
+    );
     headers.insert("Origin".to_string(), "https://music.lzmhhh.com".to_string());
     headers.insert(
         "Content-Type".to_string(),
@@ -254,7 +259,11 @@ pub(crate) async fn fetch_lzmhhh_raw(
 
     let resp = ctx
         .http_client
-        .post("https://music.lzmhhh.com/api/music/url", opts, cancel.clone())
+        .post(
+            "https://music.lzmhhh.com/api/music/url",
+            opts,
+            cancel.clone(),
+        )
         .await?;
 
     let download_result = parse_json_payload(&resp.bytes().await?)?;
@@ -284,7 +293,16 @@ pub async fn fetch_lzmhhh(
         |opt: &Option<(serde_json::Value, AudioProbeResult)>| {
             opt.as_ref().is_some_and(|(_, probe)| probe.ok)
         },
-        || fetch_lzmhhh_raw(helper, ctx, song_id, provider_type, request_overrides, cancel),
+        || {
+            fetch_lzmhhh_raw(
+                helper,
+                ctx,
+                song_id,
+                provider_type,
+                request_overrides,
+                cancel,
+            )
+        },
     )
     .await?
     {
@@ -308,7 +326,10 @@ pub(crate) async fn fetch_qqovo_raw(
     headers.insert("Cache-Control".to_string(), "no-cache".to_string());
     headers.insert("Pragma".to_string(), "no-cache".to_string());
     headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-    headers.insert("Referer".to_string(), "https://qqovo.top/room/4SVWQK".to_string());
+    headers.insert(
+        "Referer".to_string(),
+        "https://qqovo.top/room/4SVWQK".to_string(),
+    );
     headers.insert("Origin".to_string(), "https://qqovo.top".to_string());
 
     let mut boot_headers = headers.clone();
@@ -330,8 +351,8 @@ pub(crate) async fn fetch_qqovo_raw(
 
     let boot_cookies: BTreeMap<String, String> = boot_resp.set_cookies.iter().cloned().collect();
     let boot_json = parse_json_payload(&boot_resp.bytes().await?)?;
-    let api_sign_key = json_as_string(safe_extract_from_dict(&boot_json, &["apiSignKey"]))
-        .unwrap_or_default();
+    let api_sign_key =
+        json_as_string(safe_extract_from_dict(&boot_json, &["apiSignKey"])).unwrap_or_default();
 
     let track_url = format!(
         "https://qqovo.top/api/meting?server={server}&type=url&id={song_id}&quality=lossless"
@@ -462,7 +483,8 @@ pub async fn fetch_haitangw_json(
 
     for url in urls {
         helper.check_cancelled(cancel)?;
-        let opts = third_party_request_options(&helper.source_id, headers.clone(), request_overrides);
+        let opts =
+            third_party_request_options(&helper.source_id, headers.clone(), request_overrides);
         let resp = match ctx.http_client.get(url, opts, cancel.clone()).await {
             Ok(r) => r,
             Err(err) if err.code == ErrorCode::Cancelled => return Err(err),

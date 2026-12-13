@@ -14,10 +14,13 @@ use tokio_util::sync::CancellationToken;
 
 use zusic_core::{
     is_valid_audio_ext, sanitize_filepath_windows, AppConfig, AppError, AudioProbeResult,
-    CookieInput, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase,
-    ResolvedRequestOptions, SongInfo,
+    CookieInput, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, ResolvedRequestOptions,
+    SongInfo,
 };
-use zusic_net::{clean_lrc, legalize_string, AudioProbe, HttpClient, HttpRequestOptions, TransportResponse, DEFAULT_USER_AGENT};
+use zusic_net::{
+    clean_lrc, legalize_string, AudioProbe, HttpClient, HttpRequestOptions, TransportResponse,
+    DEFAULT_USER_AGENT,
+};
 
 pub type ProgressCallback = Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
 
@@ -132,7 +135,10 @@ pub trait SourceAdapter: Send + Sync {
         }
         Err(AppError::with_source(
             ErrorCode::UnsupportedUrl,
-            format!("{} does not support playlist parsing.", self.metadata().source_id),
+            format!(
+                "{} does not support playlist parsing.",
+                self.metadata().source_id
+            ),
             Some(&self.metadata().source_id),
         ))
     }
@@ -448,13 +454,12 @@ impl BaseAdapterHelper {
         cancel: &CancellationToken,
     ) -> Result<AudioProbeResult, AppError> {
         self.check_cancelled(cancel)?;
-        let probe_cookies = if !self.default_download_cookies.is_empty()
-            && Self::is_first_party_probe_host(url)
-        {
-            Some(&self.default_download_cookies)
-        } else {
-            None
-        };
+        let probe_cookies =
+            if !self.default_download_cookies.is_empty() && Self::is_first_party_probe_host(url) {
+                Some(&self.default_download_cookies)
+            } else {
+                None
+            };
         ctx.audio_probe
             .probe(
                 url,
@@ -577,9 +582,10 @@ impl BaseAdapterHelper {
                         )),
                         "episodes",
                     );
-                    let ep_dir = sanitize_filepath_windows(&Path::new(&work_dir).join(&parent_label))
-                        .to_string_lossy()
-                        .into_owned();
+                    let ep_dir =
+                        sanitize_filepath_windows(&Path::new(&work_dir).join(&parent_label))
+                            .to_string_lossy()
+                            .into_owned();
                     for ep in eps.iter_mut() {
                         ep.work_dir = ep_dir.clone();
                         if ep.parent_folder.as_deref().unwrap_or("").is_empty() {
@@ -599,9 +605,7 @@ impl BaseAdapterHelper {
         }
         if let Some(ref eps) = song.episodes {
             if !eps.is_empty() {
-                return eps
-                    .iter()
-                    .all(|ep| is_valid_audio_ext(ep.ext.as_deref()));
+                return eps.iter().all(|ep| is_valid_audio_ext(ep.ext.as_deref()));
             }
         }
         is_valid_audio_ext(song.ext.as_deref())
@@ -661,7 +665,10 @@ impl BaseAdapterHelper {
                     Err(_) => {
                         return (
                             idx,
-                            Err(AppError::cancelled("Item resolution semaphore closed", None)),
+                            Err(AppError::cancelled(
+                                "Item resolution semaphore closed",
+                                None,
+                            )),
                         );
                     }
                 };
@@ -849,10 +856,7 @@ impl BaseAdapterHelper {
                     }
                 };
                 if cancel_clone.is_cancelled() {
-                    return (
-                        idx,
-                        Err(AppError::cancelled("Search cancelled", None)),
-                    );
+                    return (idx, Err(AppError::cancelled("Search cancelled", None)));
                 }
                 let res = fn_clone(
                     ctx_clone,
@@ -932,10 +936,7 @@ impl BaseAdapterHelper {
         }
 
         let deduped = Self::remove_duplicates(ordered);
-        let mut valid: Vec<SongInfo> = deduped
-            .into_iter()
-            .filter(Self::is_valid_song)
-            .collect();
+        let mut valid: Vec<SongInfo> = deduped.into_iter().filter(Self::is_valid_song).collect();
         if ctx.config.strict_limit_search_size_per_page && total_limit > 0 {
             valid.truncate(total_limit);
         }
@@ -1165,9 +1166,27 @@ pub fn build_song_info(
     SongInfo {
         raw_data,
         source: Some(source_id.to_string()),
-        song_name: Some(legalize_string(song_name.unwrap_or(""), true, 255, true, "NULL")),
-        singers: Some(legalize_string(singers.unwrap_or(""), true, 255, true, "NULL")),
-        album: Some(legalize_string(album.unwrap_or(""), true, 255, true, "NULL")),
+        song_name: Some(legalize_string(
+            song_name.unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        )),
+        singers: Some(legalize_string(
+            singers.unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        )),
+        album: Some(legalize_string(
+            album.unwrap_or(""),
+            true,
+            255,
+            true,
+            "NULL",
+        )),
         ext,
         file_size_bytes: Some(probe.file_size_bytes),
         file_size,

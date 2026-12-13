@@ -12,8 +12,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase,
-    SongInfo,
+    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
@@ -45,8 +44,7 @@ static RE_COVER: Lazy<Regex> = Lazy::new(|| {
 });
 static RE_DURATION_MIN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"songTimeMinutes:\s*"([^"]+)""#).unwrap());
-static RE_DURATION_SEC: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"duration:\s*(\d+)").unwrap());
+static RE_DURATION_SEC: Lazy<Regex> = Lazy::new(|| Regex::new(r"duration:\s*(\d+)").unwrap());
 static RE_HTTP_URL: Lazy<Regex> = Lazy::new(|| Regex::new(r#"http[^\s$"]+"#).unwrap());
 
 pub struct KuwoAdapter {
@@ -61,8 +59,7 @@ impl Default for KuwoAdapter {
 }
 
 impl KuwoAdapter {
-    pub const MUSIC_QUALITIES: &'static [(u32, &'static str)] =
-        &[(22000, "flac"), (320, "mp3")];
+    pub const MUSIC_QUALITIES: &'static [(u32, &'static str)] = &[(22000, "flac"), (320, "mp3")];
 
     pub fn new() -> Self {
         let metadata = SourceMetadata {
@@ -204,10 +201,7 @@ impl KuwoAdapter {
         self.helper.check_cancelled(cancel)?;
         let mut html_headers = BTreeMap::new();
         html_headers.insert("Referer".to_string(), "https://www.kuwo.cn/".to_string());
-        html_headers.insert(
-            "Accept-Language".to_string(),
-            "zh-CN,zh;q=0.9".to_string(),
-        );
+        html_headers.insert("Accept-Language".to_string(), "zh-CN,zh;q=0.9".to_string());
         let resp = match self
             .helper
             .get(
@@ -262,10 +256,7 @@ impl KuwoAdapter {
         let duration_text = if let Some(c) = RE_DURATION_MIN.captures(&page_text) {
             c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default()
         } else if let Some(c) = RE_DURATION_SEC.captures(&page_text) {
-            let sec: u64 = c
-                .get(1)
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
+            let sec: u64 = c.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
             format!("{:02}:{:02}", sec / 60, sec % 60)
         } else {
             String::new()
@@ -503,7 +494,10 @@ impl KuwoAdapter {
             .ensure_song_meta(ctx, search_result, &song_id, request_overrides, cancel)
             .await?;
         let mut headers = BTreeMap::new();
-        headers.insert("Origin".to_string(), "https://music.xcloudv.top".to_string());
+        headers.insert(
+            "Origin".to_string(),
+            "https://music.xcloudv.top".to_string(),
+        );
         headers.insert(
             "Referer".to_string(),
             "https://music.xcloudv.top/".to_string(),
@@ -539,13 +533,7 @@ impl KuwoAdapter {
             .helper
             .probe_audio(ctx, &dl_url, RequestPhase::Parse, request_overrides, cancel)
             .await?;
-        Ok(self.build_song_from_meta(
-            &search_result,
-            download_result,
-            probe,
-            &song_id,
-            None,
-        ))
+        Ok(self.build_song_from_meta(&search_result, download_result, probe, &song_id, None))
     }
 
     pub async fn parse_with_third_party_apis(
@@ -582,8 +570,13 @@ impl KuwoAdapter {
                 || async move {
                     match idx {
                         0 => {
-                            self.parse_with_nxinxz_api(ctx, search_result, request_overrides, cancel)
-                                .await
+                            self.parse_with_nxinxz_api(
+                                ctx,
+                                search_result,
+                                request_overrides,
+                                cancel,
+                            )
+                            .await
                         }
                         1 => {
                             self.parse_with_haitangw_api(
@@ -697,9 +690,7 @@ impl KuwoAdapter {
                     Err(_) => continue,
                 };
                 let resp_text = resp.text().await?;
-                let Some(dl_url) = RE_HTTP_URL
-                    .find(&resp_text)
-                    .map(|m| m.as_str().to_string())
+                let Some(dl_url) = RE_HTTP_URL.find(&resp_text).map(|m| m.as_str().to_string())
                 else {
                     continue;
                 };
@@ -772,9 +763,10 @@ impl KuwoAdapter {
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
-        let lossless_is_sufficient = !self
-            .helper
-            .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
+        let lossless_is_sufficient =
+            !self
+                .helper
+                .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
         let song_info_flac = self
             .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
             .await?;
@@ -825,10 +817,7 @@ impl KuwoAdapter {
             frag_parsed.as_ref().map(|u| u.path()).unwrap_or("")
         )
         .to_ascii_lowercase();
-        let path_segments: Vec<&str> = combined_path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let path_segments: Vec<&str> = combined_path.split('/').filter(|s| !s.is_empty()).collect();
         if path_segments
             .iter()
             .any(|seg| NON_PLAYLIST_SEGMENTS.contains(seg))

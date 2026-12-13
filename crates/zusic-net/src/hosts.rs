@@ -26,7 +26,8 @@ pub const FIVESING_MUSIC_HOSTS: &[&str] = &["5sing.kugou.com"];
 pub const JOOX_MUSIC_HOSTS: &[&str] = &["joox.com"];
 pub const JAMENDO_MUSIC_HOSTS: &[&str] = &["jamendo.com"];
 pub const KUWO_MUSIC_HOSTS: &[&str] = &["kuwo.cn", "www.kuwo.cn", "m.kuwo.cn", "mobile.kuwo.cn"];
-pub const KUGOU_MUSIC_HOSTS: &[&str] = &["www.kugou.com", "m.kugou.com", "kugou.com", "h5.kugou.com"];
+pub const KUGOU_MUSIC_HOSTS: &[&str] =
+    &["www.kugou.com", "m.kugou.com", "kugou.com", "h5.kugou.com"];
 pub const MIGU_MUSIC_HOSTS: &[&str] = &[
     "music.migu.cn",
     "m.music.migu.cn",

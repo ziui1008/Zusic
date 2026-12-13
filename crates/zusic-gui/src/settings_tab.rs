@@ -67,8 +67,7 @@ pub fn parse_headers_json(raw: &str) -> Result<BTreeMap<String, String>, String>
     if trimmed.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let val: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
     let obj = val.as_object().ok_or_else(|| {
         "自定义请求头必须是 JSON 对象（例如 {\"Referer\": \"...\"}）。".to_string()
     })?;
@@ -141,6 +140,9 @@ pub struct SettingsTab {
     // Inline validation banner
     pub validation_message: String,
     pub validation_kind: ValidationKind,
+
+    // Non-blocking native folder picker state
+    folder_picker_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
 }
 
 impl SettingsTab {
@@ -182,9 +184,40 @@ impl SettingsTab {
             ov_headers_json: "{}".to_string(),
             validation_message: String::new(),
             validation_kind: ValidationKind::None,
+            folder_picker_rx: None,
         };
         tab.load_from_config(&cfg);
         tab
+    }
+
+    pub fn is_folder_picker_open(&self) -> bool {
+        self.folder_picker_rx.is_some()
+    }
+
+    pub fn poll_folder_picker(&mut self) -> bool {
+        let Some(ref rx) = self.folder_picker_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Some(chosen)) => {
+                self.work_dir = chosen.to_string_lossy().into_owned();
+                self.folder_picker_rx = None;
+                true
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.folder_picker_rx = None;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn attach_folder_picker_receiver_for_test(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<Option<PathBuf>>,
+    ) {
+        self.folder_picker_rx = Some(rx);
     }
 
     pub fn override_choices(&self) -> Vec<String> {
@@ -237,8 +270,7 @@ impl SettingsTab {
 
     pub fn sync_enabled_sources(&mut self, cfg: &AppConfig) {
         self.working_config.enabled_sources = cfg.enabled_sources.clone();
-        let enabled_set: HashSet<&str> =
-            cfg.enabled_sources.iter().map(String::as_str).collect();
+        let enabled_set: HashSet<&str> = cfg.enabled_sources.iter().map(String::as_str).collect();
         for (sid, ov) in &mut self.working_config.source_overrides {
             ov.enabled = enabled_set.contains(sid.as_str());
         }
@@ -330,8 +362,8 @@ impl SettingsTab {
             self.ov_search_cookies = s_txt;
             self.ov_parse_cookies = p_txt;
             self.ov_download_cookies = d_txt;
-            self.ov_headers_json = serde_json::to_string_pretty(&ov.headers)
-                .unwrap_or_else(|_| "{}".to_string());
+            self.ov_headers_json =
+                serde_json::to_string_pretty(&ov.headers).unwrap_or_else(|_| "{}".to_string());
         }
     }
 
@@ -347,8 +379,7 @@ impl SettingsTab {
         let headers_dict = match parse_headers_json(&self.ov_headers_json) {
             Ok(h) => h,
             Err(err) => {
-                self.validation_message =
-                    format!("自定义请求头 JSON 无效（{target_key}）：{err}");
+                self.validation_message = format!("自定义请求头 JSON 无效（{target_key}）：{err}");
                 self.validation_kind = ValidationKind::Error;
                 return false;
             }
@@ -366,8 +397,7 @@ impl SettingsTab {
             let cookie_val = match parse_cookie_input_text(&raw_global) {
                 Ok(c) => c,
                 Err(err) => {
-                    self.validation_message =
-                        format!("覆盖配置项无效（{target_key}）：{err}");
+                    self.validation_message = format!("覆盖配置项无效（{target_key}）：{err}");
                     self.validation_kind = ValidationKind::Error;
                     return false;
                 }
@@ -379,21 +409,20 @@ impl SettingsTab {
             self.working_config.proxy.http = self.http_proxy.trim().to_string();
             self.working_config.proxy.https = self.https_proxy.trim().to_string();
         } else {
-            let search_size = match parse_optional_positive_usize(&self.ov_search_size, "每源搜索条数")
+            let search_size =
+                match parse_optional_positive_usize(&self.ov_search_size, "每源搜索条数") {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.validation_message = format!("覆盖配置项无效（{target_key}）：{err}");
+                        self.validation_kind = ValidationKind::Error;
+                        return false;
+                    }
+                };
+            let thread_count = match parse_optional_positive_usize(&self.ov_threads, "并发线程数")
             {
                 Ok(v) => v,
                 Err(err) => {
-                    self.validation_message =
-                        format!("覆盖配置项无效（{target_key}）：{err}");
-                    self.validation_kind = ValidationKind::Error;
-                    return false;
-                }
-            };
-            let thread_count = match parse_optional_positive_usize(&self.ov_threads, "并发线程数") {
-                Ok(v) => v,
-                Err(err) => {
-                    self.validation_message =
-                        format!("覆盖配置项无效（{target_key}）：{err}");
+                    self.validation_message = format!("覆盖配置项无效（{target_key}）：{err}");
                     self.validation_kind = ValidationKind::Error;
                     return false;
                 }
@@ -468,9 +497,8 @@ impl SettingsTab {
             }
         }
 
-        self.validation_message = format!(
-            "已应用“{target_key}”的覆盖配置，点击「保存设置」即可持久化生效。"
-        );
+        self.validation_message =
+            format!("已应用“{target_key}”的覆盖配置，点击「保存设置」即可持久化生效。");
         self.validation_kind = ValidationKind::Muted;
         true
     }
@@ -555,6 +583,7 @@ impl SettingsTab {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, service: &ZusicAppService) -> SettingsTabAction {
+        self.poll_folder_picker();
         let mut action = SettingsTabAction::None;
         let is_global = self.current_override_key == GLOBAL_OVERRIDE_KEY;
 
@@ -564,291 +593,304 @@ impl SettingsTab {
                 // Top 2-column grid
                 ui.columns(2, |cols| {
                     // Left: General & Output
-                    glass_card_frame()
-                        .show(&mut cols[0], |ui| {
-                            ui.strong("常规与输出");
-                            ui.separator();
+                    glass_card_frame().show(&mut cols[0], |ui| {
+                        ui.strong("常规与输出");
+                        ui.separator();
 
-                            ui.horizontal(|ui| {
-                                ui.label("输出目录：");
-                                let edit_w = (ui.available_width() - 80.0).max(120.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.work_dir)
-                                        .desired_width(edit_w),
-                                );
-                                if ui.button("浏览...").clicked() {
-                                    let mut dlg = rfd::FileDialog::new()
-                                        .set_title("选择音乐下载输出目录");
+                        ui.horizontal(|ui| {
+                            ui.label("输出目录：");
+                            let edit_w = (ui.available_width() - 80.0).max(120.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.work_dir)
+                                    .desired_width(edit_w),
+                            );
+                            let picking = self.is_folder_picker_open();
+                            let browse_label = if picking { "选择中..." } else { "浏览..." };
+                            if ui
+                                .add_enabled(!picking, egui::Button::new(browse_label))
+                                .clicked()
+                            {
+                                let initial_dir = {
                                     let trimmed = self.work_dir.trim();
-                                    if !trimmed.is_empty() {
+                                    if trimmed.is_empty() {
+                                        None
+                                    } else {
                                         let p = PathBuf::from(trimmed);
-                                        if p.exists() {
-                                            dlg = dlg.set_directory(p);
-                                        }
+                                        p.exists().then_some(p)
                                     }
-                                    if let Some(chosen) = dlg.pick_folder() {
-                                        self.work_dir = chosen.to_string_lossy().into_owned();
+                                };
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                let ctx_clone = ui.ctx().clone();
+                                self.folder_picker_rx = Some(rx);
+                                std::thread::spawn(move || {
+                                    let mut dlg =
+                                        rfd::FileDialog::new().set_title("选择音乐下载输出目录");
+                                    if let Some(dir) = initial_dir {
+                                        dlg = dlg.set_directory(dir);
                                     }
-                                }
-                            });
-
-                            ui.checkbox(
-                                &mut self.organize_by_source_and_query,
-                                "按音源与关键词自动归类子目录",
-                            );
-
-                            ui.horizontal(|ui| {
-                                ui.label("每源搜索数量：");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.search_size_per_source)
-                                        .range(1..=50),
-                                );
-                                ui.add_space(12.0);
-                                ui.label("并发线程数：");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.default_threads).range(1..=20),
-                                );
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("最大重试次数：");
-                                ui.add(egui::DragValue::new(&mut self.max_retries).range(1..=10));
-                                ui.add_space(12.0);
-                                ui.label("单源搜索超时(秒)：");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.source_search_timeout_s)
-                                        .range(2.0..=120.0)
-                                        .speed(0.5)
-                                        .suffix(" 秒"),
-                                );
-                            });
-
-                            ui.checkbox(
-                                &mut self.strict_limit_search_size_per_page,
-                                "严格限制单页结果数",
-                            );
-
-                            ui.horizontal(|ui| {
-                                ui.checkbox(
-                                    &mut self.auto_supplement_tags,
-                                    "自动保存歌词并写入音乐标签/封面",
-                                );
-                                ui.checkbox(&mut self.overwrite_tags, "覆盖已有标签");
-                            });
-                        });
-
-                    // Right: Network, Proxy & TLS
-                    glass_card_frame()
-                        .show(&mut cols[1], |ui| {
-                            ui.strong("网络、代理与运行环境");
-                            ui.separator();
-
-                            ui.horizontal(|ui| {
-                                ui.label("HTTP 代理： ");
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.http_proxy)
-                                        .hint_text("http://127.0.0.1:7890")
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if r.changed() && is_global {
-                                    self.ov_http_proxy = self.http_proxy.clone();
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("HTTPS 代理：");
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.https_proxy)
-                                        .hint_text("http://127.0.0.1:7890")
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if r.changed() && is_global {
-                                    self.ov_https_proxy = self.https_proxy.clone();
-                                }
-                            });
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.verify_tls, "校验 TLS 证书");
-                                ui.checkbox(&mut self.random_update_ua, "随机 UA");
-                                ui.checkbox(&mut self.maintain_session, "保持会话");
-                            });
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("TLS 指纹伪装（预留选项，当前默认使用 rustls）：");
-                                ui.checkbox(&mut self.enable_search_curl_cffi, "搜索");
-                                ui.checkbox(&mut self.enable_parse_curl_cffi, "解析");
-                                ui.checkbox(&mut self.enable_download_curl_cffi, "下载");
-                            });
-
-                            ui.add_space(4.0);
-                            ui.strong("运行环境与依赖");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(
-                                    &mut self.auto_check_env_on_startup,
-                                    "启动时自动检测依赖环境",
-                                );
-                                ui.checkbox(
-                                    &mut self.auto_install_missing_deps,
-                                    "缺失 FFmpeg 时自动下载安装",
-                                );
-                            });
-                            if ui.button("立即检测环境 / 安装 FFmpeg...").clicked() {
-                                action = SettingsTabAction::OpenEnvDialog;
+                                    let chosen = dlg.pick_folder();
+                                    let _ = tx.send(chosen);
+                                    ctx_clone.request_repaint();
+                                });
                             }
                         });
+
+                        ui.checkbox(
+                            &mut self.organize_by_source_and_query,
+                            "按音源与关键词自动归类子目录",
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.label("每源搜索数量：");
+                            ui.add(
+                                egui::DragValue::new(&mut self.search_size_per_source)
+                                    .range(1..=50),
+                            );
+                            ui.add_space(12.0);
+                            ui.label("并发线程数：");
+                            ui.add(egui::DragValue::new(&mut self.default_threads).range(1..=20));
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label("最大重试次数：");
+                            ui.add(egui::DragValue::new(&mut self.max_retries).range(1..=10));
+                            ui.add_space(12.0);
+                            ui.label("单源搜索超时(秒)：");
+                            ui.add(
+                                egui::DragValue::new(&mut self.source_search_timeout_s)
+                                    .range(2.0..=120.0)
+                                    .speed(0.5)
+                                    .suffix(" 秒"),
+                            );
+                        });
+
+                        ui.checkbox(
+                            &mut self.strict_limit_search_size_per_page,
+                            "严格限制单页结果数",
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.auto_supplement_tags,
+                                "自动保存歌词并写入音乐标签/封面",
+                            );
+                            ui.checkbox(&mut self.overwrite_tags, "覆盖已有标签");
+                        });
+                    });
+
+                    // Right: Network, Proxy & TLS
+                    glass_card_frame().show(&mut cols[1], |ui| {
+                        ui.strong("网络、代理与运行环境");
+                        ui.separator();
+
+                        ui.horizontal(|ui| {
+                            ui.label("HTTP 代理： ");
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.http_proxy)
+                                    .hint_text("http://127.0.0.1:7890")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if r.changed() && is_global {
+                                self.ov_http_proxy = self.http_proxy.clone();
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label("HTTPS 代理：");
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.https_proxy)
+                                    .hint_text("http://127.0.0.1:7890")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if r.changed() && is_global {
+                                self.ov_https_proxy = self.https_proxy.clone();
+                            }
+                        });
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.verify_tls, "校验 TLS 证书");
+                            ui.checkbox(&mut self.random_update_ua, "随机 UA");
+                            ui.checkbox(&mut self.maintain_session, "保持会话");
+                        });
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("TLS 指纹伪装（暂未启用，当前统一使用纯 Rust rustls）：");
+                            ui.add_enabled_ui(false, |ui| {
+                                let tip =
+                                    "当前版本统一使用纯 Rust rustls 网络栈，该预留选项暂不生效";
+                                ui.checkbox(&mut self.enable_search_curl_cffi, "搜索")
+                                    .on_disabled_hover_text(tip);
+                                ui.checkbox(&mut self.enable_parse_curl_cffi, "解析")
+                                    .on_disabled_hover_text(tip);
+                                ui.checkbox(&mut self.enable_download_curl_cffi, "下载")
+                                    .on_disabled_hover_text(tip);
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.strong("运行环境与依赖");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut self.auto_check_env_on_startup,
+                                "启动时自动检测依赖环境",
+                            );
+                            ui.checkbox(
+                                &mut self.auto_install_missing_deps,
+                                "缺失 FFmpeg 时自动下载安装",
+                            );
+                        });
+                        if ui.button("立即检测环境 / 安装 FFmpeg...").clicked() {
+                            action = SettingsTabAction::OpenEnvDialog;
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);
 
                 // Bottom: Request Overrides
-                glass_card_frame()
-                    .show(ui, |ui| {
-                        ui.strong("请求覆盖（全局及分音源 Cookie / 请求头）");
-                        ui.separator();
+                glass_card_frame().show(ui, |ui| {
+                    ui.strong("请求覆盖（全局及分音源 Cookie / 请求头）");
+                    ui.separator();
 
-                        let choices = self.override_choices();
-                        let mut pending_target: Option<String> = None;
-                        let current_label = if self.current_override_key == GLOBAL_OVERRIDE_KEY {
-                            "全局默认"
-                        } else {
-                            source_display_name_zh(
-                                &self.current_override_key,
-                                &self.current_override_key,
-                            )
-                        };
+                    let choices = self.override_choices();
+                    let mut pending_target: Option<String> = None;
+                    let current_label = if self.current_override_key == GLOBAL_OVERRIDE_KEY {
+                        "全局默认"
+                    } else {
+                        source_display_name_zh(
+                            &self.current_override_key,
+                            &self.current_override_key,
+                        )
+                    };
 
-                        ui.horizontal(|ui| {
-                            ui.label("作用域：");
-                            egui::ComboBox::from_id_salt("settings_override_scope")
-                                .selected_text(current_label)
-                                .width(180.0)
-                                .show_ui(ui, |ui| {
-                                    for choice in &choices {
-                                        let selected = choice == &self.current_override_key;
-                                        let choice_label = if choice == GLOBAL_OVERRIDE_KEY {
-                                            "全局默认"
-                                        } else {
-                                            source_display_name_zh(choice, choice)
-                                        };
-                                        if ui.selectable_label(selected, choice_label).clicked() {
-                                            pending_target = Some(choice.clone());
-                                        }
+                    ui.horizontal(|ui| {
+                        ui.label("作用域：");
+                        egui::ComboBox::from_id_salt("settings_override_scope")
+                            .selected_text(current_label)
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                for choice in &choices {
+                                    let selected = choice == &self.current_override_key;
+                                    let choice_label = if choice == GLOBAL_OVERRIDE_KEY {
+                                        "全局默认"
+                                    } else {
+                                        source_display_name_zh(choice, choice)
+                                    };
+                                    if ui.selectable_label(selected, choice_label).clicked() {
+                                        pending_target = Some(choice.clone());
                                     }
-                                });
-
-                            ui.add_enabled(
-                                !is_global,
-                                egui::Checkbox::new(&mut self.ov_enabled, "启用"),
-                            );
-
-                            ui.label("搜索数量：");
-                            ui.add_enabled(
-                                !is_global,
-                                egui::TextEdit::singleline(&mut self.ov_search_size)
-                                    .desired_width(50.0),
-                            );
-
-                            ui.label("线程数：");
-                            ui.add_enabled(
-                                !is_global,
-                                egui::TextEdit::singleline(&mut self.ov_threads)
-                                    .desired_width(50.0),
-                            );
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Cookie 格式帮助...").clicked() {
-                                        action = SettingsTabAction::OpenCookieHelp;
-                                    }
-                                },
-                            );
-                        });
-
-                        if let Some(target) = pending_target {
-                            self.select_override_target(&target);
-                        }
-
-                        ui.add_space(4.0);
-                        let is_global_now = self.current_override_key == GLOBAL_OVERRIDE_KEY;
-
-                        ui.columns(2, |cols| {
-                            cols[0].horizontal(|ui| {
-                                ui.label("覆盖 HTTP 代理： ");
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.ov_http_proxy)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if r.changed() && is_global_now {
-                                    self.http_proxy = self.ov_http_proxy.clone();
                                 }
                             });
-                            cols[1].horizontal(|ui| {
-                                ui.label("覆盖 HTTPS 代理：");
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.ov_https_proxy)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if r.changed() && is_global_now {
-                                    self.https_proxy = self.ov_https_proxy.clone();
-                                }
-                            });
-                        });
 
-                        ui.horizontal(|ui| {
-                            ui.label("通用 Cookie：");
-                            let w = (ui.available_width() - 220.0).max(160.0);
+                        ui.add_enabled(
+                            !is_global,
+                            egui::Checkbox::new(&mut self.ov_enabled, "启用"),
+                        );
+
+                        ui.label("搜索数量：");
+                        ui.add_enabled(
+                            !is_global,
+                            egui::TextEdit::singleline(&mut self.ov_search_size)
+                                .desired_width(50.0),
+                        );
+
+                        ui.label("线程数：");
+                        ui.add_enabled(
+                            !is_global,
+                            egui::TextEdit::singleline(&mut self.ov_threads).desired_width(50.0),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cookie 格式帮助...").clicked() {
+                                action = SettingsTabAction::OpenCookieHelp;
+                            }
+                        });
+                    });
+
+                    if let Some(target) = pending_target {
+                        self.select_override_target(&target);
+                    }
+
+                    ui.add_space(4.0);
+                    let is_global_now = self.current_override_key == GLOBAL_OVERRIDE_KEY;
+
+                    ui.columns(2, |cols| {
+                        cols[0].horizontal(|ui| {
+                            ui.label("覆盖 HTTP 代理： ");
                             let r = ui.add(
-                                egui::TextEdit::singleline(&mut self.ov_shared_cookies)
-                                    .desired_width(w),
+                                egui::TextEdit::singleline(&mut self.ov_http_proxy)
+                                    .desired_width(f32::INFINITY),
                             );
                             if r.changed() && is_global_now {
-                                self.ov_search_cookies = self.ov_shared_cookies.clone();
-                            }
-                            if ui.button("同步到 搜索 / 解析 / 下载").clicked() {
-                                self.sync_shared_cookies();
+                                self.http_proxy = self.ov_http_proxy.clone();
                             }
                         });
-
-                        ui.columns(2, |cols| {
-                            cols[0].horizontal(|ui| {
-                                ui.label("搜索 Cookie：");
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.ov_search_cookies)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if r.changed() && is_global_now {
-                                    self.ov_shared_cookies = self.ov_search_cookies.clone();
-                                }
-                            });
-                            cols[1].horizontal(|ui| {
-                                ui.label("解析 Cookie：");
-                                ui.add_enabled(
-                                    !is_global_now,
-                                    egui::TextEdit::singleline(&mut self.ov_parse_cookies)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
+                        cols[1].horizontal(|ui| {
+                            ui.label("覆盖 HTTPS 代理：");
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.ov_https_proxy)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if r.changed() && is_global_now {
+                                self.https_proxy = self.ov_https_proxy.clone();
+                            }
                         });
+                    });
 
-                        ui.horizontal(|ui| {
-                            ui.label("下载 Cookie：");
+                    ui.horizontal(|ui| {
+                        ui.label("通用 Cookie：");
+                        let w = (ui.available_width() - 220.0).max(160.0);
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.ov_shared_cookies)
+                                .desired_width(w),
+                        );
+                        if r.changed() && is_global_now {
+                            self.ov_search_cookies = self.ov_shared_cookies.clone();
+                        }
+                        if ui.button("同步到 搜索 / 解析 / 下载").clicked() {
+                            self.sync_shared_cookies();
+                        }
+                    });
+
+                    ui.columns(2, |cols| {
+                        cols[0].horizontal(|ui| {
+                            ui.label("搜索 Cookie：");
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.ov_search_cookies)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if r.changed() && is_global_now {
+                                self.ov_shared_cookies = self.ov_search_cookies.clone();
+                            }
+                        });
+                        cols[1].horizontal(|ui| {
+                            ui.label("解析 Cookie：");
                             ui.add_enabled(
                                 !is_global_now,
-                                egui::TextEdit::singleline(&mut self.ov_download_cookies)
+                                egui::TextEdit::singleline(&mut self.ov_parse_cookies)
                                     .desired_width(f32::INFINITY),
                             );
                         });
+                    });
 
-                        ui.add_space(4.0);
-                        ui.label("自定义请求头 (JSON)：");
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.ov_headers_json)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(5)
+                    ui.horizontal(|ui| {
+                        ui.label("下载 Cookie：");
+                        ui.add_enabled(
+                            !is_global_now,
+                            egui::TextEdit::singleline(&mut self.ov_download_cookies)
                                 .desired_width(f32::INFINITY),
                         );
                     });
+
+                    ui.add_space(4.0);
+                    ui.label("自定义请求头 (JSON)：");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.ov_headers_json)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
 
                 ui.add_space(8.0);
 
@@ -856,7 +898,8 @@ impl SettingsTab {
                 glass_toolbar_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("恢复默认").clicked() && self.reset_defaults(service).is_ok()
+                            if ui.button("恢复默认").clicked()
+                                && self.reset_defaults(service).is_ok()
                             {
                                 action = SettingsTabAction::ConfigSaved;
                             }

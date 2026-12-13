@@ -32,6 +32,12 @@ jobs:
           }
           ffmpeg -version
 
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run static lint checks (clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run workspace test suite (skip GPU OpenGL 2.0+ window smoke test on headless VM)
         run: cargo test --workspace --all-targets -- --skip test_cli_withdraw_live_smoke_subprocess
 
@@ -47,7 +53,23 @@ jobs:
           }
           $item = Get-Item $exe
           Write-Host "Built $($item.FullName) ($($item.Length) bytes)"
+
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+          $expectedVersion = $Matches[1]
+
           $proc = Start-Process -FilePath $exe -ArgumentList "--help" -Wait -PassThru -NoNewWindow
           if ($proc.ExitCode -ne 0) {
             throw "Zusic.exe --help exited with code $($proc.ExitCode)"
+          }
+
+          $versionOut = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "Zusic.exe --version exited with code $LASTEXITCODE"
+          }
+          Write-Host "Zusic.exe --version => $versionOut"
+          if ($versionOut -notlike "*$expectedVersion*") {
+            throw "Expected --version output to contain '$expectedVersion', got '$versionOut'"
           }

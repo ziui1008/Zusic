@@ -136,7 +136,8 @@ fn test_dependency_boundaries() {
 async fn test_hls_master_and_aes128_cbc_decrypt_with_real_and_fallback_ffmpeg() {
     let tmp = tempfile::tempdir().unwrap();
     let key_bytes = *b"0123456789abcdef";
-    let iv_bytes = <[u8; 16]>::try_from(hex::decode("00112233445566778899aabbccddeeff").unwrap()).unwrap();
+    let iv_bytes =
+        <[u8; 16]>::try_from(hex::decode("00112233445566778899aabbccddeeff").unwrap()).unwrap();
     let plain_seg0 = b"SEG0_AUDIO_DATA_".repeat(3);
     let plain_seg1 = b"SEG1_AUDIO_FINAL".to_vec();
 
@@ -162,8 +163,8 @@ async fn test_hls_master_and_aes128_cbc_decrypt_with_real_and_fallback_ffmpeg() 
         "#EXT-X-ENDLIST\n"
     );
 
-    let transport = Arc::new(MockTransport::new(move |req: &TransportRequest| {
-        match req.url.as_str() {
+    let transport = Arc::new(MockTransport::new(
+        move |req: &TransportRequest| match req.url.as_str() {
             "https://cdn.test/master.m3u8" => Ok(TransportResponse::from_bytes(
                 200,
                 &req.url,
@@ -200,8 +201,8 @@ async fn test_hls_master_and_aes128_cbc_decrypt_with_real_and_fallback_ffmpeg() 
                 BTreeMap::new(),
                 Vec::new(),
             )),
-        }
-    }));
+        },
+    ));
 
     let client = Arc::new(HttpClient::with_transport(AppConfig::default(), transport));
     let hls = HlsDownloader::new(client, tmp.path())
@@ -229,12 +230,18 @@ async fn test_hls_master_and_aes128_cbc_decrypt_with_real_and_fallback_ffmpeg() 
         .await
         .expect("HLS download failed");
 
-    assert_eq!(report.selected_variant.as_ref().unwrap().bandwidth, Some(320_000));
+    assert_eq!(
+        report.selected_variant.as_ref().unwrap().bandwidth,
+        Some(320_000)
+    );
     assert_eq!(report.segment_count, 2);
     let mut expected = plain_seg0.clone();
     expected.extend_from_slice(&plain_seg1);
     assert_eq!(std::fs::read(&out_file).unwrap(), expected);
-    assert_eq!(progress_updates.lock().unwrap().last().map(|x| (x.0, x.1)), Some((2, 2)));
+    assert_eq!(
+        progress_updates.lock().unwrap().last().map(|x| (x.0, x.1)),
+        Some((2, 2))
+    );
     let leftover_temps: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(Result::ok)
@@ -244,10 +251,7 @@ async fn test_hls_master_and_aes128_cbc_decrypt_with_real_and_fallback_ffmpeg() 
 
     // Verify ffmpeg args and CREATE_NO_WINDOW constant
     assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
-    let args = HlsDownloader::build_ffmpeg_args(
-        Path::new("merged.aac"),
-        Path::new("remuxed.m4a"),
-    );
+    let args = HlsDownloader::build_ffmpeg_args(Path::new("merged.aac"), Path::new("remuxed.m4a"));
     assert_eq!(
         args,
         vec![
@@ -281,7 +285,12 @@ async fn test_hls_master_and_aes128_cbc_decrypt_with_real_and_fallback_ffmpeg() 
                 "https://cdn.test/s1.aac" => seg1.clone(),
                 _ => Vec::new(),
             };
-            Ok(TransportResponse::from_bytes(200, &req.url, BTreeMap::new(), body))
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::new(),
+                body,
+            ))
         }));
         let client2 = Arc::new(HttpClient::with_transport(AppConfig::default(), tr2));
         let hls2 = HlsDownloader::new(client2, tmp.path()).with_ffmpeg_path(Some(ffmpeg));
@@ -338,8 +347,8 @@ async fn test_hls_byterange_ext_x_map_ctr_and_drm_errors() {
          #EXT-X-ENDLIST\n"
     );
 
-    let transport = Arc::new(MockTransport::new(move |req: &TransportRequest| {
-        match req.url.as_str() {
+    let transport = Arc::new(MockTransport::new(
+        move |req: &TransportRequest| match req.url.as_str() {
             "https://cdn.test/ctr.m3u8" => Ok(TransportResponse::from_bytes(
                 200,
                 &req.url,
@@ -362,11 +371,21 @@ async fn test_hls_byterange_ext_x_map_ctr_and_drm_errors() {
                 } else {
                     encrypted.clone()
                 };
-                Ok(TransportResponse::from_bytes(206, &req.url, BTreeMap::new(), body))
+                Ok(TransportResponse::from_bytes(
+                    206,
+                    &req.url,
+                    BTreeMap::new(),
+                    body,
+                ))
             }
-            _ => Ok(TransportResponse::from_bytes(404, &req.url, BTreeMap::new(), Vec::new())),
-        }
-    }));
+            _ => Ok(TransportResponse::from_bytes(
+                404,
+                &req.url,
+                BTreeMap::new(),
+                Vec::new(),
+            )),
+        },
+    ));
 
     let client = Arc::new(HttpClient::with_transport(AppConfig::default(), transport));
     let hls = HlsDownloader::new(client.clone(), tmp.path()).with_ffmpeg_path(None);
@@ -398,8 +417,18 @@ async fn test_hls_byterange_ext_x_map_ctr_and_drm_errors() {
     .unwrap();
     if let m3u8_rs::Playlist::MasterPlaylist(m) = master {
         let variants = HlsDownloader::list_variants(&m, "https://cdn.test/m.m3u8");
-        assert_eq!(HlsDownloader::select_variant(&variants, "lowest").unwrap().bandwidth, Some(64_000));
-        assert_eq!(HlsDownloader::select_variant(&variants, "180000").unwrap().bandwidth, Some(192_000));
+        assert_eq!(
+            HlsDownloader::select_variant(&variants, "lowest")
+                .unwrap()
+                .bandwidth,
+            Some(64_000)
+        );
+        assert_eq!(
+            HlsDownloader::select_variant(&variants, "180000")
+                .unwrap()
+                .bandwidth,
+            Some(192_000)
+        );
     } else {
         panic!("expected master playlist");
     }
@@ -446,9 +475,19 @@ async fn test_hls_cancel_during_ffmpeg_terminates_process_and_cleans_temp() {
     let m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5.0,\nhttps://cdn.test/seg0.ts\n#EXT-X-ENDLIST\n";
     let tr = Arc::new(MockTransport::new(move |req: &TransportRequest| {
         if req.url.ends_with(".m3u8") {
-            Ok(TransportResponse::from_bytes(200, &req.url, BTreeMap::new(), m3u8.as_bytes().to_vec()))
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::new(),
+                m3u8.as_bytes().to_vec(),
+            ))
         } else {
-            Ok(TransportResponse::from_bytes(200, &req.url, BTreeMap::new(), b"TS".to_vec()))
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::new(),
+                b"TS".to_vec(),
+            ))
         }
     }));
     let client = Arc::new(HttpClient::with_transport(AppConfig::default(), tr));
@@ -457,7 +496,16 @@ async fn test_hls_cancel_during_ffmpeg_terminates_process_and_cleans_temp() {
     pre_cancelled.cancel();
     let out_file = tmp.path().join("cancelled.m4a");
     let err2 = hls
-        .download("https://cdn.test/media.m3u8", Some(&out_file), "best", false, true, "auto", &pre_cancelled, None)
+        .download(
+            "https://cdn.test/media.m3u8",
+            Some(&out_file),
+            "best",
+            false,
+            true,
+            "auto",
+            &pre_cancelled,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(err2.code, ErrorCode::Cancelled);
@@ -473,10 +521,20 @@ async fn test_hls_cancel_during_segment_download_cleans_temp() {
 
     let tr = Arc::new(MockTransport::new(move |req: &TransportRequest| {
         if req.url.ends_with(".m3u8") {
-            Ok(TransportResponse::from_bytes(200, &req.url, BTreeMap::new(), m3u8.as_bytes().to_vec()))
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::new(),
+                m3u8.as_bytes().to_vec(),
+            ))
         } else {
             cancel_in_handler.cancel();
-            Ok(TransportResponse::from_bytes(200, &req.url, BTreeMap::new(), b"SEG_DATA".to_vec()))
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::new(),
+                b"SEG_DATA".to_vec(),
+            ))
         }
     }));
 
@@ -484,7 +542,16 @@ async fn test_hls_cancel_during_segment_download_cleans_temp() {
     let hls = HlsDownloader::new(client, tmp.path()).with_ffmpeg_path(None);
     let out = tmp.path().join("out.ts");
     let err = hls
-        .download("https://cdn.test/media.m3u8", Some(&out), "best", false, false, "auto", &cancel, None)
+        .download(
+            "https://cdn.test/media.m3u8",
+            Some(&out),
+            "best",
+            false,
+            false,
+            "auto",
+            &cancel,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Cancelled);
@@ -579,9 +646,19 @@ async fn test_tagwriter_real_mp3_flac_m4a_tags_cover_lrc_and_readback() {
         if req.url == "https://img.test/cover.jpg" {
             let mut headers = BTreeMap::new();
             headers.insert("Content-Type".to_string(), "image/jpeg".to_string());
-            Ok(TransportResponse::from_bytes(200, &req.url, headers, jpeg_clone.clone()))
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                headers,
+                jpeg_clone.clone(),
+            ))
         } else {
-            Ok(TransportResponse::from_bytes(404, &req.url, BTreeMap::new(), Vec::new()))
+            Ok(TransportResponse::from_bytes(
+                404,
+                &req.url,
+                BTreeMap::new(),
+                Vec::new(),
+            ))
         }
     }));
     let client = Arc::new(HttpClient::with_transport(AppConfig::default(), tr));
@@ -611,13 +688,25 @@ async fn test_tagwriter_real_mp3_flac_m4a_tags_cover_lrc_and_readback() {
             .await;
         assert!(res.lrc_saved, "lrc_saved failed for {ext}");
         assert!(res.lyrics_embedded, "lyrics_embedded failed for {ext}");
-        assert!(res.basic_tags_embedded, "basic_tags_embedded failed for {ext}");
+        assert!(
+            res.basic_tags_embedded,
+            "basic_tags_embedded failed for {ext}"
+        );
         assert!(res.cover_embedded, "cover_embedded failed for {ext}");
-        assert!(res.warnings.is_empty(), "warnings for {ext}: {:?}", res.warnings);
-        assert_eq!(song.file_size_bytes, Some(std::fs::metadata(path).unwrap().len()));
+        assert!(
+            res.warnings.is_empty(),
+            "warnings for {ext}: {:?}",
+            res.warnings
+        );
+        assert_eq!(
+            song.file_size_bytes,
+            Some(std::fs::metadata(path).unwrap().len())
+        );
         let lrc_path = path.with_extension("lrc");
         assert!(lrc_path.exists());
-        assert!(std::fs::read_to_string(&lrc_path).unwrap().contains("[00:01.00]Hello World"));
+        assert!(std::fs::read_to_string(&lrc_path)
+            .unwrap()
+            .contains("[00:01.00]Hello World"));
     }
 
     // Verify MP3 via lofty Id3v2Tag (ID3v2.3)
@@ -628,10 +717,21 @@ async fn test_tagwriter_real_mp3_flac_m4a_tags_cover_lrc_and_readback() {
     .unwrap();
     let tagged_mp3: lofty::file::TaggedFile = mpeg_file.into();
     let id3: Id3v2Tag = tagged_mp3.tag(TagType::Id3v2).unwrap().clone().into();
-    assert_eq!(id3.get_text(&FrameId::Valid("TIT2".into())), Some("My Song"));
-    assert_eq!(id3.get_text(&FrameId::Valid("TPE1".into())), Some("Artist A"));
-    assert_eq!(id3.get_text(&FrameId::Valid("TALB".into())), Some("My Album"));
-    assert!((&id3).into_iter().any(|f| matches!(f, Frame::UnsynchronizedText(_))));
+    assert_eq!(
+        id3.get_text(&FrameId::Valid("TIT2".into())),
+        Some("My Song")
+    );
+    assert_eq!(
+        id3.get_text(&FrameId::Valid("TPE1".into())),
+        Some("Artist A")
+    );
+    assert_eq!(
+        id3.get_text(&FrameId::Valid("TALB".into())),
+        Some("My Album")
+    );
+    assert!((&id3)
+        .into_iter()
+        .any(|f| matches!(f, Frame::UnsynchronizedText(_))));
     assert!((&id3).into_iter().any(|f| matches!(f, Frame::Picture(_))));
 
     // Verify FLAC via lofty FlacFile
@@ -672,7 +772,9 @@ async fn test_tagwriter_real_mp3_flac_m4a_tags_cover_lrc_and_readback() {
     assert_eq!(
         ilst.get(&AtomIdent::Fourcc(*b"\xa9lyr"))
             .and_then(|a| a.data().next()),
-        Some(&lofty::mp4::AtomData::UTF8("[00:01.00]Hello World".to_string()))
+        Some(&lofty::mp4::AtomData::UTF8(
+            "[00:01.00]Hello World".to_string()
+        ))
     );
     assert_eq!(ilst.pictures().unwrap().count(), 1);
 }
@@ -698,8 +800,19 @@ async fn test_tagwriter_ogg_multi_artist_and_real_asf_wma() {
         )
     })
     .unwrap());
-    assert!(safe_edit_audio(&ogg_path, |p| TagWriter::embed_lyrics(p, true, "[00:05.00]Ogg Lyric")).unwrap());
-    assert!(safe_edit_audio(&ogg_path, |p| TagWriter::embed_cover(p, true, &jpeg, "image/jpeg")).unwrap());
+    assert!(safe_edit_audio(&ogg_path, |p| TagWriter::embed_lyrics(
+        p,
+        true,
+        "[00:05.00]Ogg Lyric"
+    ))
+    .unwrap());
+    assert!(safe_edit_audio(&ogg_path, |p| TagWriter::embed_cover(
+        p,
+        true,
+        &jpeg,
+        "image/jpeg"
+    ))
+    .unwrap());
 
     let vf = VorbisFile::read_from(
         &mut std::io::BufReader::new(std::fs::File::open(&ogg_path).unwrap()),
@@ -736,7 +849,13 @@ async fn test_tagwriter_ogg_multi_artist_and_real_asf_wma() {
     };
 
     let res = writer
-        .process(&mut wma_song, &wma_path, true, true, &CancellationToken::new())
+        .process(
+            &mut wma_song,
+            &wma_path,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
         .await;
     assert!(res.lrc_saved);
     assert!(res.lyrics_embedded);
@@ -824,7 +943,12 @@ async fn test_download_manager_dynamic_path_lazy_dir_concurrent_collisions_and_i
     let tr = Arc::new(MockTransport::new(move |req: &TransportRequest| {
         let mut h = BTreeMap::new();
         h.insert("Content-Length".to_string(), audio_clone.len().to_string());
-        Ok(TransportResponse::from_bytes(200, &req.url, h, audio_clone.clone()))
+        Ok(TransportResponse::from_bytes(
+            200,
+            &req.url,
+            h,
+            audio_clone.clone(),
+        ))
     }));
 
     let old_cfg = AppConfig {
@@ -902,7 +1026,10 @@ async fn test_download_manager_dynamic_path_lazy_dir_concurrent_collisions_and_i
         wait_until(
             || {
                 let list = mgr.list_tasks();
-                list.iter().filter(|t| t.status == TaskStatus::Completed).count() == 3
+                list.iter()
+                    .filter(|t| t.status == TaskStatus::Completed)
+                    .count()
+                    == 3
             },
             5000
         )
@@ -1153,7 +1280,12 @@ async fn test_download_manager_active_cancel_deletes_part_and_episodes_preserve_
     let tr2 = Arc::new(MockTransport::new(|req: &TransportRequest| {
         let mut h = BTreeMap::new();
         h.insert("Content-Length".to_string(), "8".to_string());
-        Ok(TransportResponse::from_bytes(200, &req.url, h, b"EP_AUDIO".to_vec()))
+        Ok(TransportResponse::from_bytes(
+            200,
+            &req.url,
+            h,
+            b"EP_AUDIO".to_vec(),
+        ))
     }));
     let client2 = Arc::new(HttpClient::with_transport(cfg.clone(), tr2));
     let mgr2 = DownloadManager::new(cfg, Arc::new(EventBus::new()), client2);
@@ -1207,7 +1339,10 @@ async fn test_download_manager_active_cancel_deletes_part_and_episodes_preserve_
     }
     assert!(
         wait_until(
-            || mgr2.list_tasks().iter().all(|t| t.status == TaskStatus::Completed),
+            || mgr2
+                .list_tasks()
+                .iter()
+                .all(|t| t.status == TaskStatus::Completed),
             5000
         )
         .await
@@ -1233,7 +1368,12 @@ async fn test_download_manager_tls_fallback_throttled_progress_retry_and_clear()
             ));
         }
         if fail_clone.swap(false, Ordering::SeqCst) && req.url.contains("retry") {
-            return Ok(TransportResponse::from_bytes(503, &req.url, BTreeMap::new(), Vec::new()));
+            return Ok(TransportResponse::from_bytes(
+                503,
+                &req.url,
+                BTreeMap::new(),
+                Vec::new(),
+            ));
         }
         let chunks = vec![vec![b'A'; 1024]; 50];
         let mut h = BTreeMap::new();
@@ -1309,11 +1449,21 @@ async fn test_download_manager_tagging_failure_still_completes() {
 
     let tr = Arc::new(MockTransport::new(move |req: &TransportRequest| {
         if req.url.contains("cover") {
-            Ok(TransportResponse::from_bytes(500, &req.url, BTreeMap::new(), Vec::new()))
+            Ok(TransportResponse::from_bytes(
+                500,
+                &req.url,
+                BTreeMap::new(),
+                Vec::new(),
+            ))
         } else {
             let mut h = BTreeMap::new();
             h.insert("Content-Length".to_string(), mp3_bytes.len().to_string());
-            Ok(TransportResponse::from_bytes(200, &req.url, h, mp3_bytes.clone()))
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                h,
+                mp3_bytes.clone(),
+            ))
         }
     }));
 
@@ -1523,7 +1673,10 @@ async fn test_queued_cancel_then_identical_enqueue_does_not_release_new_reservat
         )
         .await
     );
-    assert_eq!(mgr.get_task(&cancelled_id).unwrap().status, TaskStatus::Queued);
+    assert_eq!(
+        mgr.get_task(&cancelled_id).unwrap().status,
+        TaskStatus::Queued
+    );
 
     // Cancel queued t_first -> releases reservation owned by cancelled_id
     assert!(mgr.cancel_task(&cancelled_id));
@@ -1542,7 +1695,10 @@ async fn test_queued_cancel_then_identical_enqueue_does_not_release_new_reservat
         ..SongInfo::default()
     };
     let t_second = mgr.enqueue(&[t_second_song], "").unwrap().pop().unwrap();
-    assert_eq!(t_second.output_path.as_deref(), Some(cancelled_path.as_str()));
+    assert_eq!(
+        t_second.output_path.as_deref(),
+        Some(cancelled_path.as_str())
+    );
 
     // Unblock blocker: cancelled task exits without releasing t_second's reservation
     blocker_release.notify_one();
@@ -1629,7 +1785,10 @@ async fn test_download_manager_long_path_prev_legalized_hash_suffix_guard() {
 
     assert!(
         wait_until(
-            || mgr.list_tasks().iter().all(|t| t.status == TaskStatus::Completed),
+            || mgr
+                .list_tasks()
+                .iter()
+                .all(|t| t.status == TaskStatus::Completed),
             3000
         )
         .await
@@ -1676,7 +1835,10 @@ async fn test_hls_failing_ffmpeg_falls_back_gracefully_to_direct_copy() {
         .await
         .unwrap();
     assert!(!rep.used_ffmpeg);
-    assert_eq!(std::fs::read(&out).unwrap(), b"NOT_REAL_AAC_SO_FFMPEG_FAILS");
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        b"NOT_REAL_AAC_SO_FFMPEG_FAILS"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1723,7 +1885,13 @@ async fn test_asf_crafted_u64_max_subobject_size_does_not_panic() {
         ..SongInfo::default()
     };
     let res = writer
-        .process(&mut song, &crafted_wma, true, true, &CancellationToken::new())
+        .process(
+            &mut song,
+            &crafted_wma,
+            true,
+            true,
+            &CancellationToken::new(),
+        )
         .await;
     assert!(!res.warnings.is_empty());
     assert!(res.warnings[0].contains(ErrorCode::TaggingFailed.as_str()));
@@ -1818,7 +1986,10 @@ async fn test_download_manager_unicode_ntfs_case_collision_reserves_distinct_pat
 
     assert!(
         wait_until(
-            || mgr.list_tasks().iter().all(|t| t.status == TaskStatus::Completed),
+            || mgr
+                .list_tasks()
+                .iter()
+                .all(|t| t.status == TaskStatus::Completed),
             3000
         )
         .await
@@ -1854,7 +2025,8 @@ async fn test_env_check_and_ffmpeg_mirror_fallback_and_cancel() {
     std::fs::create_dir_all(&work_dir).unwrap();
 
     // 1. Initially missing in isolated tools_dir
-    let report_missing = check_environment_with_options(&work_dir, None, Some(&tools_dir), false, false);
+    let report_missing =
+        check_environment_with_options(&work_dir, None, Some(&tools_dir), false, false);
     assert!(!report_missing.all_ready);
     assert_eq!(
         report_missing.missing_installable_ids,
@@ -1866,13 +2038,20 @@ async fn test_env_check_and_ffmpeg_mirror_fallback_and_cancel() {
     let fake_bin = b"MZ_MOCK_FFMPEG_BINARY_DATA";
     let zip_bytes = build_mock_ffmpeg_zip_bytes(fake_bin);
     let mut hdrs = BTreeMap::new();
-    hdrs.insert(
-        "content-length".to_string(),
-        zip_bytes.len().to_string(),
-    );
+    hdrs.insert("content-length".to_string(), zip_bytes.len().to_string());
     let transport = Arc::new(MockTransport::from_responses(vec![
-        Ok(TransportResponse::from_bytes(500, "https://mirror1.test/ffmpeg.zip", BTreeMap::new(), vec![])),
-        Ok(TransportResponse::from_bytes(200, "https://mirror2.test/ffmpeg.zip", hdrs, zip_bytes)),
+        Ok(TransportResponse::from_bytes(
+            500,
+            "https://mirror1.test/ffmpeg.zip",
+            BTreeMap::new(),
+            vec![],
+        )),
+        Ok(TransportResponse::from_bytes(
+            200,
+            "https://mirror2.test/ffmpeg.zip",
+            hdrs,
+            zip_bytes,
+        )),
     ]));
     let client = Arc::new(HttpClient::with_transport(AppConfig::default(), transport));
 
@@ -1907,7 +2086,8 @@ async fn test_env_check_and_ffmpeg_mirror_fallback_and_cancel() {
     let resolved = resolve_ffmpeg_path_with_search(Some(&tools_dir), false, false);
     assert_eq!(resolved.as_deref(), Some(installed_path.as_path()));
 
-    let report_ready = check_environment_with_options(&work_dir, None, Some(&tools_dir), false, false);
+    let report_ready =
+        check_environment_with_options(&work_dir, None, Some(&tools_dir), false, false);
     assert!(report_ready.all_ready);
     assert!(report_ready.missing_installable_ids.is_empty());
 
@@ -1939,14 +2119,14 @@ async fn test_install_ffmpeg_direct_pe_binary_payload() {
     let fake_pe = b"MZ\x90\x00\x03\x00\x00\x00DIRECT_FFMPEG_BINARY".to_vec();
     let mut hdrs = BTreeMap::new();
     hdrs.insert("content-length".to_string(), fake_pe.len().to_string());
-    let transport = Arc::new(MockTransport::from_responses(vec![
-        Ok(TransportResponse::from_bytes(
+    let transport = Arc::new(MockTransport::from_responses(vec![Ok(
+        TransportResponse::from_bytes(
             200,
             "https://mirror.test/ffmpeg-win32-x64",
             hdrs,
             fake_pe.clone(),
-        )),
-    ]));
+        ),
+    )]));
     let client = Arc::new(HttpClient::with_transport(AppConfig::default(), transport));
     let urls = vec!["https://mirror.test/ffmpeg-win32-x64".to_string()];
 
@@ -1978,7 +2158,11 @@ async fn test_p0_env_verify_corrupted_ffmpeg_and_truncated_download_rejected() {
     std::fs::create_dir_all(&tools_dir).unwrap();
 
     // 1. Corrupted / non-executable ffmpeg.exe must be reported as Missing when verify_exec = true
-    let bin_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let bin_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     std::fs::write(tools_dir.join(bin_name), b"not-a-valid-executable").unwrap();
     let report = zusic_download::check_environment_with_verify(
         &work_dir,
@@ -2022,10 +2206,8 @@ async fn test_p0_env_verify_corrupted_ffmpeg_and_truncated_download_rejected() {
     );
 
     // 3. Pinned SHA-256 digest exists for immutable npmmirror b6.0 URL
-    assert!(
-        zusic_download::pinned_sha256_for_url(
-            "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64"
-        )
-        .is_some()
-    );
+    assert!(zusic_download::pinned_sha256_for_url(
+        "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64"
+    )
+    .is_some());
 }

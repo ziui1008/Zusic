@@ -12,9 +12,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    default_tools_dir, now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput,
-    DownloadTask, EnvironmentReport, ErrorCode, EventBus, LogEntry, PlaylistResult,
-    RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo,
+    default_tools_dir, now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput, DownloadTask,
+    EnvironmentReport, ErrorCode, EventBus, LogEntry, PlaylistResult, RequestOverrides,
+    RequestPhase, RingBufferHandle, SearchRequest, SongInfo,
 };
 use zusic_download::{
     check_environment_with_verify, install_ffmpeg_with_options, DownloadManager,
@@ -27,10 +27,13 @@ use zusic_sources::{
 };
 
 const DEFAULT_WORKER_THREADS: usize = 4;
+const MAX_CONCURRENT_COVER_FETCHES: usize = 4;
+const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
 struct ServiceState {
     operations: HashMap<String, CancellationToken>,
     op_handles: HashMap<String, JoinHandle<()>>,
+    in_flight_covers: HashMap<String, Vec<String>>,
     ffmpeg_installing: bool,
     shutdown: bool,
 }
@@ -48,6 +51,7 @@ pub struct ZusicAppServiceBuilder {
     worker_threads: Option<usize>,
     tools_dir: Option<PathBuf>,
     ffmpeg_download_urls: Option<Vec<String>>,
+    env_search_exe_dir: bool,
     env_search_system_path: bool,
     env_verify_exec: bool,
 }
@@ -67,6 +71,7 @@ impl Default for ZusicAppServiceBuilder {
             worker_threads: None,
             tools_dir: None,
             ffmpeg_download_urls: None,
+            env_search_exe_dir: true,
             env_search_system_path: true,
             env_verify_exec: true,
         }
@@ -135,6 +140,11 @@ impl ZusicAppServiceBuilder {
 
     pub fn ffmpeg_download_urls(mut self, urls: Vec<String>) -> Self {
         self.ffmpeg_download_urls = Some(urls);
+        self
+    }
+
+    pub fn env_search_exe_dir(mut self, enabled: bool) -> Self {
+        self.env_search_exe_dir = enabled;
         self
     }
 
@@ -219,11 +229,14 @@ impl ZusicAppServiceBuilder {
                     .map(|s| (*s).to_string())
                     .collect()
             }),
+            env_search_exe_dir: self.env_search_exe_dir,
             env_search_system_path: self.env_search_system_path,
             env_verify_exec: self.env_verify_exec,
+            cover_fetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_FETCHES)),
             state: Arc::new(Mutex::new(ServiceState {
                 operations: HashMap::new(),
                 op_handles: HashMap::new(),
+                in_flight_covers: HashMap::new(),
                 ffmpeg_installing: false,
                 shutdown: false,
             })),
@@ -246,8 +259,10 @@ pub struct ZusicAppService {
     log_ring: Option<RingBufferHandle>,
     tools_dir: PathBuf,
     ffmpeg_download_urls: Vec<String>,
+    env_search_exe_dir: bool,
     env_search_system_path: bool,
     env_verify_exec: bool,
+    cover_fetch_semaphore: Arc<Semaphore>,
     state: Arc<Mutex<ServiceState>>,
 }
 
@@ -287,7 +302,10 @@ impl ZusicAppService {
     }
 
     pub fn config(&self) -> AppConfig {
-        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn config_path(&self) -> Option<PathBuf> {
@@ -386,8 +404,28 @@ impl ZusicAppService {
             let res = fut.await;
             let _ = tx.send(res);
         });
-        rx.recv().map_err(|_| {
-            AppError::cancelled("ZusicAppService runtime terminated before completion.", None)
+        let recv_res = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => match handle.runtime_flavor() {
+                tokio::runtime::RuntimeFlavor::CurrentThread => {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidInput,
+                        "Cannot call blocking ZusicAppService sync API from a current-thread Tokio runtime.",
+                    ));
+                }
+                _ => {
+                    tracing::warn!(
+                        "Blocking ZusicAppService sync API called inside a Tokio runtime thread; using block_in_place."
+                    );
+                    tokio::task::block_in_place(|| rx.recv())
+                }
+            },
+            Err(_) => rx.recv(),
+        };
+        recv_res.map_err(|_| {
+            AppError::cancelled(
+                "ZusicAppService runtime terminated before completion.",
+                None,
+            )
         })?
     }
 
@@ -406,9 +444,7 @@ impl ZusicAppService {
                 ));
             }
             guard.op_handles.retain(|_, h| !h.is_finished());
-            guard
-                .operations
-                .insert(op_id.clone(), cancel_token.clone());
+            guard.operations.insert(op_id.clone(), cancel_token.clone());
         }
 
         self.event_bus.publish(AppEvent::SearchStarted {
@@ -615,9 +651,7 @@ impl ZusicAppService {
                 ));
             }
             guard.op_handles.retain(|_, h| !h.is_finished());
-            guard
-                .operations
-                .insert(op_id.clone(), cancel_token.clone());
+            guard.operations.insert(op_id.clone(), cancel_token.clone());
         }
 
         self.event_bus.publish(AppEvent::PlaylistStarted {
@@ -827,6 +861,7 @@ impl ZusicAppService {
     ) -> String {
         let identifier = identifier.into();
         let cover_url = cover_url.into();
+        let dedup_key = cover_url.trim().to_string();
         let op_id = Uuid::new_v4().simple().to_string();
         let cancel_token = CancellationToken::new();
 
@@ -836,47 +871,98 @@ impl ZusicAppService {
                 return String::new();
             }
             guard.op_handles.retain(|_, h| !h.is_finished());
-            guard
-                .operations
-                .insert(op_id.clone(), cancel_token.clone());
+            if !dedup_key.is_empty() {
+                if let Some(waiters) = guard.in_flight_covers.get_mut(&dedup_key) {
+                    if !waiters.iter().any(|id| id == &identifier) {
+                        waiters.push(identifier);
+                    }
+                    return op_id;
+                }
+                guard
+                    .in_flight_covers
+                    .insert(dedup_key.clone(), vec![identifier.clone()]);
+            }
+            guard.operations.insert(op_id.clone(), cancel_token.clone());
         }
 
         let http_client = Arc::clone(&self.http_client);
         let event_bus = Arc::clone(&self.event_bus);
         let state = Arc::clone(&self.state);
+        let semaphore = Arc::clone(&self.cover_fetch_semaphore);
         let op_id_task = op_id.clone();
 
         let jh = self.runtime_handle.spawn(async move {
-            let res =
-                fetch_cover_with_mime(&http_client, &cover_url, song_info.as_ref(), &cancel_token)
-                    .await;
+            let permit_res = tokio::select! {
+                _ = cancel_token.cancelled() => Err(AppError::cancelled("Cover fetch cancelled.", None)),
+                acquired = semaphore.acquire_owned() => acquired.map_err(|_| AppError::cancelled("Cover fetch semaphore closed.", None)),
+            };
 
-            {
+            let res = match permit_res {
+                Ok(_permit) => {
+                    fetch_cover_with_mime(
+                        &http_client,
+                        &cover_url,
+                        song_info.as_ref(),
+                        &cancel_token,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+
+            let waiter_ids = {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.operations.remove(&op_id_task);
-            }
+                if !dedup_key.is_empty() {
+                    guard
+                        .in_flight_covers
+                        .remove(&dedup_key)
+                        .unwrap_or_else(|| vec![identifier])
+                } else {
+                    vec![identifier]
+                }
+            };
 
             match res {
                 Ok((bytes, mime_type)) => {
-                    event_bus.publish(AppEvent::CoverFetched {
-                        timestamp: now_epoch_seconds(),
-                        identifier,
-                        cover_url,
-                        image_bytes: bytes,
-                        mime_type,
-                        error: None,
-                    });
+                    let ts = now_epoch_seconds();
+                    if waiter_ids.len() == 1 {
+                        let waiter_id = waiter_ids.into_iter().next().unwrap();
+                        event_bus.publish(AppEvent::CoverFetched {
+                            timestamp: ts,
+                            identifier: waiter_id,
+                            cover_url,
+                            image_bytes: bytes,
+                            mime_type,
+                            error: None,
+                        });
+                    } else {
+                        for waiter_id in waiter_ids {
+                            event_bus.publish(AppEvent::CoverFetched {
+                                timestamp: ts,
+                                identifier: waiter_id,
+                                cover_url: cover_url.clone(),
+                                image_bytes: bytes.clone(),
+                                mime_type: mime_type.clone(),
+                                error: None,
+                            });
+                        }
+                    }
                 }
                 Err(err) => {
                     tracing::debug!("Cover preview fetch failed for {}: {}", cover_url, err);
-                    event_bus.publish(AppEvent::CoverFetched {
-                        timestamp: now_epoch_seconds(),
-                        identifier,
-                        cover_url,
-                        image_bytes: Vec::new(),
-                        mime_type: String::new(),
-                        error: Some(err.to_string()),
-                    });
+                    let ts = now_epoch_seconds();
+                    let err_msg = err.to_string();
+                    for waiter_id in waiter_ids {
+                        event_bus.publish(AppEvent::CoverFetched {
+                            timestamp: ts,
+                            identifier: waiter_id,
+                            cover_url: cover_url.clone(),
+                            image_bytes: Vec::new(),
+                            mime_type: String::new(),
+                            error: Some(err_msg.clone()),
+                        });
+                    }
                 }
             }
         });
@@ -891,11 +977,7 @@ impl ZusicAppService {
         op_id
     }
 
-    pub fn update_config(
-        &self,
-        new_config: AppConfig,
-        save: bool,
-    ) -> Result<AppConfig, AppError> {
+    pub fn update_config(&self, new_config: AppConfig, save: bool) -> Result<AppConfig, AppError> {
         let cfg = new_config.normalized();
         {
             let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
@@ -933,7 +1015,7 @@ impl ZusicAppService {
             Path::new(&cfg.work_dir),
             self.config_path.as_deref(),
             Some(self.tools_dir.as_path()),
-            self.env_search_system_path,
+            self.env_search_exe_dir,
             self.env_search_system_path,
             self.env_verify_exec,
         )
@@ -952,9 +1034,7 @@ impl ZusicAppService {
                 ));
             }
             guard.op_handles.retain(|_, h| !h.is_finished());
-            guard
-                .operations
-                .insert(op_id.clone(), cancel_token.clone());
+            guard.operations.insert(op_id.clone(), cancel_token.clone());
         }
 
         self.event_bus.publish(AppEvent::EnvCheckProgress {
@@ -969,6 +1049,7 @@ impl ZusicAppService {
         let work_dir = PathBuf::from(cfg.work_dir);
         let config_path = self.config_path.clone();
         let tools_dir = self.tools_dir.clone();
+        let search_exe = self.env_search_exe_dir;
         let search_sys = self.env_search_system_path;
         let verify_exec = self.env_verify_exec;
         let event_bus = Arc::clone(&self.event_bus);
@@ -991,7 +1072,7 @@ impl ZusicAppService {
                     &work_dir,
                     config_path.as_deref(),
                     Some(tools_dir.as_path()),
-                    search_sys,
+                    search_exe,
                     search_sys,
                     verify_exec,
                 )
@@ -1086,15 +1167,14 @@ impl ZusicAppService {
             }
             guard.ffmpeg_installing = true;
             guard.op_handles.retain(|_, h| !h.is_finished());
-            guard
-                .operations
-                .insert(op_id.clone(), cancel_token.clone());
+            guard.operations.insert(op_id.clone(), cancel_token.clone());
         }
 
         let http_client = Arc::clone(&self.http_client);
         let tools_dir = self.tools_dir.clone();
         let urls = self.ffmpeg_download_urls.clone();
         let verify_exec = self.env_verify_exec;
+        let search_exe = self.env_search_exe_dir;
         let search_sys = self.env_search_system_path;
         let cfg = self.config();
         let work_dir = PathBuf::from(cfg.work_dir);
@@ -1137,7 +1217,7 @@ impl ZusicAppService {
                     &work_dir,
                     config_path.as_deref(),
                     Some(tools_dir.as_path()),
-                    search_sys,
+                    search_exe,
                     search_sys,
                     verify_exec,
                 )
@@ -1190,12 +1270,17 @@ impl ZusicAppService {
                     tok.cancel();
                 }
                 guard.operations.clear();
+                guard.in_flight_covers.clear();
             }
             guard.op_handles.drain().map(|(_, h)| h).collect()
         };
 
         if tokio::runtime::Handle::try_current().is_err() {
-            let rt_opt = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let rt_opt = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(rt) = rt_opt {
                 let dm = Arc::clone(&self.download_manager);
                 rt.block_on(async move {
@@ -1232,7 +1317,11 @@ impl Drop for ZusicAppService {
         if !already_shutdown {
             self.shutdown(true);
         }
-        let rt_opt = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let rt_opt = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(rt) = rt_opt {
             if tokio::runtime::Handle::try_current().is_ok() {
                 // Dropping a Tokio Runtime on a Tokio runtime thread panics; offload cleanly.
@@ -1620,7 +1709,19 @@ async fn fetch_cover_with_mime(
         ..Default::default()
     };
 
-    let resp = http_client.get(url, opts, cancel.clone()).await?;
+    let mut resp = http_client.get(url, opts, cancel.clone()).await?;
+    if let Some(cl_raw) = resp.header("content-length") {
+        if let Ok(cl) = cl_raw.trim().parse::<u64>() {
+            if cl > MAX_COVER_BYTES as u64 {
+                return Err(AppError::new(
+                    ErrorCode::NetworkError,
+                    format!(
+                        "Cover image Content-Length ({cl} bytes) exceeds limit ({MAX_COVER_BYTES} bytes)."
+                    ),
+                ));
+            }
+        }
+    }
     let mime = resp
         .header("content-type")
         .unwrap_or("")
@@ -1629,7 +1730,19 @@ async fn fetch_cover_with_mime(
         .unwrap_or("")
         .trim()
         .to_string();
-    let bytes = resp.bytes().await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.next_chunk().await? {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Cover fetch cancelled.", None));
+        }
+        if bytes.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+            return Err(AppError::new(
+                ErrorCode::NetworkError,
+                format!("Cover image response exceeds limit ({MAX_COVER_BYTES} bytes)."),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.is_empty() {
         return Err(AppError::new(
             ErrorCode::NetworkError,
@@ -1803,10 +1916,7 @@ mod tests {
         let svc_loaded = ZusicAppService::new(None, Some(cfg_path.clone()), None, None);
         assert_eq!(svc_loaded.config_path(), Some(cfg_path));
         assert_eq!(svc_loaded.config().default_threads, 9);
-        assert_ne!(
-            svc_loaded.config_path(),
-            Some(default_config_path())
-        );
+        assert_ne!(svc_loaded.config_path(), Some(default_config_path()));
         svc_loaded.shutdown(true);
     }
 
@@ -1916,12 +2026,12 @@ mod tests {
         assert_eq!(completed.0.len(), 1);
         assert_eq!(completed.0[0].song_name.as_deref(), Some("Found Song"));
         assert!(completed.1.contains_key("BadSource"));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, AppEvent::SearchStarted { search_id, .. } if search_id == &op_id)));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, AppEvent::SearchProgress { search_id, .. } if search_id == &op_id)));
+        assert!(events.iter().any(
+            |e| matches!(e, AppEvent::SearchStarted { search_id, .. } if search_id == &op_id)
+        ));
+        assert!(events.iter().any(
+            |e| matches!(e, AppEvent::SearchProgress { search_id, .. } if search_id == &op_id)
+        ));
         assert!(events.iter().any(|e| matches!(
             e,
             AppEvent::SearchFailed { search_id, source, .. }
@@ -2051,7 +2161,9 @@ mod tests {
             .build();
 
         // 1. Normalizes missing scheme and resolves redirect once
-        let res = svc.parse_playlist("  short.test/abc  ", None, None).unwrap();
+        let res = svc
+            .parse_playlist("  short.test/abc  ", None, None)
+            .unwrap();
         assert_eq!(res.source, "StubSource");
         assert_eq!(res.playlist_id, "pl-123");
         assert_eq!(res.tracks.len(), 1);
@@ -2084,12 +2196,12 @@ mod tests {
             },
             Duration::from_secs(5),
         ));
-        assert!(pl_events
-            .iter()
-            .any(|e| matches!(e, AppEvent::PlaylistStarted { request_id, .. } if request_id == &req_id)));
-        assert!(pl_events
-            .iter()
-            .any(|e| matches!(e, AppEvent::PlaylistProgress { request_id, .. } if request_id == &req_id)));
+        assert!(pl_events.iter().any(
+            |e| matches!(e, AppEvent::PlaylistStarted { request_id, .. } if request_id == &req_id)
+        ));
+        assert!(pl_events.iter().any(
+            |e| matches!(e, AppEvent::PlaylistProgress { request_id, .. } if request_id == &req_id)
+        ));
 
         // 4. Cover fetch routes via HttpClient with song headers & async CoverFetched event
         let mut cover_headers = BTreeMap::new();
@@ -2109,7 +2221,8 @@ mod tests {
         }));
 
         bus.clear();
-        let _cover_op = svc.start_cover_fetch("cov1", "https://cover.test/art.png", Some(cover_song));
+        let _cover_op =
+            svc.start_cover_fetch("cov1", "https://cover.test/art.png", Some(cover_song));
         let mut cover_events = Vec::new();
         assert!(wait_until(
             || {
@@ -2377,13 +2490,218 @@ mod tests {
         let tid = tasks[0].task_id.clone();
         assert!(svc.get_download_task(&tid).is_some());
         assert!(wait_until(
-            || svc.get_download_task(&tid).is_some_and(|t| t.status == TaskStatus::Failed),
+            || svc
+                .get_download_task(&tid)
+                .is_some_and(|t| t.status == TaskStatus::Failed),
             Duration::from_secs(5),
         ));
         let retried = svc.retry_failed_downloads();
         assert_eq!(retried.len(), 1);
         let _ = svc.cancel_download(&tid);
         let _ = svc.cancel_all_downloads();
+
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_env_search_exe_dir_decoupled_from_system_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .tools_dir(tmp.path().join("tools"))
+            .env_search_exe_dir(true)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build();
+
+        assert!(svc.env_search_exe_dir);
+        assert!(!svc.env_search_system_path);
+
+        let report = svc.check_environment_sync();
+        assert!(!report.items.is_empty());
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_cover_fetch_single_flight_dedup_and_size_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zusic_net::{TransportRequest, TransportResponse};
+
+        struct SlowCoverTransport {
+            hits: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl HttpTransport for SlowCoverTransport {
+            async fn send(
+                &self,
+                req: TransportRequest,
+                _cancel: CancellationToken,
+            ) -> Result<TransportResponse, AppError> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                if req.url.contains("dedup.png") {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let mut headers = BTreeMap::new();
+                    headers.insert("content-type".to_string(), "image/png".to_string());
+                    return Ok(TransportResponse::from_bytes(
+                        200,
+                        &req.url,
+                        headers,
+                        vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+                    ));
+                }
+                if req.url.contains("huge-header.png") {
+                    let mut headers = BTreeMap::new();
+                    headers.insert(
+                        "content-length".to_string(),
+                        (MAX_COVER_BYTES + 1024).to_string(),
+                    );
+                    headers.insert("content-type".to_string(), "image/png".to_string());
+                    return Ok(TransportResponse::from_bytes(
+                        200,
+                        &req.url,
+                        headers,
+                        vec![1, 2, 3],
+                    ));
+                }
+                if req.url.contains("huge-stream.png") {
+                    let mut headers = BTreeMap::new();
+                    headers.insert("content-type".to_string(), "image/png".to_string());
+                    return Ok(TransportResponse::from_bytes(
+                        200,
+                        &req.url,
+                        headers,
+                        vec![0xAB; MAX_COVER_BYTES + 64],
+                    ));
+                }
+                Ok(TransportResponse::from_bytes(
+                    404,
+                    &req.url,
+                    BTreeMap::new(),
+                    Vec::new(),
+                ))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let transport = Arc::new(SlowCoverTransport {
+            hits: Arc::clone(&hits),
+        });
+        let svc = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().to_string_lossy().into_owned(),
+                max_retries: 1,
+                ..Default::default()
+            })
+            .transport(transport)
+            .build();
+
+        let bus = svc.event_bus();
+        bus.clear();
+
+        // 1. Concurrent cover requests for the same URL coalesce into a single HTTP request
+        //    and fan out CoverFetched to both waiting track identifiers.
+        let _op1 = svc.start_cover_fetch("track-1", "https://img.test/dedup.png", None);
+        let _op2 = svc.start_cover_fetch("track-2", "https://img.test/dedup.png", None);
+
+        let mut evs = Vec::new();
+        assert!(wait_until(
+            || {
+                evs.extend(bus.drain(100));
+                let got_1 = evs.iter().any(|e| {
+                    matches!(
+                        e,
+                        AppEvent::CoverFetched { identifier, error: None, image_bytes, .. }
+                            if identifier == "track-1" && !image_bytes.is_empty()
+                    )
+                });
+                let got_2 = evs.iter().any(|e| {
+                    matches!(
+                        e,
+                        AppEvent::CoverFetched { identifier, error: None, image_bytes, .. }
+                            if identifier == "track-2" && !image_bytes.is_empty()
+                    )
+                });
+                got_1 && got_2
+            },
+            Duration::from_secs(5),
+        ));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "Single-flight dedup must issue exactly one HTTP request for duplicate cover URLs"
+        );
+
+        // 2. Oversized Content-Length header is rejected cleanly.
+        let err_hdr = svc
+            .fetch_cover_bytes("https://img.test/huge-header.png", None, None)
+            .expect_err("Expected Content-Length over MAX_COVER_BYTES to fail");
+        assert_eq!(err_hdr.code, ErrorCode::NetworkError);
+        assert!(err_hdr.message.contains("exceeds limit"));
+
+        // 3. Oversized streaming body without Content-Length is rejected cleanly.
+        let err_stream = svc
+            .fetch_cover_bytes("https://img.test/huge-stream.png", None, None)
+            .expect_err("Expected streamed body over MAX_COVER_BYTES to fail");
+        assert_eq!(err_stream.code, ErrorCode::NetworkError);
+        assert!(err_stream.message.contains("exceeds limit"));
+
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_run_on_service_runtime_reentrancy_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = Arc::new(
+            ZusicAppService::builder()
+                .config(AppConfig {
+                    work_dir: tmp.path().to_string_lossy().into_owned(),
+                    max_retries: 1,
+                    ..Default::default()
+                })
+                .transport(Arc::new(MockTransport::new(|req| {
+                    let mut headers = BTreeMap::new();
+                    headers.insert("content-type".to_string(), "image/png".to_string());
+                    Ok(TransportResponse::from_bytes(
+                        200,
+                        &req.url,
+                        headers,
+                        vec![1, 2, 3, 4],
+                    ))
+                })))
+                .build(),
+        );
+
+        // 1. Multi-thread Tokio runtime uses block_in_place and completes without deadlocking.
+        let mt_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let svc_mt = Arc::clone(&svc);
+        let bytes = mt_rt
+            .block_on(
+                async move { svc_mt.fetch_cover_bytes("https://img.test/mt.png", None, None) },
+            )
+            .expect("Multi-thread runtime re-entry should succeed via block_in_place");
+        assert_eq!(bytes, vec![1, 2, 3, 4]);
+
+        // 2. Current-thread Tokio runtime returns an explicit InvalidInput error instead of deadlocking.
+        let ct_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let svc_ct = Arc::clone(&svc);
+        let err = ct_rt
+            .block_on(
+                async move { svc_ct.fetch_cover_bytes("https://img.test/ct.png", None, None) },
+            )
+            .expect_err("Current-thread runtime re-entry must fail fast instead of deadlocking");
+        assert_eq!(err.code, ErrorCode::InvalidInput);
 
         svc.shutdown(true);
     }

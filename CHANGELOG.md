@@ -5,6 +5,16 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-13
+
+### Fixed
+- **Environment Detection Separation (`zusic-app`)**: Decoupled `env_search_exe_dir` from `env_search_system_path` in `ZusicAppServiceBuilder` / `ZusicAppService` so disabling system `PATH` lookup no longer disables portable FFmpeg discovery beside `Zusic.exe`.
+- **Cover Fetch Concurrency, Single-Flight & Size Guard (`zusic-app`)**: Bounded concurrent cover fetches via a 4-permit semaphore, deduplicated concurrent requests for the same cover URL with single-flight fan-out to all waiting track identifiers, and enforced an `8 MiB` response-size cap to prevent oversized payloads from exhausting memory.
+- **Runtime Re-entrancy Guard (`zusic-app`)**: Protected `ZusicAppService::run_on_service_runtime` against Tokio worker starvation/deadlock via `Handle::try_current()` (`block_in_place` on multi-thread runtimes, explicit error on current-thread runtimes).
+- **Async Off-Thread Cover Decoding (`zusic-gui`)**: Moved `image::load_from_memory` and `180x180` thumbnail scaling off the `egui` UI thread onto a bounded background decode channel while preserving corrupt-payload cache eviction and `0 Hz` idle repaint gating.
+- **Non-Blocking Folder Picker & Disabled Placeholder TLS Toggles (`zusic-gui`)**: Moved `rfd::FileDialog::pick_folder()` off the UI thread so the main window stays responsive while choosing an output directory, and disabled the unimplemented `curl_cffi` placeholder checkboxes with clear Simplified Chinese tooltips while preserving `config.json` compatibility.
+- **CI & Release Pipeline Hardening**: Added `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `--version` parity smoke checks to CI/Release workflows; enforced release tag parity with `Cargo.toml` and generated Release notes dynamically from `CHANGELOG.md`.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed

@@ -127,7 +127,9 @@ impl KugouCryptoUtils {
             params_string.push('=');
             params_string.push_str(&Self::format_param_value(v));
         }
-        Self::md5_hex(&format!("{SIGNATURE_WEB_SECRET}{params_string}{SIGNATURE_WEB_SECRET}"))
+        Self::md5_hex(&format!(
+            "{SIGNATURE_WEB_SECRET}{params_string}{SIGNATURE_WEB_SECRET}"
+        ))
     }
 
     pub fn sign_key(hash_value: &str, mid: &str, userid: &str, appid: u64) -> String {
@@ -219,7 +221,9 @@ impl KugouCryptoUtils {
                 .unwrap_or("")
                 .to_string();
             let mid_val = Self::format_param_value(
-                merged_params.get("mid").unwrap_or(&Value::String("-".into())),
+                merged_params
+                    .get("mid")
+                    .unwrap_or(&Value::String("-".into())),
             );
             let uid_val = merged_params
                 .get("userid")
@@ -371,8 +375,8 @@ impl KugouCryptoUtils {
             .into_bytes();
         let mut buf = vec![0u8; raw.len() + 16];
         buf[..raw.len()].copy_from_slice(&raw);
-        let cipher = Aes128CbcEnc::new_from_slices(encrypt_key, encrypt_iv)
-            .expect("16-byte key and IV");
+        let cipher =
+            Aes128CbcEnc::new_from_slices(encrypt_key, encrypt_iv).expect("16-byte key and IV");
         let enc = cipher
             .encrypt_padded_mut::<Pkcs7>(&mut buf, raw.len())
             .expect("PKCS7 buffer large enough");
@@ -417,8 +421,8 @@ impl KugouCryptoUtils {
         }
 
         let mut dec_buf = resp_raw;
-        let dec_cipher = Aes128CbcDec::new_from_slices(encrypt_key, encrypt_iv)
-            .expect("16-byte key and IV");
+        let dec_cipher =
+            Aes128CbcDec::new_from_slices(encrypt_key, encrypt_iv).expect("16-byte key and IV");
         let dec = dec_cipher
             .decrypt_padded_mut::<Pkcs7>(&mut dec_buf)
             .map_err(|e| {
@@ -456,7 +460,10 @@ impl KugouCryptoUtils {
         params.insert("pid".to_string(), json!(411));
         params.insert("cmd".to_string(), json!(26));
         params.insert("pidversion".to_string(), json!(3001));
-        params.insert("IsFreePart".to_string(), json!(if free_part { 1 } else { 0 }));
+        params.insert(
+            "IsFreePart".to_string(),
+            json!(if free_part { 1 } else { 0 }),
+        );
         params.insert(
             "ppage_id".to_string(),
             json!("356753938,823673182,967485191"),

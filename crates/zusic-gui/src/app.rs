@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use zusic_app::{ZusicAppService, SourceMetadata, MAINSTREAM_FIVE_IDS};
+use zusic_app::{SourceMetadata, ZusicAppService, MAINSTREAM_FIVE_IDS};
 use zusic_core::{
     AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, SearchRequest, SongInfo,
 };
@@ -95,8 +95,7 @@ impl GuiApp {
     pub fn new(service: Arc<ZusicAppService>, withdraw_mode: bool) -> Self {
         let cfg = service.config();
         let source_metadata = service.list_source_metadata();
-        let enabled_set: BTreeSet<&str> =
-            cfg.enabled_sources.iter().map(String::as_str).collect();
+        let enabled_set: BTreeSet<&str> = cfg.enabled_sources.iter().map(String::as_str).collect();
 
         let mut source_checks = BTreeMap::new();
         for meta in &source_metadata {
@@ -104,9 +103,8 @@ impl GuiApp {
                 .get_source_override(Some(&meta.source_id))
                 .map(|ov| ov.enabled)
                 .unwrap_or(true);
-            let checked =
-                (enabled_set.is_empty() || enabled_set.contains(meta.source_id.as_str()))
-                    && ov_enabled;
+            let checked = (enabled_set.is_empty() || enabled_set.contains(meta.source_id.as_str()))
+                && ov_enabled;
             source_checks.insert(meta.source_id.clone(), checked);
         }
 
@@ -180,7 +178,12 @@ impl GuiApp {
         self.source_metadata
             .iter()
             .filter_map(|m| {
-                if self.source_checks.get(&m.source_id).copied().unwrap_or(false) {
+                if self
+                    .source_checks
+                    .get(&m.source_id)
+                    .copied()
+                    .unwrap_or(false)
+                {
                     Some(m.source_id.clone())
                 } else {
                     None
@@ -225,8 +228,7 @@ impl GuiApp {
     }
 
     pub fn sync_source_checks_from_config(&mut self, cfg: &AppConfig) {
-        let enabled_set: BTreeSet<&str> =
-            cfg.enabled_sources.iter().map(String::as_str).collect();
+        let enabled_set: BTreeSet<&str> = cfg.enabled_sources.iter().map(String::as_str).collect();
         for (sid, val) in &mut self.source_checks {
             let ov_enabled = cfg
                 .get_source_override(Some(sid))
@@ -291,10 +293,7 @@ impl GuiApp {
                 self.active_search_id = Some(op_id.clone());
                 self.is_busy = true;
                 self.search_tab.begin_new_search(&op_id, &kw, &sources);
-                self.status_text = format!(
-                    "正在 {} 个音源中搜索“{kw}”...",
-                    sources.len()
-                );
+                self.status_text = format!("正在 {} 个音源中搜索“{kw}”...", sources.len());
                 self.active_tab = ActiveTab::Search;
                 Some(op_id)
             }
@@ -510,12 +509,10 @@ impl GuiApp {
                 if self.active_search_id.as_deref() == Some(search_id.as_str()) {
                     self.is_busy = true;
                     if self.search_tab.progress.search_id.as_deref() != Some(search_id.as_str()) {
-                        self.search_tab.begin_new_search(&search_id, &keyword, &sources);
+                        self.search_tab
+                            .begin_new_search(&search_id, &keyword, &sources);
                     }
-                    self.status_text = format!(
-                        "正在 {} 个音源中搜索“{keyword}”...",
-                        sources.len()
-                    );
+                    self.status_text = format!("正在 {} 个音源中搜索“{keyword}”...", sources.len());
                 }
             }
             AppEvent::SearchProgress {
@@ -638,8 +635,8 @@ impl GuiApp {
                     self.status_text = status;
                 }
             }
-            ref ev @ (AppEvent::DownloadProgress { .. }
-            | AppEvent::DownloadStateChanged { .. }) => {
+            ref
+            ev @ (AppEvent::DownloadProgress { .. } | AppEvent::DownloadStateChanged { .. }) => {
                 if let Some(status) = self.downloads_tab.handle_event(ev, &self.service) {
                     self.status_text = status;
                 }
@@ -695,7 +692,8 @@ impl GuiApp {
                         self.service.config().auto_install_missing_deps
                     );
                     self.status_text =
-                        "环境检测：缺少 FFmpeg（常规下载可正常使用，HLS 无损混流需安装）。".to_string();
+                        "环境检测：缺少 FFmpeg（常规下载可正常使用，HLS 无损混流需安装）。"
+                            .to_string();
                     if startup_auto {
                         self.env_dialog_open = true;
                         if self.service.config().auto_install_missing_deps
@@ -782,6 +780,7 @@ impl GuiApp {
             || self.downloads_tab.has_active_tasks()
             || self.env_install_state.installing
             || self.startup_prep.checking
+            || self.search_tab.has_pending_cover_decode()
     }
 
     pub fn next_repaint_hint(&self) -> Option<std::time::Duration> {
@@ -819,6 +818,8 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
+        self.search_tab.poll_decoded_covers(ctx);
+        self.settings_tab.poll_folder_picker();
 
         if self.withdraw_mode {
             self.withdraw_frames_rendered = self.withdraw_frames_rendered.saturating_add(1);
@@ -854,10 +855,9 @@ impl eframe::App for GuiApp {
                     }
 
                     let searching = self.active_search_id.is_some();
-                    let search_btn = egui::Button::new(
-                        egui::RichText::new("搜索").color(Palette::ACCENT_TEXT),
-                    )
-                    .fill(Palette::ACCENT);
+                    let search_btn =
+                        egui::Button::new(egui::RichText::new("搜索").color(Palette::ACCENT_TEXT))
+                            .fill(Palette::ACCENT);
                     if ui.add(search_btn).clicked() {
                         self.trigger_search();
                     }
@@ -1081,55 +1081,49 @@ impl eframe::App for GuiApp {
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| match self.active_tab {
-                ActiveTab::Search => {
-                    match self.search_tab.ui(ui, &self.service) {
-                        SearchTabAction::None => {}
-                        SearchTabAction::OpenEpisodePicker(song) => {
-                            self.episode_picker = Some(EpisodePickerDialog::new(song));
-                        }
-                        SearchTabAction::OpenTrackDetail(song) => {
-                            self.track_detail = Some(TrackDetailDialog::new(song));
-                        }
-                        SearchTabAction::TasksEnqueued(tasks) => {
-                            self.on_tasks_enqueued(&tasks);
-                        }
-                        SearchTabAction::Status(msg) => {
-                            self.status_text = msg;
-                        }
+                ActiveTab::Search => match self.search_tab.ui(ui, &self.service) {
+                    SearchTabAction::None => {}
+                    SearchTabAction::OpenEpisodePicker(song) => {
+                        self.episode_picker = Some(EpisodePickerDialog::new(song));
                     }
-                }
-                ActiveTab::Playlist => {
-                    match self.playlist_tab.ui(ui, &self.service) {
-                        PlaylistTabAction::None => {}
-                        PlaylistTabAction::OpenTrackDetail(song) => {
-                            self.track_detail = Some(TrackDetailDialog::new(*song));
-                        }
-                        PlaylistTabAction::TasksEnqueued(tasks) => {
-                            self.on_tasks_enqueued(&tasks);
-                        }
-                        PlaylistTabAction::Status(msg) => {
-                            self.status_text = msg;
-                        }
+                    SearchTabAction::OpenTrackDetail(song) => {
+                        self.track_detail = Some(TrackDetailDialog::new(song));
                     }
-                }
+                    SearchTabAction::TasksEnqueued(tasks) => {
+                        self.on_tasks_enqueued(&tasks);
+                    }
+                    SearchTabAction::Status(msg) => {
+                        self.status_text = msg;
+                    }
+                },
+                ActiveTab::Playlist => match self.playlist_tab.ui(ui, &self.service) {
+                    PlaylistTabAction::None => {}
+                    PlaylistTabAction::OpenTrackDetail(song) => {
+                        self.track_detail = Some(TrackDetailDialog::new(*song));
+                    }
+                    PlaylistTabAction::TasksEnqueued(tasks) => {
+                        self.on_tasks_enqueued(&tasks);
+                    }
+                    PlaylistTabAction::Status(msg) => {
+                        self.status_text = msg;
+                    }
+                },
                 ActiveTab::Downloads => {
                     self.downloads_tab.ui(ui, &self.service);
                 }
-                ActiveTab::Settings => {
-                    match self.settings_tab.ui(ui, &self.service) {
-                        SettingsTabAction::None => {}
-                        SettingsTabAction::OpenCookieHelp => {
-                            self.cookie_help_open = true;
-                        }
-                        SettingsTabAction::OpenEnvDialog => {
-                            self.trigger_env_check(true);
-                        }
-                        SettingsTabAction::ConfigSaved => {
-                            let cfg = self.service.config();
-                            self.on_config_saved(&cfg);
-                        }
+                ActiveTab::Settings => match self.settings_tab.ui(ui, &self.service) {
+                    SettingsTabAction::None => {}
+                    SettingsTabAction::OpenCookieHelp => {
+                        self.cookie_help_open = true;
                     }
-                }
+                    SettingsTabAction::OpenEnvDialog => {
+                        self.trigger_env_check(true);
+                    }
+                    SettingsTabAction::ConfigSaved => {
+                        let cfg = self.service.config();
+                        self.on_config_saved(&cfg);
+                    }
+                },
             });
 
         // Modal Dialogs

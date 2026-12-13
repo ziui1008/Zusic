@@ -12,9 +12,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    default_work_dir, lexical_absolute, normalize_ext, now_epoch_seconds, sanitize_filename_windows,
-    sanitize_filepath_windows, valid_audio_exts, AppConfig, AppError, AppEvent, CookieInput,
-    DownloadTask, ErrorCode, EventBus, RequestOverrides, RequestPhase, SongInfo, TaskStatus,
+    default_work_dir, lexical_absolute, normalize_ext, now_epoch_seconds,
+    sanitize_filename_windows, sanitize_filepath_windows, valid_audio_exts, AppConfig, AppError,
+    AppEvent, CookieInput, DownloadTask, ErrorCode, EventBus, RequestOverrides, RequestPhase,
+    SongInfo, TaskStatus,
 };
 use zusic_net::{HttpClient, HttpRequestOptions};
 
@@ -104,11 +105,7 @@ fn event_song_snapshot(song: &SongInfo) -> Option<Box<SongInfo>> {
 }
 
 impl DownloadManager {
-    pub fn new(
-        config: AppConfig,
-        event_bus: Arc<EventBus>,
-        http_client: Arc<HttpClient>,
-    ) -> Self {
+    pub fn new(config: AppConfig, event_bus: Arc<EventBus>, http_client: Arc<HttpClient>) -> Self {
         let initial_threads = config.default_threads.max(1);
         let tag_writer = Arc::new(TagWriter::new(Arc::clone(&http_client)));
         let (queue_tx, queue_rx) = mpsc::unbounded_channel();
@@ -305,7 +302,8 @@ impl DownloadManager {
             return None;
         }
 
-        let sanitized_dir = PathBuf::from(Self::compute_target_dir(&state.config, song, context_label));
+        let sanitized_dir =
+            PathBuf::from(Self::compute_target_dir(&state.config, song, context_label));
         let safe_name = SongInfo::sanitize_component(Some(raw_name), "untitled");
         let safe_id = SongInfo::sanitize_component(song.identifier.as_deref(), "");
         let raw_stem = if safe_id.is_empty() {
@@ -332,10 +330,12 @@ impl DownloadManager {
             } else {
                 format!("{stem} ({idx})")
             };
-            let raw_candidate = sanitize_filepath_windows(&sanitized_dir.join(format!("{cur_stem}.{norm_ext}")));
+            let raw_candidate =
+                sanitize_filepath_windows(&sanitized_dir.join(format!("{cur_stem}.{norm_ext}")));
             let raw_candidate_str = raw_candidate.to_string_lossy().into_owned();
 
-            let mut legalized = SongInfo::legalize_path_length(&raw_candidate_str, 240, true, false)?;
+            let mut legalized =
+                SongInfo::legalize_path_length(&raw_candidate_str, 240, true, false)?;
             if prev_legalized.as_deref() == Some(legalized.as_str()) {
                 legalized = SongInfo::legalize_path_length(&raw_candidate_str, 240, true, true)?;
             }
@@ -350,9 +350,7 @@ impl DownloadManager {
                 && !Path::new(&legalized).exists()
                 && !Path::new(&part_path).exists()
             {
-                state
-                    .reserved_paths
-                    .insert(norm_final, task_id.to_string());
+                state.reserved_paths.insert(norm_final, task_id.to_string());
                 state.reserved_paths.insert(norm_part, task_id.to_string());
                 if let Some(parent) = Path::new(&legalized).parent() {
                     song.work_dir = parent.to_string_lossy().into_owned();
@@ -370,9 +368,7 @@ impl DownloadManager {
                     .into_owned();
                 let norm_final = Self::normalize_reservation_key(&fallback);
                 let norm_part = Self::normalize_reservation_key(&format!("{fallback}.part"));
-                state
-                    .reserved_paths
-                    .insert(norm_final, task_id.to_string());
+                state.reserved_paths.insert(norm_final, task_id.to_string());
                 state.reserved_paths.insert(norm_part, task_id.to_string());
                 if let Some(parent) = Path::new(&fallback).parent() {
                     song.work_dir = parent.to_string_lossy().into_owned();
@@ -396,7 +392,10 @@ impl DownloadManager {
         for key in [norm_final, norm_part] {
             let should_remove = match task_id {
                 None => true,
-                Some(tid) => state.reserved_paths.get(&key).is_some_and(|owner| owner == tid),
+                Some(tid) => state
+                    .reserved_paths
+                    .get(&key)
+                    .is_some_and(|owner| owner == tid),
             };
             if should_remove {
                 state.reserved_paths.remove(&key);
@@ -440,8 +439,12 @@ impl DownloadManager {
 
             for mut song in expanded {
                 let task_id = Uuid::new_v4().simple().to_string();
-                let reserved_path =
-                    Self::reserve_unique_path_locked(&mut state, &task_id, &mut song, context_label);
+                let reserved_path = Self::reserve_unique_path_locked(
+                    &mut state,
+                    &task_id,
+                    &mut song,
+                    context_label,
+                );
                 let has_payload = Self::has_valid_payload(&song);
 
                 if reserved_path.is_none() || !has_payload {
@@ -515,11 +518,7 @@ impl DownloadManager {
         Ok(created_tasks)
     }
 
-    fn ensure_dispatcher_locked(
-        &self,
-        state: &mut ManagerState,
-        handle: &tokio::runtime::Handle,
-    ) {
+    fn ensure_dispatcher_locked(&self, state: &mut ManagerState, handle: &tokio::runtime::Handle) {
         let Some(rx) = state.queue_rx.take() else {
             return;
         };
@@ -748,7 +747,10 @@ impl DownloadManager {
                         task.status = TaskStatus::Cancelled;
                         task.error_message = Some("Cancelled".to_string());
                         task.updated_at = now_epoch_seconds();
-                        (task.output_path.clone(), event_song_snapshot(&task.song_info))
+                        (
+                            task.output_path.clone(),
+                            event_song_snapshot(&task.song_info),
+                        )
                     };
                     Self::release_reserved_path_locked(&mut state, out_path.as_deref(), Some(&tid));
                     queued_events.push(AppEvent::DownloadStateChanged {
@@ -1052,9 +1054,7 @@ async fn run_download_task(
             };
             let should_emit = {
                 let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
-                if force
-                    || last.is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL)
-                {
+                if force || last.is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL) {
                     *last = Some(now);
                     true
                 } else {
@@ -1113,9 +1113,9 @@ async fn run_download_task(
                         .with_cookies(song.default_download_cookies.clone())
                         .with_concurrency(cfg.default_threads.clamp(1, 8));
                     if let Some(ref td) = tools_dir {
-                        created = created.with_ffmpeg_path(crate::env_manager::resolve_ffmpeg_path(
-                            Some(td.as_path()),
-                        ));
+                        created = created.with_ffmpeg_path(
+                            crate::env_manager::resolve_ffmpeg_path(Some(td.as_path())),
+                        );
                     }
                     created
                 }
@@ -1123,27 +1123,28 @@ async fn run_download_task(
 
             let start_ts = Instant::now();
             let emit_clone = emit_progress_core.clone();
-            let hls_prog: HlsProgressCallback = Arc::new(move |done_segs, total_segs, bytes_so_far| {
-                let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
-                let speed = bytes_so_far as f64 / elapsed;
-                let synthetic_total = if done_segs > 0 && total_segs > 0 {
-                    ((bytes_so_far as f64) * (total_segs as f64 / done_segs as f64)) as u64
-                } else {
-                    0
-                };
-                let seg_pct = if total_segs > 0 {
-                    Some((done_segs as f64 / total_segs as f64 * 100.0).clamp(0.0, 100.0))
-                } else {
-                    None
-                };
-                emit_clone(
-                    bytes_so_far,
-                    synthetic_total,
-                    speed,
-                    seg_pct,
-                    done_segs == total_segs,
-                );
-            });
+            let hls_prog: HlsProgressCallback =
+                Arc::new(move |done_segs, total_segs, bytes_so_far| {
+                    let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
+                    let speed = bytes_so_far as f64 / elapsed;
+                    let synthetic_total = if done_segs > 0 && total_segs > 0 {
+                        ((bytes_so_far as f64) * (total_segs as f64 / done_segs as f64)) as u64
+                    } else {
+                        0
+                    };
+                    let seg_pct = if total_segs > 0 {
+                        Some((done_segs as f64 / total_segs as f64 * 100.0).clamp(0.0, 100.0))
+                    } else {
+                        None
+                    };
+                    emit_clone(
+                        bytes_so_far,
+                        synthetic_total,
+                        speed,
+                        seg_pct,
+                        done_segs == total_segs,
+                    );
+                });
 
             let url = song.download_url.as_deref().unwrap_or("");
             hls.download(
@@ -1162,13 +1163,8 @@ async fn run_download_task(
             .as_ref()
             .is_some_and(|b| !b.is_empty())
         {
-            download_preloaded_bytes(
-                &song,
-                Path::new(&part_path),
-                &cancel_token,
-                &emit_progress,
-            )
-            .await?;
+            download_preloaded_bytes(&song, Path::new(&part_path), &cancel_token, &emit_progress)
+                .await?;
             song.downloaded_contents = None;
             {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1423,8 +1419,7 @@ where
     let header_content_length = resp
         .header("content-length")
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let total_bytes = header_content_length
-        .unwrap_or_else(|| song.file_size_bytes.unwrap_or(0));
+    let total_bytes = header_content_length.unwrap_or_else(|| song.file_size_bytes.unwrap_or(0));
 
     let mut file = tokio::fs::File::create(part_path).await.map_err(|e| {
         AppError::with_cause(

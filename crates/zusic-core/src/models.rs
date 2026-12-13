@@ -19,14 +19,13 @@ pub const VALID_AUDIO_EXTS_LIST: &[&str] = &[
     "mo3", "mp1", "mp2", "mp3", "mpa", "mpc", "mpc2k", "mp+", "mpp", "ult", "gym", "msv", "mt2",
     "mtm", "mxmf", "nist", "nsa", "nsf", "oga", "ogg", "okt", "oma", "ofr", "ofs", "opus", "paf",
     "pcm", "psf", "psf1", "psf2", "ptm", "gsf", "pvf", "qsf", "ra", "ram", "raw", "rf64", "rmi",
-    "rmj", "rmm", "rmx", "roq", "s3m", "sap", "sd2", "sds", "sf", "shn", "sid", "mptm", "ul",
-    "xm", "gbs", "spu", "spx", "ssf", "stm", "snd", "tak", "thd", "tta", "spc", "sd2f", "umx",
-    "usf", "miniusf", "voc", "vgm", "vgz", "wav", "wave", "w64", "it", "far", "wax", "wma", "wve",
-    "wv", "wvx", "xi", "8svx", "16svx", "2sf", "3ga", "669", "aa3", "amf", "at3", "at9", "dmf",
-    "weba", "mka",
-    // special and encrypted
-    "mflac", "mgg", "qmcflac", "qmc0", "qmc3", "qmcogg", "bkcmp3", "bkcflac", "tkm", "kgm",
-    "vpr", "kwm", "ncm", "mg3d", "rar",
+    "rmj", "rmm", "rmx", "roq", "s3m", "sap", "sd2", "sds", "sf", "shn", "sid", "mptm", "ul", "xm",
+    "gbs", "spu", "spx", "ssf", "stm", "snd", "tak", "thd", "tta", "spc", "sd2f", "umx", "usf",
+    "miniusf", "voc", "vgm", "vgz", "wav", "wave", "w64", "it", "far", "wax", "wma", "wve", "wv",
+    "wvx", "xi", "8svx", "16svx", "2sf", "3ga", "669", "aa3", "amf", "at3", "at9", "dmf", "weba",
+    "mka", // special and encrypted
+    "mflac", "mgg", "qmcflac", "qmc0", "qmc3", "qmcogg", "bkcmp3", "bkcflac", "tkm", "kgm", "vpr",
+    "kwm", "ncm", "mg3d", "rar",
 ];
 
 static VALID_AUDIO_EXTS_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -154,11 +153,7 @@ impl AppError {
         }
     }
 
-    pub fn with_source(
-        code: ErrorCode,
-        message: impl Into<String>,
-        source: Option<&str>,
-    ) -> Self {
+    pub fn with_source(code: ErrorCode, message: impl Into<String>, source: Option<&str>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -357,11 +352,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
 }
 
 /// Sanitize a single filename component for Windows (`pathvalidate` parity).
-pub fn sanitize_filename_windows(
-    value: &str,
-    replacement: &str,
-    max_len: Option<usize>,
-) -> String {
+pub fn sanitize_filename_windows(value: &str, replacement: &str, max_len: Option<usize>) -> String {
     let mut replaced = String::with_capacity(value.len());
     for ch in value.chars() {
         if is_windows_illegal_filename_char(ch) {
@@ -427,7 +418,10 @@ pub fn lexical_absolute(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 // Only pop Normal components, preserve Prefix/RootDir
-                if matches!(normalized.components().next_back(), Some(Component::Normal(_))) {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
                     normalized.pop();
                 }
             }
@@ -474,9 +468,7 @@ impl SongInfo {
             return fallback.to_string();
         };
         let text = raw.trim();
-        if text.is_empty()
-            || text.eq_ignore_ascii_case("null")
-            || text.eq_ignore_ascii_case("none")
+        if text.is_empty() || text.eq_ignore_ascii_case("null") || text.eq_ignore_ascii_case("none")
         {
             return fallback.to_string();
         }
@@ -639,8 +631,7 @@ impl SongInfo {
             let prev_legalized = legalized.clone();
             let numbered_stem = format!("{stem} ({idx})");
             let candidate = sanitized_dir.join(format!("{numbered_stem}.{norm_ext}"));
-            let next =
-                Self::legalize_path_length(&candidate.to_string_lossy(), 240, true, false)?;
+            let next = Self::legalize_path_length(&candidate.to_string_lossy(), 240, true, false)?;
             if next == prev_legalized {
                 legalized =
                     Self::legalize_path_length(&candidate.to_string_lossy(), 240, true, true)?;

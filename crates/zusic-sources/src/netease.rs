@@ -53,10 +53,7 @@ pub fn znnu_sign_params(
 ) -> String {
     let mut msg = format!("{ts}{domain}");
     for (k, v) in params {
-        if !matches!(
-            k.as_str(),
-            "signature" | "timestamp" | "domain" | "ver"
-        ) {
+        if !matches!(k.as_str(), "signature" | "timestamp" | "domain" | "ver") {
             msg.push_str(k);
             msg.push('=');
             msg.push_str(v);
@@ -92,7 +89,10 @@ pub fn znnu_aes_gcm_decrypt(
                 AppError::new(ErrorCode::ParseFailed, format!("Invalid AES-128 key: {e}"))
             })?;
             cipher.decrypt(nonce, combined.as_slice()).map_err(|e| {
-                AppError::new(ErrorCode::ParseFailed, format!("AES-GCM decrypt failed: {e}"))
+                AppError::new(
+                    ErrorCode::ParseFailed,
+                    format!("AES-GCM decrypt failed: {e}"),
+                )
             })
         }
         32 => {
@@ -100,7 +100,10 @@ pub fn znnu_aes_gcm_decrypt(
                 AppError::new(ErrorCode::ParseFailed, format!("Invalid AES-256 key: {e}"))
             })?;
             cipher.decrypt(nonce, combined.as_slice()).map_err(|e| {
-                AppError::new(ErrorCode::ParseFailed, format!("AES-GCM decrypt failed: {e}"))
+                AppError::new(
+                    ErrorCode::ParseFailed,
+                    format!("AES-GCM decrypt failed: {e}"),
+                )
             })
         }
         _ => Err(AppError::new(
@@ -371,8 +374,7 @@ impl NeteaseAdapter {
         let duration_s = duration_s_override
             .filter(|&d| d > 0)
             .unwrap_or_else(|| Self::extract_duration_seconds(search_result));
-        let song_name = song_name_override
-            .or_else(|| json_as_string(search_result.get("name")));
+        let song_name = song_name_override.or_else(|| json_as_string(search_result.get("name")));
         let singers = singers_override.or_else(|| {
             search_result
                 .get("ar")
@@ -384,12 +386,10 @@ impl NeteaseAdapter {
                         .join(", ")
                 })
         });
-        let album = album_override.or_else(|| {
-            json_as_string(safe_extract_from_dict(search_result, &["al", "name"]))
-        });
-        let cover_url = cover_url_override.or_else(|| {
-            json_as_string(safe_extract_from_dict(search_result, &["al", "picUrl"]))
-        });
+        let album = album_override
+            .or_else(|| json_as_string(safe_extract_from_dict(search_result, &["al", "name"])));
+        let cover_url = cover_url_override
+            .or_else(|| json_as_string(safe_extract_from_dict(search_result, &["al", "picUrl"])));
 
         build_song_info(
             &self.metadata.source_id,
@@ -448,7 +448,10 @@ impl NeteaseAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("Accept".to_string(), "*/*".to_string());
         headers.insert("Origin".to_string(), "https://wyapi.toubiec.cn".to_string());
-        headers.insert("Referer".to_string(), "https://wyapi.toubiec.cn/".to_string());
+        headers.insert(
+            "Referer".to_string(),
+            "https://wyapi.toubiec.cn/".to_string(),
+        );
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         headers.insert("Content-Type".to_string(), "application/json".to_string());
 
@@ -463,7 +466,11 @@ impl NeteaseAdapter {
         ip_opts.tls_fallback = true;
         let ip_resp = ctx
             .http_client
-            .post("https://nextmusic.toubiec.cn/api/ip", ip_opts, cancel.clone())
+            .post(
+                "https://nextmusic.toubiec.cn/api/ip",
+                ip_opts,
+                cancel.clone(),
+            )
             .await?;
         let ip_json = parse_json_payload(&ip_resp.bytes().await?)?;
         let ip_address =
@@ -496,14 +503,12 @@ impl NeteaseAdapter {
                 .await?;
             let mut download_result = parse_json_payload(&url_r.bytes().await?)?;
 
-            let matched_level = json_as_string(safe_extract_from_dict(
-                &download_result,
-                &["data", "level"],
-            ))
-            .as_deref()
-                == Some(music_quality)
-                && json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
-                    .is_some_and(|u| u.starts_with("http"));
+            let matched_level =
+                json_as_string(safe_extract_from_dict(&download_result, &["data", "level"]))
+                    .as_deref()
+                    == Some(music_quality)
+                    && json_as_string(safe_extract_from_dict(&download_result, &["data", "url"]))
+                        .is_some_and(|u| u.starts_with("http"));
             if !matched_level {
                 let mut m_opts = third_party_request_options(
                     &self.metadata.source_id,
@@ -790,11 +795,8 @@ impl NeteaseAdapter {
         self.helper.check_cancelled(cancel)?;
         let mut key_headers = BTreeMap::new();
         key_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-        let key_opts = third_party_request_options(
-            &self.metadata.source_id,
-            key_headers,
-            request_overrides,
-        );
+        let key_opts =
+            third_party_request_options(&self.metadata.source_id, key_headers, request_overrides);
         let key_resp = ctx
             .http_client
             .get(&format!("{BASE_URL}/api/key"), key_opts, cancel.clone())
@@ -880,8 +882,8 @@ impl NeteaseAdapter {
             };
             let decrypted = znnu_aes_gcm_decrypt(&aes_key, &iv, &ct, &tag)?;
             let download_result = resp2json(&decrypted);
-            let Some(dl_url) = json_as_string(download_result.get("url"))
-                .filter(|u| u.starts_with("http"))
+            let Some(dl_url) =
+                json_as_string(download_result.get("url")).filter(|u| u.starts_with("http"))
             else {
                 continue;
             };
@@ -907,8 +909,7 @@ impl NeteaseAdapter {
                 dur_override,
                 if lyric.is_empty() { None } else { Some(lyric) },
                 json_as_string(download_result.get("name")),
-                json_as_string(download_result.get("artist"))
-                    .map(|s| s.replace('/', ", ")),
+                json_as_string(download_result.get("artist")).map(|s| s.replace('/', ", ")),
                 json_as_string(download_result.get("album")),
                 json_as_string(download_result.get("cover")),
                 None,
@@ -978,8 +979,7 @@ impl NeteaseAdapter {
                 dur_override,
                 if lyric.is_empty() { None } else { Some(lyric) },
                 json_as_string(download_result.get("name")),
-                json_as_string(download_result.get("ar_name"))
-                    .map(|s| s.replace('/', ", ")),
+                json_as_string(download_result.get("ar_name")).map(|s| s.replace('/', ", ")),
                 json_as_string(download_result.get("al_name")),
                 json_as_string(download_result.get("pic")),
                 None,
@@ -1057,10 +1057,7 @@ impl NeteaseAdapter {
                     &["data", "artists"],
                 ))
                 .map(|s| s.replace('/', ",")),
-                json_as_string(safe_extract_from_dict(
-                    &download_result,
-                    &["data", "album"],
-                )),
+                json_as_string(safe_extract_from_dict(&download_result, &["data", "album"])),
                 json_as_string(safe_extract_from_dict(
                     &download_result,
                     &["data", "picUrl"],
@@ -1090,7 +1087,8 @@ impl NeteaseAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
-        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        let opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
@@ -1141,7 +1139,8 @@ impl NeteaseAdapter {
         let mut headers = BTreeMap::new();
         headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
         self.helper.check_cancelled(cancel)?;
-        let opts = third_party_request_options(&self.metadata.source_id, headers, request_overrides);
+        let opts =
+            third_party_request_options(&self.metadata.source_id, headers, request_overrides);
         let resp = ctx
             .http_client
             .get(
@@ -1251,7 +1250,10 @@ impl NeteaseAdapter {
             .http_client
             .post("https://api.manshuo.ink/wyy/Download", opts, cancel.clone())
             .await?;
-        let content_type = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
+        let content_type = resp
+            .header("content-type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if !content_type.contains("audio") && !content_type.contains("octet-stream") {
             if content_type.contains("html") {
                 return Err(AppError::new(
@@ -1496,7 +1498,11 @@ impl NeteaseAdapter {
                 payload_obj.insert("level".to_string(), json!(music_quality));
                 payload_obj.insert(
                     "encodeType".to_string(),
-                    json!(if music_quality == "dolby" { "mp4" } else { "flac" }),
+                    json!(if music_quality == "dolby" {
+                        "mp4"
+                    } else {
+                        "flac"
+                    }),
                 );
                 payload_obj.insert("header".to_string(), json!(header_json));
                 if music_quality == "sky" {
@@ -1713,10 +1719,7 @@ impl NeteaseAdapter {
             frag_parsed.as_ref().map(|u| u.path()).unwrap_or("")
         )
         .to_ascii_lowercase();
-        let path_segments: Vec<&str> = combined_path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let path_segments: Vec<&str> = combined_path.split('/').filter(|s| !s.is_empty()).collect();
         if path_segments
             .iter()
             .any(|seg| NON_PLAYLIST_SEGMENTS.contains(seg))
@@ -1773,7 +1776,10 @@ impl NeteaseAdapter {
                     .trim_end_matches(".htm")
                     .trim();
                 if !cand.is_empty()
-                    && !matches!(cand.to_ascii_lowercase().as_str(), "playlist" | "discover" | "m")
+                    && !matches!(
+                        cand.to_ascii_lowercase().as_str(),
+                        "playlist" | "discover" | "m"
+                    )
                     && hostname != "163cn.tv"
                 {
                     return Some(cand.to_string());
@@ -1998,11 +2004,10 @@ impl SourceAdapter for NeteaseAdapter {
             )
             .await?;
         let playlist_result = resp2json(&resp.bytes().await?);
-        let raw_track_ids =
-            safe_extract_from_dict(&playlist_result, &["playlist", "trackIds"])
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
+        let raw_track_ids = safe_extract_from_dict(&playlist_result, &["playlist", "trackIds"])
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         let raw_tracks = safe_extract_from_dict(&playlist_result, &["playlist", "tracks"])
             .and_then(|v| v.as_array())
             .cloned()
@@ -2023,7 +2028,8 @@ impl SourceAdapter for NeteaseAdapter {
             .filter_map(|entry| json_as_string(entry.get("id")))
             .filter(|tid| {
                 tracks_by_id.get(tid).is_none_or(|v| {
-                    json_as_string(v.get("name")).is_none() || Self::extract_duration_seconds(v) == 0
+                    json_as_string(v.get("name")).is_none()
+                        || Self::extract_duration_seconds(v) == 0
                 })
             })
             .collect();

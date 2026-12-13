@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (leave empty to use v<Cargo.toml version>)"
         required: false
-        default: "v0.1.0"
+        default: ""
 
 permissions:
   contents: write
@@ -26,19 +26,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: meta
         shell: pwsh
         run: |
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+          $workspaceVersion = $Matches[1]
+
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) {
             $env:GITHUB_REF_NAME
-          } elseif ("${{ inputs.tag }}") {
-            "${{ inputs.tag }}"
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ inputs.tag }}")) {
+            "${{ inputs.tag }}".Trim()
           } else {
-            "v0.1.0"
+            "v$workspaceVersion"
           }
+
+          $expectedTag = "v$workspaceVersion"
+          if ($tag -ne $expectedTag) {
+            throw "Release tag '$tag' does not match Cargo.toml workspace version '$workspaceVersion' (expected '$expectedTag')"
+          }
+
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Resolved tag: $tag"
+          "version=$workspaceVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved & validated tag: $tag (Cargo.toml version: $workspaceVersion)"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,11 +67,31 @@ jobs:
           }
           ffmpeg -version
 
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run static lint checks (clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run workspace test suite (skip GPU OpenGL 2.0+ window smoke test on headless VM)
         run: cargo test --workspace --all-targets -- --skip test_cli_withdraw_live_smoke_subprocess
 
       - name: Build release binary (Zusic.exe)
         run: cargo build --release -p zusic-gui
+
+      - name: Smoke check release executable
+        shell: pwsh
+        run: |
+          $exe = "target\release\Zusic.exe"
+          $expectedVersion = "${{ steps.meta.outputs.version }}"
+          $versionOut = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "Zusic.exe --version exited with code $LASTEXITCODE"
+          }
+          Write-Host "Zusic.exe --version => $versionOut"
+          if ($versionOut -notlike "*$expectedVersion*") {
+            throw "Expected --version output to contain '$expectedVersion', got '$versionOut'"
+          }
 
       - name: Package release assets and SHA-256 checksums
         shell: pwsh
@@ -94,34 +127,63 @@ jobs:
           $sums | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
           Get-ChildItem $outDir
 
+      - name: Generate release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $metaDir = "release-meta"
+          New-Item -ItemType Directory -Force -Path $metaDir | Out-Null
+
+          $section = ""
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content "CHANGELOG.md"
+            $capturing = $false
+            $buf = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $lines) {
+              if ($line -match '^## \[([^\]]+)\]') {
+                if ($capturing) { break }
+                if ($Matches[1] -eq $version) {
+                  $capturing = $true
+                  continue
+                }
+              } elseif ($capturing) {
+                $buf.Add($line)
+              }
+            }
+            $section = ($buf -join "`n").Trim()
+          }
+
+          if ([string]::IsNullOrWhiteSpace($section)) {
+            $section = "See commit history and auto-generated release notes below for changes in $tag."
+          }
+
+          $bodyLines = @(
+            "## Zusic $tag (Windows x64)",
+            "",
+            'Pure native Windows desktop multi-source music search and download application written in Rust (`egui` / `eframe`).',
+            '基于 Rust（`egui` / `eframe`）构建的纯原生 Windows 桌面多源音乐搜索与下载工具。',
+            "",
+            "### Quick Start / 快速开始",
+            "- **Standalone Executable / 单文件绿色版**: Download ``Zusic-$tag-windows-x86_64.exe`` and double-click to run directly (no installer, no console window, no WebView2/Electron).",
+            "- **Portable Archive / 便携压缩包**: Download ``Zusic-$tag-windows-x86_64.zip`` (includes ``Zusic.exe``, bilingual README, and MIT ``LICENSE``).",
+            "- **Checksum Verification / 哈希校验**: Compare your download against ``SHA256SUMS.txt``:",
+            '  ```powershell',
+            "  Get-FileHash .\Zusic-$tag-windows-x86_64.exe -Algorithm SHA256",
+            '  ```',
+            "- **Optional FFmpeg / 可选 FFmpeg**: Missing ``ffmpeg.exe`` is auto-detected on startup and can be installed automatically via Mainland China friendly mirrors; Zusic also falls back gracefully if absent.",
+            "",
+            "### What's Changed in $tag / 本版更新",
+            $section
+          )
+          $body = $bodyLines -join "`n"
+          Set-Content -Path (Join-Path $metaDir "RELEASE_NOTES.md") -Value $body -Encoding utf8
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Zusic ${{ steps.meta.outputs.tag }}
-          body: |
-            ## Zusic ${{ steps.meta.outputs.tag }} (Windows x64)
-
-            Pure native Windows desktop multi-source music search and download application written in Rust (`egui` / `eframe`).
-            基于 Rust（`egui` / `eframe`）构建的纯原生 Windows 桌面多源音乐搜索与下载工具。
-
-            ### Quick Start / 快速开始
-            - **Standalone Executable / 单文件绿色版**: Download `Zusic-${{ steps.meta.outputs.tag }}-windows-x86_64.exe` and double-click to run directly (no installer, no console window, no WebView2/Electron).
-            - **Portable Archive / 便携压缩包**: Download `Zusic-${{ steps.meta.outputs.tag }}-windows-x86_64.zip` (includes `Zusic.exe`, bilingual README, and MIT `LICENSE`).
-            - **Checksum Verification / 哈希校验**: Compare your download against `SHA256SUMS.txt`:
-              ```powershell
-              Get-FileHash .\Zusic-${{ steps.meta.outputs.tag }}-windows-x86_64.exe -Algorithm SHA256
-              ```
-            - **Optional FFmpeg / 可选 FFmpeg**: Having `ffmpeg.exe` on `PATH` enables silent (`CREATE_NO_WINDOW`) HLS `.m3u8` transmuxing; Zusic falls back gracefully if absent.
-
-            ### Highlights / 核心亮点
-            - **Liquid Glass Native UI (0 Hz Idle) / 轻量化液态玻璃界面（静止零高帧重绘）**: Frosted glass cards/toolbars and high-contrast Simplified Chinese typography with `has_active_async_work()` repaint gating (`0 Hz` idle, max `10 Hz` while loading — no heavy full-screen blur).
-            - **8-Source Speed Optimization & Incremental Streaming / 八源测速提速与慢源隔离**: Per-source timeout isolation, bounded concurrent track parsing, fast-fail probing, and `EndpointHealthTracker` circuit breakers stream fast sources immediately without waiting on slow ones.
-            - **Full-Flow Async Progress Bars / 全流程异步加载进度条**: Live progress bars and status badges across multi-source search, playlist/episode loading, downloads (including HLS segments), and startup FFmpeg check/install.
-            - **Startup Environment Check & FFmpeg Auto-Setup / 启动自检与 FFmpeg 自动安装**: Automatically checks runtime paths and installs `ffmpeg.exe` into `%LOCALAPPDATA%\zusic\bin` via Mainland China friendly mirrors (`npmmirror` -> `gh-proxy`) if missing (pure-Rust ZIP/binary handling, live progress, zero console windows).
-            - **6-Crate Modular Architecture**: `zusic-core`, `zusic-net`, `zusic-sources`, `zusic-download`, `zusic-app`, `zusic-gui`.
-            - **8 Built-in Sources**: NetEase Cloud Music, QQ Music, Kugou Music, Kuwo Music, Migu Music, Qianqian Music, Bilibili, and Ximalaya (plus 6 playlist parsers and Ximalaya episodes).
-            - **Async Download & Tagging Pipeline**: Dynamic concurrency, `.part` atomic writes, HLS segment assembly, `lofty` metadata/artwork tagging, ASF WMA fallback, and `.lrc` sidecar export.
-            - **Verified Baseline**: Automated workspace test suite (`cargo test --workspace`) passing.
+          body_path: release-meta/RELEASE_NOTES.md
           generate_release_notes: true
           files: release-assets/*

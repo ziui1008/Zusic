@@ -1,6 +1,8 @@
 //! Search Results tab with 10-column checkable table, 180x180 cover inspector + 64-entry LRU, and episode/detail triggers.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 
 use egui_extras::{Column, TableBuilder};
 use zusic_app::ZusicAppService;
@@ -14,6 +16,23 @@ use crate::theme::{
 
 pub const MAX_COVER_CACHE: usize = 64;
 pub const COVER_BOX_SIZE: [f32; 2] = [180.0, 180.0];
+const MAX_CONCURRENT_COVER_DECODES: usize = 2;
+
+struct DecodedCoverResult {
+    generation: u64,
+    identifier: String,
+    image: Option<egui::ColorImage>,
+}
+
+fn decode_cover_thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(180, 180).to_rgba8();
+    let (w, h) = thumb.dimensions();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        thumb.as_raw(),
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoverDisplayState {
@@ -255,6 +274,11 @@ pub struct SearchTab {
     pub cover_display: CoverDisplayState,
     pub progress: SearchProgressState,
     cover_textures: HashMap<String, egui::TextureHandle>,
+    decode_tx: mpsc::Sender<DecodedCoverResult>,
+    decode_rx: mpsc::Receiver<DecodedCoverResult>,
+    pending_decodes: HashSet<String>,
+    active_decode_workers: Arc<AtomicUsize>,
+    decode_generation: u64,
 }
 
 impl Default for SearchTab {
@@ -265,6 +289,7 @@ impl Default for SearchTab {
 
 impl SearchTab {
     pub fn new() -> Self {
+        let (decode_tx, decode_rx) = mpsc::channel();
         Self {
             songs: Vec::new(),
             checked: Vec::new(),
@@ -275,6 +300,11 @@ impl SearchTab {
             cover_display: CoverDisplayState::Empty,
             progress: SearchProgressState::default(),
             cover_textures: HashMap::new(),
+            decode_tx,
+            decode_rx,
+            pending_decodes: HashSet::new(),
+            active_decode_workers: Arc::new(AtomicUsize::new(0)),
+            decode_generation: 0,
         }
     }
 
@@ -286,6 +316,8 @@ impl SearchTab {
         self.active_cover_id = None;
         self.cover_cache.clear();
         self.cover_textures.clear();
+        self.pending_decodes.clear();
+        self.decode_generation = self.decode_generation.wrapping_add(1);
         self.cover_display = CoverDisplayState::Empty;
         self.progress.begin(search_id, keyword, sources);
     }
@@ -326,8 +358,8 @@ impl SearchTab {
             })
             .collect();
 
-        self.focused_index = focused_key
-            .and_then(|fk| self.songs.iter().position(|s| song_identity_key(s) == fk));
+        self.focused_index =
+            focused_key.and_then(|fk| self.songs.iter().position(|s| song_identity_key(s) == fk));
 
         if self.focused_index.is_none() {
             self.active_cover_id = None;
@@ -343,6 +375,8 @@ impl SearchTab {
         self.active_cover_id = None;
         self.cover_cache.clear();
         self.cover_textures.clear();
+        self.pending_decodes.clear();
+        self.decode_generation = self.decode_generation.wrapping_add(1);
         self.cover_display = CoverDisplayState::Empty;
     }
 
@@ -461,7 +495,10 @@ impl SearchTab {
             .collect()
     }
 
-    pub fn enqueue_selected(&self, service: &ZusicAppService) -> Result<Vec<DownloadTask>, AppError> {
+    pub fn enqueue_selected(
+        &self,
+        service: &ZusicAppService,
+    ) -> Result<Vec<DownloadTask>, AppError> {
         let mut chosen = self.checked_songs();
         if chosen.is_empty() {
             if let Some(focused) = self.focused_song() {
@@ -478,36 +515,87 @@ impl SearchTab {
         self.active_cover_id = None;
         self.cover_cache.clear();
         self.cover_textures.clear();
+        self.pending_decodes.clear();
+        self.decode_generation = self.decode_generation.wrapping_add(1);
         self.cover_display = CoverDisplayState::Empty;
     }
 
-    fn get_or_decode_texture(
+    pub fn has_pending_cover_decode(&self) -> bool {
+        !self.pending_decodes.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn has_decoded_texture(&self, identifier: &str) -> bool {
+        self.cover_textures.contains_key(identifier)
+    }
+
+    pub fn schedule_cover_decode(
         &mut self,
-        ctx: &egui::Context,
+        ctx: Option<&egui::Context>,
         identifier: &str,
         bytes: &[u8],
-    ) -> Option<egui::TextureHandle> {
-        if let Some(tex) = self.cover_textures.get(identifier) {
-            return Some(tex.clone());
+    ) {
+        if self.cover_textures.contains_key(identifier) || self.pending_decodes.contains(identifier)
+        {
+            return;
         }
-        let img = image::load_from_memory(bytes).ok()?;
-        let thumb = img.thumbnail(180, 180).to_rgba8();
-        let (w, h) = thumb.dimensions();
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-            [w as usize, h as usize],
-            thumb.as_raw(),
-        );
-        let handle = ctx.load_texture(
-            format!("cover_{identifier}"),
-            color_image,
-            egui::TextureOptions::LINEAR,
-        );
-        self.cover_textures
-            .insert(identifier.to_string(), handle.clone());
-        Some(handle)
+        if self.active_decode_workers.load(Ordering::Acquire) >= MAX_CONCURRENT_COVER_DECODES {
+            return;
+        }
+        self.pending_decodes.insert(identifier.to_string());
+        self.active_decode_workers.fetch_add(1, Ordering::AcqRel);
+
+        let generation = self.decode_generation;
+        let id_owned = identifier.to_string();
+        let bytes_owned = bytes.to_vec();
+        let tx = self.decode_tx.clone();
+        let workers = Arc::clone(&self.active_decode_workers);
+        let ctx_opt = ctx.cloned();
+
+        std::thread::spawn(move || {
+            let image = decode_cover_thumbnail(&bytes_owned);
+            let _ = tx.send(DecodedCoverResult {
+                generation,
+                identifier: id_owned,
+                image,
+            });
+            workers.fetch_sub(1, Ordering::AcqRel);
+            if let Some(egui_ctx) = ctx_opt {
+                egui_ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn poll_decoded_covers(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.decode_rx.try_recv() {
+            if res.generation != self.decode_generation {
+                continue;
+            }
+            self.pending_decodes.remove(&res.identifier);
+            match res.image {
+                Some(color_image) => {
+                    if self.cover_cache.contains_key(&res.identifier) {
+                        let handle = ctx.load_texture(
+                            format!("cover_{}", res.identifier),
+                            color_image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.cover_textures.insert(res.identifier, handle);
+                    }
+                }
+                None => {
+                    self.cover_cache.remove(&res.identifier);
+                    self.cover_textures.remove(&res.identifier);
+                    if self.active_cover_id.as_deref() == Some(res.identifier.as_str()) {
+                        self.cover_display = CoverDisplayState::Invalid;
+                    }
+                }
+            }
+        }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, service: &ZusicAppService) -> SearchTabAction {
+        self.poll_decoded_covers(ui.ctx());
         let mut action = SearchTabAction::None;
 
         // Toolbar
@@ -565,9 +653,8 @@ impl SearchTab {
                                 );
                             }
                             Err(err) => {
-                                action = SearchTabAction::Status(format!(
-                                    "加入下载队列失败: {err}"
-                                ));
+                                action =
+                                    SearchTabAction::Status(format!("加入下载队列失败: {err}"));
                             }
                         }
                     }
@@ -680,9 +767,24 @@ impl SearchTab {
                                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                                 .column(Column::initial(34.0).at_least(28.0).clip(true)) // Pick
                                 .column(Column::initial(32.0).at_least(26.0).clip(true)) // #
-                                .column(Column::initial(150.0).at_least(80.0).resizable(true).clip(true)) // Title
-                                .column(Column::initial(96.0).at_least(60.0).resizable(true).clip(true)) // Artists
-                                .column(Column::initial(96.0).at_least(60.0).resizable(true).clip(true)) // Album
+                                .column(
+                                    Column::initial(150.0)
+                                        .at_least(80.0)
+                                        .resizable(true)
+                                        .clip(true),
+                                ) // Title
+                                .column(
+                                    Column::initial(96.0)
+                                        .at_least(60.0)
+                                        .resizable(true)
+                                        .clip(true),
+                                ) // Artists
+                                .column(
+                                    Column::initial(96.0)
+                                        .at_least(60.0)
+                                        .resizable(true)
+                                        .clip(true),
+                                ) // Album
                                 .column(Column::initial(56.0).at_least(46.0).clip(true)) // Duration
                                 .column(Column::initial(64.0).at_least(50.0).clip(true)) // Size
                                 .column(Column::initial(48.0).at_least(40.0).clip(true)) // Format
@@ -690,8 +792,16 @@ impl SearchTab {
                                 .column(Column::remainder().at_least(50.0).clip(true)) // Episodes
                                 .header(24.0, |mut header| {
                                     for title in [
-                                        "选", " #", "歌曲名", "歌手", "专辑", "时长",
-                                        "大小", "格式", "来源", "剧集",
+                                        "选",
+                                        " #",
+                                        "歌曲名",
+                                        "歌手",
+                                        "专辑",
+                                        "时长",
+                                        "大小",
+                                        "格式",
+                                        "来源",
+                                        "剧集",
                                     ] {
                                         header.col(|ui| {
                                             ui.strong(title.trim_start());
@@ -716,7 +826,10 @@ impl SearchTab {
                                             .as_deref()
                                             .map(|s| s.to_ascii_uppercase())
                                             .unwrap_or_else(|| {
-                                                if song.episodes.as_ref().is_some_and(|e| !e.is_empty())
+                                                if song
+                                                    .episodes
+                                                    .as_ref()
+                                                    .is_some_and(|e| !e.is_empty())
                                                 {
                                                     "专辑/剧集".to_string()
                                                 } else {
@@ -830,10 +943,17 @@ impl SearchTab {
                                             _ => None,
                                         };
                                         if let Some(identifier) = loaded_id {
-                                            let tex_opt = if let Some(existing) =
-                                                self.cover_textures.get(&identifier)
+                                            if let Some(tex) =
+                                                self.cover_textures.get(&identifier).cloned()
                                             {
-                                                Some(existing.clone())
+                                                ui.centered_and_justified(|ui| {
+                                                    ui.add(egui::Image::new(&tex).max_size(
+                                                        egui::vec2(
+                                                            COVER_BOX_SIZE[0],
+                                                            COVER_BOX_SIZE[1],
+                                                        ),
+                                                    ));
+                                                });
                                             } else {
                                                 let bytes_opt = match &self.cover_display {
                                                     CoverDisplayState::Loaded { bytes, .. } => {
@@ -841,33 +961,17 @@ impl SearchTab {
                                                     }
                                                     _ => None,
                                                 };
-                                                bytes_opt.and_then(|bytes| {
-                                                    self.get_or_decode_texture(
-                                                        ui.ctx(),
+                                                if let Some(bytes) = bytes_opt {
+                                                    self.schedule_cover_decode(
+                                                        Some(ui.ctx()),
                                                         &identifier,
                                                         &bytes,
-                                                    )
-                                                })
-                                            };
-                                            if let Some(tex) = tex_opt {
-                                                ui.centered_and_justified(|ui| {
-                                                    ui.add(
-                                                        egui::Image::new(&tex).max_size(
-                                                            egui::vec2(
-                                                                COVER_BOX_SIZE[0],
-                                                                COVER_BOX_SIZE[1],
-                                                            ),
-                                                        ),
                                                     );
-                                                });
-                                            } else {
-                                                self.cover_cache.remove(&identifier);
-                                                self.cover_textures.remove(&identifier);
-                                                self.cover_display = CoverDisplayState::Invalid;
+                                                }
                                                 ui.centered_and_justified(|ui| {
                                                     ui.colored_label(
-                                                        Palette::DANGER,
-                                                        "封面无效",
+                                                        Palette::TEXT_SECONDARY,
+                                                        "封面解码中...",
                                                     );
                                                 });
                                             }
@@ -918,10 +1022,7 @@ impl SearchTab {
                                     format!("ID: {}", song.identifier.as_deref().unwrap_or("-")),
                                     format!(
                                         "格式: {}",
-                                        song.ext
-                                            .as_deref()
-                                            .unwrap_or("-")
-                                            .to_ascii_uppercase()
+                                        song.ext.as_deref().unwrap_or("-").to_ascii_uppercase()
                                     ),
                                 ];
                                 if let Some(br) = song.bitrate {

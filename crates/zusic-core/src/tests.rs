@@ -11,7 +11,12 @@ use crate::*;
 #[test]
 fn test_dependency_boundaries_via_cargo_metadata() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_manifest = manifest_dir.parent().unwrap().parent().unwrap().join("Cargo.toml");
+    let workspace_manifest = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("Cargo.toml");
 
     let mut cmd = cargo_metadata::MetadataCommand::new();
     cmd.manifest_path(&workspace_manifest);
@@ -70,10 +75,7 @@ fn test_enums_and_app_error() {
         Some("NeteaseMusicClient"),
     );
     assert_eq!(err_with_src.code, ErrorCode::NetworkError);
-    assert_eq!(
-        err_with_src.source.as_deref(),
-        Some("NeteaseMusicClient")
-    );
+    assert_eq!(err_with_src.source.as_deref(), Some("NeteaseMusicClient"));
     assert_eq!(
         err_with_src.to_string(),
         "[NeteaseMusicClient] network_error: timeout"
@@ -439,9 +441,7 @@ fn test_request_playlist_and_download_task_models() {
 #[test]
 fn test_config_persistence_and_proxy_graceful_fallback() {
     assert!(default_work_dir().ends_with("zusic_outputs"));
-    assert!(default_config_path()
-        .to_string_lossy()
-        .contains("zusic"));
+    assert!(default_config_path().to_string_lossy().contains("zusic"));
 
     let proxy_cfg = ProxyConfig {
         auto_set_proxies: true,
@@ -495,7 +495,10 @@ fn test_config_persistence_and_proxy_graceful_fallback() {
     assert_eq!(loaded.search_size_per_source, 12);
     assert_eq!(loaded.default_threads, 8);
     assert_eq!(loaded.proxy.http, "http://127.0.0.1:7890");
-    assert_eq!(loaded.effective_search_size(Some("NeteaseMusicClient"), None), 15);
+    assert_eq!(
+        loaded.effective_search_size(Some("NeteaseMusicClient"), None),
+        15
+    );
     assert_eq!(
         loaded.effective_search_size(Some("NeteaseMusicClient"), Some(3)),
         3
@@ -725,9 +728,7 @@ fn test_logging_ring_buffer_file_and_windows_null_handle_safety() {
 
     let events = bus.drain(20);
     assert_eq!(events.len(), 8);
-    assert!(events
-        .iter()
-        .all(|ev| matches!(ev, AppEvent::Log { .. })));
+    assert!(events.iter().all(|ev| matches!(ev, AppEvent::Log { .. })));
 
     let log_text = fs::read_to_string(tmp.path().join("app.log")).unwrap();
     assert!(log_text.contains("log line 7"));

@@ -20,9 +20,9 @@ use zusic_sources::crypto_kugou::{
 use zusic_sources::crypto_kuwo::{SECRET_KEY_LYRIC, SECRET_KEY_SONG};
 use zusic_sources::third_party::sign_qqovo_request;
 use zusic_sources::{
-    python_json_dumps_ascii, znnu_aes_gcm_decrypt, znnu_sign_params, Credential,
-    EapiCryptoUtils, KugouCryptoUtils, KuwoCryptoUtils, MiguAdapter, QQCryptoUtils,
-    QianqianAdapter, WeapiCryptoUtils, XimalayaAdapter,
+    python_json_dumps_ascii, znnu_aes_gcm_decrypt, znnu_sign_params, Credential, EapiCryptoUtils,
+    KugouCryptoUtils, KuwoCryptoUtils, MiguAdapter, QQCryptoUtils, QianqianAdapter,
+    WeapiCryptoUtils, XimalayaAdapter,
 };
 
 fn golden_path(filename: &str) -> PathBuf {
@@ -190,9 +190,7 @@ fn test_golden_crypto_netease() {
 
         let random_enc = WeapiCryptoUtils::encrypt_params(payload);
         assert!(
-            random_enc
-                .get("params")
-                .is_some_and(|s| !s.is_empty()),
+            random_enc.get("params").is_some_and(|s| !s.is_empty()),
             "WEAPI random encrypt_params missing params for {name}"
         );
         assert!(
@@ -215,7 +213,10 @@ fn test_golden_crypto_qq() {
         let name = case["name"].as_str().unwrap();
         let expected = case["expected_sign"].as_str().unwrap();
         let got = QQCryptoUtils::sign(&case["request"]);
-        assert!(got.starts_with("zzc"), "QQ sign missing zzc prefix for {name}");
+        assert!(
+            got.starts_with("zzc"),
+            "QQ sign missing zzc prefix for {name}"
+        );
         assert_eq!(got, expected, "QQ sign mismatch for {name}");
     }
 
@@ -224,7 +225,11 @@ fn test_golden_crypto_qq() {
         let s = case["s"].as_str().unwrap();
         let h = case["h"].as_u64().unwrap() as u32;
         let expected = case["expected"].as_u64().unwrap() as u32;
-        assert_eq!(QQCryptoUtils::hash33(s, h), expected, "hash33 mismatch for {s}");
+        assert_eq!(
+            QQCryptoUtils::hash33(s, h),
+            expected,
+            "hash33 mismatch for {s}"
+        );
     }
 
     // 3. calc_md5
@@ -279,7 +284,10 @@ fn test_golden_crypto_kugou() {
         KUGOU_SIG_WEB_SECRET,
         c["signature_web_secret"].as_str().unwrap()
     );
-    assert_eq!(KUGOU_SIGN_KEY_SECRET, c["sign_key_secret"].as_str().unwrap());
+    assert_eq!(
+        KUGOU_SIGN_KEY_SECRET,
+        c["sign_key_secret"].as_str().unwrap()
+    );
     assert_eq!(
         KUGOU_SIG_ANDROID_SECRET,
         c["signature_android_secret"].as_str().unwrap()
@@ -570,10 +578,7 @@ fn test_golden_text_and_paths() {
             Some(case["expected_host"].as_str().unwrap())
         );
         if let Some(m) = case["matches_netease"].as_bool() {
-            assert_eq!(
-                host_matches_suffix(host.as_deref(), NETEASE_MUSIC_HOSTS),
-                m
-            );
+            assert_eq!(host_matches_suffix(host.as_deref(), NETEASE_MUSIC_HOSTS), m);
         }
         if let Some(m) = case["matches_qq"].as_bool() {
             assert_eq!(host_matches_suffix(host.as_deref(), QQ_MUSIC_HOSTS), m);

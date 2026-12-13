@@ -26,7 +26,10 @@ fn default_bilibili_headers() -> BTreeMap<String, String> {
         "\"Not A(Brand\";v=\"99\", \"Microsoft Edge\";v=\"121\", \"Chromium\";v=\"121\""
             .to_string(),
     );
-    h.insert("Referer".to_string(), "https://www.bilibili.com/".to_string());
+    h.insert(
+        "Referer".to_string(),
+        "https://www.bilibili.com/".to_string(),
+    );
     h.insert("Sec-Ch-Ua-Mobile".to_string(), "?0".to_string());
     h.insert("Sec-Ch-Ua-Platform".to_string(), "\"Windows\"".to_string());
     h.insert("Cache-Control".to_string(), "max-age=0".to_string());
@@ -70,7 +73,10 @@ fn default_bilibili_cookies() -> BTreeMap<String, String> {
     c.insert("header_theme_version".to_string(), "CLOSE".to_string());
     c.insert("CURRENT_QUALITY".to_string(), "80".to_string());
     c.insert("enable_web_push".to_string(), "DISABLE".to_string());
-    c.insert("buvid_fp".to_string(), "52ad4773acad74caefdb23875d5217cd".to_string());
+    c.insert(
+        "buvid_fp".to_string(),
+        "52ad4773acad74caefdb23875d5217cd".to_string(),
+    );
     c.insert("PVID".to_string(), "1".to_string());
     c.insert(
         "CURRENT_PID".to_string(),
@@ -82,7 +88,10 @@ fn default_bilibili_cookies() -> BTreeMap<String, String> {
     c.insert("rpdid".to_string(), "|(JY))RmR~|u0J'uY~YkuJ~Ru".to_string());
     c.insert("buvid_fp_plain".to_string(), "undefined".to_string());
     c.insert("home_feed_column".to_string(), "5".to_string());
-    c.insert("fingerprint".to_string(), "847f1839b443252d91ff0df7465fa8d9".to_string());
+    c.insert(
+        "fingerprint".to_string(),
+        "847f1839b443252d91ff0df7465fa8d9".to_string(),
+    );
     c.insert("LIVE_BUVID".to_string(), "AUTO8716766313471956".to_string());
     c.insert("hit-new-style-dyn".to_string(), "1".to_string());
     c
@@ -255,9 +264,8 @@ impl BilibiliAdapter {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let root_title =
-            json_as_string(safe_extract_from_dict(&view_json, &["data", "title"]))
-                .unwrap_or_default();
+        let root_title = json_as_string(safe_extract_from_dict(&view_json, &["data", "title"]))
+            .unwrap_or_default();
 
         let cand_limit = if ctx.config.strict_limit_search_size_per_page {
             (page_size * 2).clamp(4, 12)
@@ -442,10 +450,11 @@ impl SourceAdapter for BilibiliAdapter {
                             )
                             .await?;
                         let json_val = resp2json(&resp.bytes().await?);
-                        let videos: Vec<Value> = safe_extract_from_dict(&json_val, &["data", "result"])
-                            .and_then(|v| v.as_array())
-                            .map(|arr| arr.iter().filter(|v| v.is_object()).cloned().collect())
-                            .unwrap_or_default();
+                        let videos: Vec<Value> =
+                            safe_extract_from_dict(&json_val, &["data", "result"])
+                                .and_then(|v| v.as_array())
+                                .map(|arr| arr.iter().filter(|v| v.is_object()).cloned().collect())
+                                .unwrap_or_default();
 
                         let ctx_c = ctx.clone();
                         let ro_c = req_ov.clone();

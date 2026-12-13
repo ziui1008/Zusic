@@ -13,9 +13,9 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use zusic_app::{
-    AdapterContext, HttpTransport, MockTransport, ZusicAppService, ProgressCallback,
-    RecordedRequest, SearchOptions, SourceAdapter, SourceMetadata, SourceRegistry,
-    TransportRequest, TransportResponse, MAINSTREAM_FIVE_IDS,
+    AdapterContext, HttpTransport, MockTransport, ProgressCallback, RecordedRequest, SearchOptions,
+    SourceAdapter, SourceMetadata, SourceRegistry, TransportRequest, TransportResponse,
+    ZusicAppService, MAINSTREAM_FIVE_IDS,
 };
 use zusic_core::{
     AppConfig, AppError, AppEvent, AudioProbeResult, CookieInput, ErrorCode, EventBus,
@@ -134,10 +134,7 @@ impl MockTransportRouter {
 
         let mut mg_mp3 = b"ID3".to_vec();
         mg_mp3.extend(vec![0x04; 3072]);
-        audio_map.insert(
-            "https://cdn.example.com/migu_track.mp3".to_string(),
-            mg_mp3,
-        );
+        audio_map.insert("https://cdn.example.com/migu_track.mp3".to_string(), mg_mp3);
 
         let mut qn_mp3 = b"ID3".to_vec();
         qn_mp3.extend(vec![0x05; 3072]);
@@ -750,9 +747,18 @@ fn test_multi_source_keyword_search_mainstream_sources_and_events() {
             song.with_valid_download_url(),
             "{sid} missing valid download URL"
         );
-        assert!(song.song_name.as_deref().is_some_and(|n| !n.is_empty() && n != "NULL"));
-        assert!(song.singers.as_deref().is_some_and(|n| !n.is_empty() && n != "NULL"));
-        assert!(song.album.as_deref().is_some_and(|n| !n.is_empty() && n != "NULL"));
+        assert!(song
+            .song_name
+            .as_deref()
+            .is_some_and(|n| !n.is_empty() && n != "NULL"));
+        assert!(song
+            .singers
+            .as_deref()
+            .is_some_and(|n| !n.is_empty() && n != "NULL"));
+        assert!(song
+            .album
+            .as_deref()
+            .is_some_and(|n| !n.is_empty() && n != "NULL"));
         assert!(song.duration_s.is_some_and(|d| d > 0));
         assert!(song.duration.as_deref().is_some_and(|d| d != "-:-:-"));
         assert!(song.file_size_bytes.is_some_and(|b| b > 0));
@@ -1022,10 +1028,7 @@ fn test_batch_and_multi_episode_download_with_config_overrides_and_concurrency()
                 "parse_val".to_string(),
             )])),
             download_cookies: CookieInput::Raw("d_ck=dl_val; extra=1".to_string()),
-            proxies: BTreeMap::from([(
-                "https".to_string(),
-                "http://127.0.0.1:9999".to_string(),
-            )]),
+            proxies: BTreeMap::from([("https".to_string(), "http://127.0.0.1:9999".to_string())]),
             ..Default::default()
         },
     );
@@ -1150,10 +1153,12 @@ fn test_batch_and_multi_episode_download_with_config_overrides_and_concurrency()
         assert!(fs::metadata(out_path).unwrap().len() > 0);
         assert!(out_path.starts_with(&out_dir_1));
         assert!(
-            !out_path.with_extension(format!(
-                "{}.part",
-                out_path.extension().unwrap_or_default().to_string_lossy()
-            )).exists(),
+            !out_path
+                .with_extension(format!(
+                    "{}.part",
+                    out_path.extension().unwrap_or_default().to_string_lossy()
+                ))
+                .exists(),
             "leftover .part file found for {}",
             out_path.display()
         );
@@ -1190,11 +1195,17 @@ fn test_batch_and_multi_episode_download_with_config_overrides_and_concurrency()
     let recorded = router.recorded();
     let ne_search_reqs: Vec<_> = recorded
         .iter()
-        .filter(|r| r.url.starts_with("https://music.163.com/api/cloudsearch/pc"))
+        .filter(|r| {
+            r.url
+                .starts_with("https://music.163.com/api/cloudsearch/pc")
+        })
         .collect();
     assert!(!ne_search_reqs.is_empty());
     assert_eq!(
-        ne_search_reqs[0].headers.get("X-Global-App").map(String::as_str),
+        ne_search_reqs[0]
+            .headers
+            .get("X-Global-App")
+            .map(String::as_str),
         Some("global-v1")
     );
     assert_eq!(
@@ -1205,7 +1216,10 @@ fn test_batch_and_multi_episode_download_with_config_overrides_and_concurrency()
         Some("netease-custom")
     );
     assert_eq!(
-        ne_search_reqs[0].cookies.get("global_ck").map(String::as_str),
+        ne_search_reqs[0]
+            .cookies
+            .get("global_ck")
+            .map(String::as_str),
         Some("gval")
     );
     assert_eq!(
@@ -1277,7 +1291,9 @@ fn test_batch_and_multi_episode_download_with_config_overrides_and_concurrency()
     );
     let t2 = svc.get_download_task(&t2_id).unwrap();
     assert_eq!(
-        Path::new(t2.output_path.as_ref().unwrap()).parent().unwrap(),
+        Path::new(t2.output_path.as_ref().unwrap())
+            .parent()
+            .unwrap(),
         out_dir_2.as_path()
     );
 
@@ -1503,7 +1519,10 @@ fn test_extensibility_register_custom_source_adapter_and_execute_via_service() {
     let custom_audio_clone = custom_audio.clone();
 
     let transport = Arc::new(MockTransport::new(move |req: &TransportRequest| {
-        if req.url.starts_with("https://custom.music.example/api/search") {
+        if req
+            .url
+            .starts_with("https://custom.music.example/api/search")
+        {
             let mut headers = BTreeMap::new();
             headers.insert("Content-Type".to_string(), "application/json".to_string());
             return Ok(TransportResponse::from_bytes(
@@ -1792,9 +1811,9 @@ fn test_incremental_search_source_completed_and_per_source_timeout_isolation() {
     let rest_events = drain_events_until(
         svc.event_bus(),
         |evs| {
-            evs.iter().any(|e| {
-                matches!(e, AppEvent::SearchCompleted { search_id, .. } if search_id == &op_id)
-            })
+            evs.iter().any(
+                |e| matches!(e, AppEvent::SearchCompleted { search_id, .. } if search_id == &op_id),
+            )
         },
         Duration::from_secs(5),
     );
@@ -1816,7 +1835,10 @@ fn test_incremental_search_source_completed_and_per_source_timeout_isolation() {
             } if search_id == &op_id && source == "SlowSource"
         )
     });
-    assert!(slow_timed_out, "SlowSource must emit SearchSourceCompleted with timed_out=true");
+    assert!(
+        slow_timed_out,
+        "SlowSource must emit SearchSourceCompleted with timed_out=true"
+    );
 
     let completed = all_events
         .iter()
@@ -1909,6 +1931,7 @@ fn test_env_check_progress_and_initial_playlist_progress_events() {
         })
         .registry(registry)
         .tools_dir(tools_dir)
+        .env_search_exe_dir(false)
         .env_search_system_path(false)
         .env_verify_exec(false)
         .build();
@@ -1917,7 +1940,10 @@ fn test_env_check_progress_and_initial_playlist_progress_events() {
     svc.start_environment_check().unwrap();
     let env_events = drain_events_until(
         svc.event_bus(),
-        |evs| evs.iter().any(|e| matches!(e, AppEvent::EnvCheckCompleted { .. })),
+        |evs| {
+            evs.iter()
+                .any(|e| matches!(e, AppEvent::EnvCheckCompleted { .. }))
+        },
         Duration::from_secs(5),
     );
     let progress_steps: Vec<(usize, usize)> = env_events
