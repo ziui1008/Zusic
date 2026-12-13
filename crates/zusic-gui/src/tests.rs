@@ -1788,6 +1788,7 @@ fn test_modern_accent_persistence_playback_queue_and_immersive_lyrics_render() {
         volume: 0.75,
         muted: false,
         can_seek: true,
+        ended_naturally: false,
         error: None,
     });
     app.player_bar.lyrics_panel_open = true;
@@ -1802,5 +1803,168 @@ fn test_modern_accent_persistence_playback_queue_and_immersive_lyrics_render() {
 
     app.set_theme_mode(ThemeMode::Light, Some(&egui_ctx));
     app.set_accent_color(AccentColor::Ocean, Some(&egui_ctx));
+    app.shutdown();
+}
+
+#[test]
+fn test_p0_auto_advance_on_natural_end_and_gui_p1_regressions() {
+    use crate::player_bar::PlayMode;
+    use zusic_core::{AppEvent, PlaybackSnapshot, PlaybackStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let songs = vec![
+        make_song(
+            "NeteaseMusicClient",
+            "Track One",
+            "auto_1",
+            "https://t/1.mp3",
+        ),
+        make_song("QQMusicClient", "Track Two", "auto_2", "https://t/2.mp3"),
+    ];
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    app.search_tab
+        .set_results(songs.clone(), "test".to_string());
+    app.player_bar.set_queue(songs.clone(), 0);
+    app.player_bar.play_mode = PlayMode::ListLoop;
+
+    // 1. Playing -> natural Idle (with position_ms reset to 0 by AudioPlayer!) via EventBus
+    app.handle_event(AppEvent::PlaybackStateChanged {
+        timestamp: 1.0,
+        snapshot: Box::new(PlaybackSnapshot {
+            status: PlaybackStatus::Playing,
+            song: Some(songs[0].clone()),
+            position_ms: 179_500,
+            duration_ms: Some(180_000),
+            volume: 0.85,
+            muted: false,
+            can_seek: true,
+            ended_naturally: false,
+            error: None,
+        }),
+    });
+    assert!(!app.player_bar.take_pending_auto_advance());
+
+    app.handle_event(AppEvent::PlaybackStateChanged {
+        timestamp: 2.0,
+        snapshot: Box::new(PlaybackSnapshot {
+            status: PlaybackStatus::Idle,
+            song: Some(songs[0].clone()),
+            position_ms: 0,
+            duration_ms: Some(180_000),
+            volume: 0.85,
+            muted: false,
+            can_seek: false,
+            ended_naturally: true,
+            error: None,
+        }),
+    });
+    assert!(
+        app.player_bar.take_pending_auto_advance(),
+        "natural EOF via EventBus must latch auto-advance even when position_ms resets to 0"
+    );
+    // Repeated sync with same ended snapshot must not double-fire
+    assert!(!app.player_bar.sync_snapshot(PlaybackSnapshot {
+        status: PlaybackStatus::Idle,
+        song: Some(songs[0].clone()),
+        position_ms: 0,
+        duration_ms: Some(180_000),
+        volume: 0.85,
+        muted: false,
+        can_seek: false,
+        ended_naturally: true,
+        error: None,
+    }));
+    let next = app.player_bar.next_song(false).unwrap();
+    assert_eq!(next.song_name.as_deref(), Some("Track Two"));
+
+    // 2. Manual stop must NEVER latch auto-advance
+    app.player_bar.sync_snapshot(PlaybackSnapshot {
+        status: PlaybackStatus::Playing,
+        song: Some(songs[1].clone()),
+        position_ms: 50_000,
+        duration_ms: Some(180_000),
+        volume: 0.85,
+        muted: false,
+        can_seek: true,
+        ended_naturally: false,
+        error: None,
+    });
+    app.stop_preview();
+    assert!(!app.player_bar.take_pending_auto_advance());
+
+    // 3. Esc Z-Order: closes queue_popup_open BEFORE lyrics_panel_open, and closes source_picker_open
+    let egui_ctx = egui::Context::default();
+    app.player_bar.lyrics_panel_open = true;
+    app.player_bar.queue_popup_open = true;
+    app.source_picker_open = true;
+    let esc_input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = egui_ctx.run(esc_input.clone(), |ctx| {
+        app.handle_global_shortcuts(ctx);
+    });
+    assert!(!app.player_bar.queue_popup_open);
+    assert!(app.source_picker_open);
+    assert!(app.player_bar.lyrics_panel_open);
+
+    let _ = egui_ctx.run(esc_input.clone(), |ctx| {
+        app.handle_global_shortcuts(ctx);
+    });
+    assert!(!app.source_picker_open);
+    assert!(app.player_bar.lyrics_panel_open);
+
+    let _ = egui_ctx.run(esc_input, |ctx| {
+        app.handle_global_shortcuts(ctx);
+    });
+    assert!(!app.player_bar.lyrics_panel_open);
+
+    // 4. Failed cover fetch removes identifier from requested_covers so retries can succeed
+    app.search_tab.handle_cover_fetched(
+        "src:fail1",
+        "https://img.test/1.jpg",
+        &[],
+        Some("timeout"),
+    );
+    let song_with_cover = SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        identifier: Some("fail1".to_string()),
+        cover_url: Some("https://img.test/1.jpg".to_string()),
+        ..Default::default()
+    };
+    let _ = app
+        .search_tab
+        .ensure_cover_for_song(&egui_ctx, &app.service, &song_with_cover);
+    app.search_tab.handle_cover_fetched(
+        "NeteaseMusicClient:fail1",
+        "https://img.test/1.jpg",
+        &[],
+        Some("timeout"),
+    );
+    assert!(app
+        .search_tab
+        .cover_texture_for_song(&song_with_cover)
+        .is_none());
+
     app.shutdown();
 }

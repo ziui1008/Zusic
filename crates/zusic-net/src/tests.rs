@@ -1176,3 +1176,168 @@ async fn test_http_client_bootstrap_ttl_cache_expiry_and_isolation() {
     client_a.close();
     assert!(client_a.get_cached_value("long").is_none());
 }
+
+#[tokio::test]
+async fn test_p0_isolated_cookies_strip_request_overrides_and_tls_fallback_hardening() {
+    use zusic_core::RequestOverrides;
+
+    // 1. isolate_cookies must strip caller request_overrides cookies & Authorization header
+    let transport = Arc::new(MockTransport::new(|req| {
+        Ok(TransportResponse::from_bytes(
+            200,
+            req.url.clone(),
+            BTreeMap::new(),
+            b"ok".to_vec(),
+        ))
+    }));
+    let client = HttpClient::with_transport(
+        AppConfig::default(),
+        Arc::clone(&transport) as Arc<dyn HttpTransport>,
+    );
+    let mut ro = RequestOverrides {
+        cookies: Some(CookieInput::Raw("MUSIC_U=caller_secret".to_string())),
+        ..Default::default()
+    };
+    ro.headers
+        .insert("Authorization".to_string(), "Bearer top_secret".to_string());
+    ro.headers
+        .insert("Cookie".to_string(), "EXTRA=leak".to_string());
+    ro.headers
+        .insert("X-Custom".to_string(), "keep_me".to_string());
+
+    client
+        .get(
+            "https://third-party.example/parse",
+            HttpRequestOptions {
+                phase: RequestPhase::Parse,
+                request_overrides: Some(ro),
+                isolate_cookies: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let rec = transport.recorded_requests();
+    assert_eq!(rec.len(), 1);
+    assert!(rec[0].cookies.is_empty());
+    assert!(!rec[0]
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization")));
+    assert_eq!(
+        rec[0].headers.get("X-Custom").map(String::as_str),
+        Some("keep_me")
+    );
+
+    // 2. Non-TLS error on a URL containing "ssl"/"tls" must NOT trigger tls_fallback
+    let url_ssl_calls = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let url_ssl_calls_c = Arc::clone(&url_ssl_calls);
+    let url_ssl_transport = Arc::new(MockTransport::new(move |req| {
+        url_ssl_calls_c.lock().unwrap().push(req.verify_tls);
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("HTTP request error for {}: connection timed out", req.url),
+        ))
+    }));
+    let url_ssl_client = HttpClient::with_transport(
+        AppConfig {
+            max_retries: 1,
+            ..Default::default()
+        },
+        url_ssl_transport,
+    );
+    let err = match url_ssl_client
+        .get(
+            "https://ssl-cdn.example.com/tls/track.mp3",
+            HttpRequestOptions {
+                tls_fallback: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("expected network timeout error without tls fallback"),
+    };
+    assert_eq!(err.code, ErrorCode::NetworkError);
+    assert_eq!(
+        *url_ssl_calls.lock().unwrap(),
+        vec![true],
+        "URL containing 'ssl'/'tls' must not trigger insecure TLS fallback"
+    );
+
+    // 3. When real TLS fallback triggers, cookies & Authorization are stripped and Set-Cookie is NOT persisted
+    let fallback_reqs = Arc::new(Mutex::new(Vec::<TransportRequest>::new()));
+    let fallback_reqs_c = Arc::clone(&fallback_reqs);
+    let fallback_transport = Arc::new(MockTransport::new(move |req| {
+        fallback_reqs_c.lock().unwrap().push(req.clone());
+        if req.verify_tls {
+            return Err(AppError::new(
+                ErrorCode::NetworkError,
+                format!("TLS/SSL request error for {}: invalid cert", req.url),
+            ));
+        }
+        let mut resp =
+            TransportResponse::from_bytes(200, req.url.clone(), BTreeMap::new(), b"audio".to_vec());
+        resp.set_cookies
+            .push(("POISON".to_string(), "mitm_cookie".to_string()));
+        Ok(resp)
+    }));
+    let fallback_client = HttpClient::with_transport(
+        AppConfig {
+            max_retries: 1,
+            maintain_session: true,
+            global_cookies: CookieInput::Raw("SESSION=vip_secret".to_string()),
+            ..Default::default()
+        },
+        fallback_transport,
+    );
+    let mut auth_ro = RequestOverrides::default();
+    auth_ro
+        .headers
+        .insert("Authorization".to_string(), "Bearer secret".to_string());
+    let resp = fallback_client
+        .get(
+            "https://broken-cert.example/song.mp3",
+            HttpRequestOptions {
+                request_overrides: Some(auth_ro),
+                tls_fallback: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status_code, 200);
+    let sent = fallback_reqs.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].verify_tls);
+    assert!(!sent[1].verify_tls);
+    assert!(
+        sent[1].cookies.is_empty(),
+        "insecure fallback request must strip cookies"
+    );
+    assert!(
+        !sent[1]
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")),
+        "insecure fallback request must strip Authorization/Cookie headers"
+    );
+
+    // Next verified request must NOT carry poisoned Set-Cookie from the unverified response
+    let _ = fallback_client
+        .get(
+            "https://broken-cert.example/next",
+            HttpRequestOptions {
+                tls_fallback: false,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    let sent_after = fallback_reqs.lock().unwrap().clone();
+    assert!(!sent_after.last().unwrap().cookies.contains_key("POISON"));
+}

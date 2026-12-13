@@ -775,19 +775,6 @@ impl SettingsTab {
                                         );
                                     }
                                 });
-                            ui.add_space(12.0);
-                            ui.label("界面外观：");
-                            egui::ComboBox::from_id_salt("settings_theme_mode")
-                                .selected_text(theme_mode_zh(self.theme_mode))
-                                .show_ui(ui, |ui| {
-                                    for mode in ThemeMode::ALL {
-                                        ui.selectable_value(
-                                            &mut self.theme_mode,
-                                            mode,
-                                            theme_mode_zh(mode),
-                                        );
-                                    }
-                                });
                         });
 
                         ui.horizontal(|ui| {

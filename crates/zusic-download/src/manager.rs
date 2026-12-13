@@ -1059,6 +1059,13 @@ async fn dispatch_loop(
             {
                 skip_task = true;
             } else {
+                // Atomically transition Queued -> Downloading under the state lock before
+                // spawning so duplicate queue_rx entries (e.g. from Queued -> pause -> resume)
+                // can never spawn a second concurrent worker for the same task_id.
+                if let Some(t) = guard.tasks.get_mut(&task_id) {
+                    t.status = TaskStatus::Downloading;
+                    t.updated_at = now_epoch_seconds();
+                }
                 guard.handles.retain(|_, h| !h.is_finished());
                 let st = Arc::clone(&state);
                 let cc = Arc::clone(&concurrency);
@@ -1114,7 +1121,7 @@ async fn run_download_task(
         let Some(task) = guard.tasks.get(&task_id) else {
             return;
         };
-        if matches!(task.status, TaskStatus::Cancelled | TaskStatus::Paused) {
+        if task.status != TaskStatus::Downloading {
             return;
         }
         let out_path = task.output_path.clone();

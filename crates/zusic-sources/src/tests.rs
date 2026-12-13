@@ -3170,3 +3170,147 @@ async fn test_phase2b_resolve_playable_refreshes_url_and_preserves_metadata() {
         Some("https://img.example.com/orig.jpg")
     );
 }
+
+#[tokio::test]
+async fn test_p0_resolve_playable_reads_search_key_and_kuwo_zlib_bomb_rejected() {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    // 1. Kuwo xor_encrypt handles empty key without panicking
+    assert_eq!(KuwoCryptoUtils::xor_encrypt(b"hello", b""), b"hello");
+
+    // 2. Kuwo decode_lyrics rejects >2 MiB zlib bomb safely without OOM
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&vec![b'A'; 3 * 1024 * 1024]).unwrap();
+    let bomb_compressed = enc.finish().unwrap();
+    let mut payload = b"tp=content\r\n\r\n".to_vec();
+    payload.extend_from_slice(&bomb_compressed);
+    assert!(
+        KuwoCryptoUtils::decode_lyrics(&payload, false).is_empty(),
+        "oversized zlib lyric payload must be rejected"
+    );
+
+    // 3. QQ resolve_playable reads `raw_data["search"]` (not only `"search_result"`), preserving albummid & title
+    let (qq_ctx, _) = make_ctx(AppConfig::default(), |req| {
+        if req.url.contains("musicu.fcg") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "music.vkey.GetVkey.UrlGetVkey": {
+                        "data": {
+                            "midurlinfo": [{"purl": "C400001TEST.m4a?vkey=ok"}]
+                        }
+                    }
+                }),
+            ));
+        }
+        if req.url.contains("qqmusic.qq.com") && req.url.contains("C400001TEST.m4a") {
+            return Ok(audio_head_resp(&req.url, "audio/mp4", 6_500_000));
+        }
+        if req.url.contains("fcg_query_lyric") || req.url.contains("qimei") {
+            return Ok(json_resp(&req.url, json!({})));
+        }
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("unmocked {}", req.url),
+        ))
+    });
+    let qq_song = zusic_core::SongInfo {
+        source: Some("QQMusicClient".to_string()),
+        identifier: Some("001TEST".to_string()),
+        song_name: Some("QQ Real Title".to_string()),
+        singers: Some("QQ Singer".to_string()),
+        album: Some("QQ Album".to_string()),
+        duration_s: Some(210),
+        raw_data: json!({
+            "search": {
+                "mid": "001TEST",
+                "title": "QQ Real Title",
+                "album": {"name": "QQ Album", "mid": "00ALBUM999"},
+                "singer": [{"name": "QQ Singer"}],
+                "interval": 210
+            },
+            "download": {},
+            "lyric": {}
+        }),
+        ..Default::default()
+    };
+    let qq_refreshed = QQAdapter::new(false)
+        .resolve_playable(
+            &qq_ctx,
+            &qq_song,
+            zusic_core::QualityPreference::High320k,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("QQ resolve_playable should succeed using raw_data.search");
+    assert_eq!(qq_refreshed.song_name.as_deref(), Some("QQ Real Title"));
+    assert_eq!(
+        qq_refreshed.cover_url.as_deref(),
+        Some("https://y.gtimg.cn/music/photo_new/T002R800x800M00000ALBUM999.jpg"),
+        "QQ resolve_playable must read albummid from raw_data.search instead of missing it"
+    );
+
+    // 4. Kugou resolve_playable reads AlbumID & MixSongID from `raw_data["search"]`
+    let seen_kugou_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_kugou_urls_c = Arc::clone(&seen_kugou_urls);
+    let (kg_ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        seen_kugou_urls_c.lock().unwrap().push(req.url.clone());
+        if req.url.contains("trackercdn.kugou.com/v5/url") {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "url": ["https://kg-cdn.example.com/fresh.mp3"],
+                    "bitRate": 320,
+                    "extName": "mp3"
+                }),
+            ));
+        }
+        if req.url.contains("kg-cdn.example.com/fresh.mp3") {
+            return Ok(audio_head_resp(&req.url, "audio/mpeg", 7_200_000));
+        }
+        if req.url.contains("lyrics.kugou.com") {
+            return Ok(json_resp(&req.url, json!({"candidates": []})));
+        }
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("unmocked {}", req.url),
+        ))
+    });
+    let kg_song = zusic_core::SongInfo {
+        source: Some("KugouMusicClient".to_string()),
+        identifier: Some("ABCDEF1234567890".to_string()),
+        song_name: Some("KG Song".to_string()),
+        singers: Some("KG Singer".to_string()),
+        duration_s: Some(200),
+        raw_data: json!({
+            "search": {
+                "FileHash": "ABCDEF1234567890",
+                "AlbumID": "998877",
+                "MixSongID": 665544,
+                "SongName": "KG Song",
+                "SingerName": "KG Singer",
+                "Duration": 200
+            },
+            "download": {},
+            "lyric": {}
+        }),
+        ..Default::default()
+    };
+    let _ = KugouAdapter::new()
+        .resolve_playable(
+            &kg_ctx,
+            &kg_song,
+            zusic_core::QualityPreference::High320k,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+    let urls = seen_kugou_urls.lock().unwrap().clone();
+    assert!(
+        urls.iter()
+            .any(|u| u.contains("album_id=998877") && u.contains("album_audio_id=665544")),
+        "Kugou resolve_playable must propagate AlbumID & MixSongID from raw_data.search, got: {urls:?}"
+    );
+}

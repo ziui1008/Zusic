@@ -570,12 +570,29 @@ impl BaseAdapterHelper {
         cancel: &CancellationToken,
     ) -> Result<AudioProbeResult, AppError> {
         self.check_cancelled(cancel)?;
-        let probe_cookies =
-            if !self.default_download_cookies.is_empty() && Self::is_first_party_probe_host(url) {
-                Some(&self.default_download_cookies)
-            } else {
-                None
-            };
+        let is_first_party = Self::is_first_party_probe_host(url);
+        let probe_cookies = if !self.default_download_cookies.is_empty() && is_first_party {
+            Some(&self.default_download_cookies)
+        } else {
+            None
+        };
+        let sanitized_overrides = if is_first_party {
+            None
+        } else {
+            request_overrides.map(|ro| {
+                let mut clean = ro.clone();
+                clean.cookies = None;
+                clean.headers.retain(|k, _| {
+                    !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("authorization")
+                });
+                clean
+            })
+        };
+        let effective_overrides = if is_first_party {
+            request_overrides
+        } else {
+            sanitized_overrides.as_ref()
+        };
         ctx.audio_probe
             .probe(
                 url,
@@ -583,7 +600,7 @@ impl BaseAdapterHelper {
                 phase,
                 Some(&self.default_download_headers),
                 probe_cookies,
-                request_overrides,
+                effective_overrides,
                 cancel.clone(),
             )
             .await

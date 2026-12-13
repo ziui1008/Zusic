@@ -535,325 +535,353 @@ impl DownloadsTab {
                     };
                     let is_sel = self.selected_task_ids.contains(tid);
                     let song = &task.song_info;
-                    let (row_rect, row_resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                    let hovered = ui.rect_contains_pointer(row_rect);
+                    ui.push_id(("download_row", tid.as_str()), |ui| {
+                        let (row_rect, row_resp) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                        let hovered = ui.rect_contains_pointer(row_rect);
 
-                    if ui.is_rect_visible(row_rect) {
-                        let bg = if is_sel {
-                            t.selected_bg
-                        } else if hovered {
-                            t.row_hover
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        if bg != Color32::TRANSPARENT {
-                            ui.painter()
-                                .rect_filled(row_rect, CornerRadius::same(10), bg);
-                        }
+                        if ui.is_rect_visible(row_rect) {
+                            let bg = if is_sel {
+                                t.selected_bg
+                            } else if hovered {
+                                t.row_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter()
+                                    .rect_filled(row_rect, CornerRadius::same(10), bg);
+                            }
 
-                        let inner = row_rect.shrink2(vec2(12.0, 6.0));
-                        let total_w = inner.width().max(420.0);
-                        let left_w = (total_w * 0.44).clamp(180.0, 380.0);
-                        let actions_w = 136.0_f32;
-                        let mid_w = (total_w - left_w - actions_w - 16.0).max(140.0);
+                            let inner = row_rect.shrink2(vec2(12.0, 6.0));
+                            let total_w = inner.width().max(420.0);
+                            let left_w = (total_w * 0.44).clamp(180.0, 380.0);
+                            let actions_w = 136.0_f32;
+                            let mid_w = (total_w - left_w - actions_w - 16.0).max(140.0);
 
-                        let mut rui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(inner)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        rui.spacing_mut().item_spacing.x = 8.0;
+                            let mut rui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("download_row_inner", tid.as_str()))
+                                    .max_rect(inner)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            rui.spacing_mut().item_spacing.x = 8.0;
 
-                        // Left: Title + Format/Source + Artist & Path/Message
-                        rui.allocate_ui_with_layout(
-                            vec2(left_w, inner.height()),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
+                            // Left: Title + Format/Source + Artist & Path/Message
+                            rui.allocate_ui_with_layout(
+                                vec2(left_w, inner.height()),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    song.song_name.as_deref().unwrap_or("未知歌曲"),
+                                                )
+                                                .size(13.5)
+                                                .strong()
+                                                .color(t.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if let Some(ext) =
+                                            song.ext.as_deref().filter(|e| !e.trim().is_empty())
+                                        {
+                                            micro_badge(
+                                                ui,
+                                                &ext.to_ascii_uppercase(),
+                                                t.text_secondary,
+                                                t.input_bg,
+                                            );
+                                        }
+                                        if let Some(sid) = song.source.as_deref() {
+                                            micro_badge(
+                                                ui,
+                                                source_short_name_zh(sid, sid),
+                                                t.accent,
+                                                t.accent_soft,
+                                            );
+                                        }
+                                    });
+
+                                    let msg = task
+                                        .error_message
+                                        .as_deref()
+                                        .or_else(|| self.warnings.get(tid).map(String::as_str))
+                                        .filter(|m| !m.trim().is_empty());
+                                    let sub = if let Some(m) = msg {
+                                        format!("{} · {m}", song.singers.as_deref().unwrap_or("—"))
+                                    } else {
+                                        song.singers.as_deref().unwrap_or("—").to_string()
+                                    };
+                                    let sub_col = if task.status == TaskStatus::Failed {
+                                        t.danger
+                                    } else {
+                                        t.text_muted
+                                    };
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(
-                                                song.song_name.as_deref().unwrap_or("未知歌曲"),
-                                            )
-                                            .size(13.5)
-                                            .strong()
-                                            .color(t.text_primary),
+                                            RichText::new(sub).size(11.5).color(sub_col),
                                         )
                                         .truncate(),
                                     );
-                                    if let Some(ext) =
-                                        song.ext.as_deref().filter(|e| !e.trim().is_empty())
-                                    {
-                                        micro_badge(
-                                            ui,
-                                            &ext.to_ascii_uppercase(),
-                                            t.text_secondary,
-                                            t.input_bg,
-                                        );
-                                    }
-                                    if let Some(sid) = song.source.as_deref() {
-                                        micro_badge(
-                                            ui,
-                                            source_short_name_zh(sid, sid),
+                                },
+                            );
+
+                            // Middle: Sleek progress bar + size / speed / status
+                            rui.allocate_ui_with_layout(
+                                vec2(mid_w, inner.height()),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.add_space(4.0);
+                                    let (frac, bar_col) = match task.status {
+                                        TaskStatus::Queued => (0.0, t.accent),
+                                        TaskStatus::Downloading => (
+                                            (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
                                             t.accent,
-                                            t.accent_soft,
-                                        );
-                                    }
-                                });
+                                        ),
+                                        TaskStatus::Paused => (
+                                            (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
+                                            t.warning,
+                                        ),
+                                        TaskStatus::Tagging => (0.98, t.accent),
+                                        TaskStatus::Completed => (1.0, t.success),
+                                        TaskStatus::Failed => (
+                                            (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
+                                            t.danger,
+                                        ),
+                                        TaskStatus::Cancelled => (
+                                            (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
+                                            t.text_muted,
+                                        ),
+                                    };
+                                    thin_progress_bar(ui, frac, mid_w, 5.0, bar_col);
 
-                                let msg = task
-                                    .error_message
-                                    .as_deref()
-                                    .or_else(|| self.warnings.get(tid).map(String::as_str))
-                                    .filter(|m| !m.trim().is_empty());
-                                let sub = if let Some(m) = msg {
-                                    format!("{} · {m}", song.singers.as_deref().unwrap_or("—"))
-                                } else {
-                                    song.singers.as_deref().unwrap_or("—").to_string()
-                                };
-                                let sub_col = if task.status == TaskStatus::Failed {
-                                    t.danger
-                                } else {
-                                    t.text_muted
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new(sub).size(11.5).color(sub_col))
+                                    let size_str = if task.total_bytes > 0 {
+                                        format!(
+                                            "{} / {}",
+                                            format_bytes(task.bytes_downloaded),
+                                            format_bytes(task.total_bytes)
+                                        )
+                                    } else {
+                                        format_bytes(task.bytes_downloaded)
+                                    };
+                                    let detail = if task.status == TaskStatus::Downloading {
+                                        format!(
+                                            "{:.0}% · {} · {}",
+                                            task.progress_pct.clamp(0.0, 100.0),
+                                            size_str,
+                                            format_speed(task.speed_bps)
+                                        )
+                                    } else {
+                                        format!("{} · {size_str}", task_status_zh(task.status))
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(detail)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(t.text_secondary),
+                                        )
                                         .truncate(),
-                                );
-                            },
-                        );
+                                    );
+                                },
+                            );
 
-                        // Middle: Sleek progress bar + size / speed / status
-                        rui.allocate_ui_with_layout(
-                            vec2(mid_w, inner.height()),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0;
-                                ui.add_space(4.0);
-                                let (frac, bar_col) = match task.status {
-                                    TaskStatus::Queued => (0.0, t.accent),
-                                    TaskStatus::Downloading => (
-                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
-                                        t.accent,
-                                    ),
-                                    TaskStatus::Paused => (
-                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
-                                        t.warning,
-                                    ),
-                                    TaskStatus::Tagging => (0.98, t.accent),
-                                    TaskStatus::Completed => (1.0, t.success),
-                                    TaskStatus::Failed => (
-                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
-                                        t.danger,
-                                    ),
-                                    TaskStatus::Cancelled => (
-                                        (task.progress_pct / 100.0).clamp(0.0, 1.0) as f32,
-                                        t.text_muted,
-                                    ),
-                                };
-                                thin_progress_bar(ui, frac, mid_w, 5.0, bar_col);
-
-                                let size_str = if task.total_bytes > 0 {
-                                    format!(
-                                        "{} / {}",
-                                        format_bytes(task.bytes_downloaded),
-                                        format_bytes(task.total_bytes)
-                                    )
-                                } else {
-                                    format_bytes(task.bytes_downloaded)
-                                };
-                                let detail = if task.status == TaskStatus::Downloading {
-                                    format!(
-                                        "{:.0}% · {} · {}",
-                                        task.progress_pct.clamp(0.0, 100.0),
-                                        size_str,
-                                        format_speed(task.speed_bps)
-                                    )
-                                } else {
-                                    format!("{} · {size_str}", task_status_zh(task.status))
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(detail)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(t.text_secondary),
-                                    )
-                                    .truncate(),
-                                );
-                            },
-                        );
-
-                        // Right: Status badge & inline vector controls
-                        rui.allocate_ui_with_layout(
-                            vec2(actions_w, inner.height()),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                match task.status {
-                                    TaskStatus::Completed => {
-                                        if let Some(ref p) = task.output_path {
-                                            if !p.is_empty()
-                                                && icon_button(
-                                                    ui,
-                                                    Icon::Folder,
-                                                    28.0,
-                                                    14.0,
-                                                    false,
-                                                    "在资源管理器中定位文件",
-                                                )
-                                                .clicked()
-                                            {
-                                                reveal_path = Some(p.clone());
+                            // Right: Status badge & inline vector controls
+                            rui.allocate_ui_with_layout(
+                                vec2(actions_w, inner.height()),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    match task.status {
+                                        TaskStatus::Completed => {
+                                            if let Some(ref p) = task.output_path {
+                                                if !p.is_empty()
+                                                    && icon_button(
+                                                        ui,
+                                                        Icon::Folder,
+                                                        28.0,
+                                                        14.0,
+                                                        false,
+                                                        "在资源管理器中定位文件",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    reveal_path = Some(p.clone());
+                                                }
+                                                let pb = PathBuf::from(p);
+                                                if pb.is_file()
+                                                    && icon_button(
+                                                        ui,
+                                                        Icon::Play,
+                                                        28.0,
+                                                        13.0,
+                                                        false,
+                                                        "试听本地文件",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ctx_preview = Some((song.clone(), pb));
+                                                }
                                             }
-                                            let pb = PathBuf::from(p);
-                                            if pb.is_file()
-                                                && icon_button(
-                                                    ui,
-                                                    Icon::Play,
-                                                    28.0,
-                                                    13.0,
-                                                    false,
-                                                    "试听本地文件",
-                                                )
-                                                .clicked()
-                                            {
-                                                ctx_preview = Some((song.clone(), pb));
-                                            }
+                                            glass_pill_badge(
+                                                ui,
+                                                "已完成",
+                                                t.success,
+                                                t.success_soft,
+                                            );
                                         }
-                                        glass_pill_badge(ui, "已完成", t.success, t.success_soft);
-                                    }
-                                    TaskStatus::Queued | TaskStatus::Downloading => {
-                                        if icon_button(
-                                            ui,
-                                            Icon::Close,
-                                            26.0,
-                                            12.0,
-                                            false,
-                                            "取消下载",
-                                        )
-                                        .clicked()
-                                        {
-                                            ctx_cancel_id = Some(tid.clone());
-                                        }
-                                        if icon_button(
-                                            ui,
-                                            Icon::Pause,
-                                            28.0,
-                                            13.0,
-                                            false,
-                                            "暂停下载",
-                                        )
-                                        .clicked()
-                                        {
-                                            ctx_pause_id = Some(tid.clone());
-                                        }
-                                    }
-                                    TaskStatus::Paused => {
-                                        if icon_button(
-                                            ui,
-                                            Icon::Close,
-                                            26.0,
-                                            12.0,
-                                            false,
-                                            "取消下载",
-                                        )
-                                        .clicked()
-                                        {
-                                            ctx_cancel_id = Some(tid.clone());
-                                        }
-                                        if icon_button(ui, Icon::Play, 28.0, 13.0, true, "继续下载")
+                                        TaskStatus::Queued | TaskStatus::Downloading => {
+                                            if icon_button(
+                                                ui,
+                                                Icon::Close,
+                                                26.0,
+                                                12.0,
+                                                false,
+                                                "取消下载",
+                                            )
                                             .clicked()
-                                        {
-                                            ctx_resume_id = Some(tid.clone());
+                                            {
+                                                ctx_cancel_id = Some(tid.clone());
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Icon::Pause,
+                                                28.0,
+                                                13.0,
+                                                false,
+                                                "暂停下载",
+                                            )
+                                            .clicked()
+                                            {
+                                                ctx_pause_id = Some(tid.clone());
+                                            }
+                                        }
+                                        TaskStatus::Paused => {
+                                            if icon_button(
+                                                ui,
+                                                Icon::Close,
+                                                26.0,
+                                                12.0,
+                                                false,
+                                                "取消下载",
+                                            )
+                                            .clicked()
+                                            {
+                                                ctx_cancel_id = Some(tid.clone());
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                Icon::Play,
+                                                28.0,
+                                                13.0,
+                                                true,
+                                                "继续下载",
+                                            )
+                                            .clicked()
+                                            {
+                                                ctx_resume_id = Some(tid.clone());
+                                            }
+                                        }
+                                        TaskStatus::Failed => {
+                                            if icon_button(
+                                                ui,
+                                                Icon::Retry,
+                                                28.0,
+                                                14.0,
+                                                false,
+                                                "重试失败项",
+                                            )
+                                            .clicked()
+                                            {
+                                                ctx_retry_failed = true;
+                                            }
+                                            glass_pill_badge(ui, "失败", t.danger, t.danger_soft);
+                                        }
+                                        TaskStatus::Tagging => {
+                                            glass_pill_badge(
+                                                ui,
+                                                "写入标签",
+                                                t.accent,
+                                                t.accent_soft,
+                                            );
+                                        }
+                                        TaskStatus::Cancelled => {
+                                            glass_pill_badge(
+                                                ui,
+                                                "已取消",
+                                                t.text_muted,
+                                                t.input_bg,
+                                            );
                                         }
                                     }
-                                    TaskStatus::Failed => {
-                                        if icon_button(
-                                            ui,
-                                            Icon::Retry,
-                                            28.0,
-                                            14.0,
-                                            false,
-                                            "重试失败项",
-                                        )
-                                        .clicked()
-                                        {
-                                            ctx_retry_failed = true;
-                                        }
-                                        glass_pill_badge(ui, "失败", t.danger, t.danger_soft);
-                                    }
-                                    TaskStatus::Tagging => {
-                                        glass_pill_badge(ui, "写入标签", t.accent, t.accent_soft);
-                                    }
-                                    TaskStatus::Cancelled => {
-                                        glass_pill_badge(ui, "已取消", t.text_muted, t.input_bg);
-                                    }
-                                }
-                            },
-                        );
-                    }
-
-                    if row_resp.clicked() {
-                        clicked_id = Some(tid.clone());
-                    }
-                    if row_resp.double_clicked() && task.status == TaskStatus::Completed {
-                        if let Some(ref p) = task.output_path {
-                            let pb = PathBuf::from(p);
-                            if pb.is_file() {
-                                ctx_preview = Some((song.clone(), pb));
-                            } else if !p.is_empty() {
-                                reveal_path = Some(p.clone());
-                            }
+                                },
+                            );
                         }
-                    }
 
-                    let row_tid = tid.clone();
-                    let row_status = task.status;
-                    let row_path = task.output_path.clone();
-                    let row_song = song.clone();
-                    row_resp.context_menu(|ui| {
-                        if row_status == TaskStatus::Completed {
-                            if let Some(ref p) = row_path {
+                        if row_resp.clicked() {
+                            clicked_id = Some(tid.clone());
+                        }
+                        if row_resp.double_clicked() && task.status == TaskStatus::Completed {
+                            if let Some(ref p) = task.output_path {
                                 let pb = PathBuf::from(p);
-                                if pb.is_file() && ui.button("试听本地").clicked() {
-                                    ctx_preview = Some((row_song.clone(), pb));
-                                    ui.close_menu();
-                                }
-                                if !p.is_empty() && ui.button("在资源管理器中定位").clicked()
-                                {
+                                if pb.is_file() {
+                                    ctx_preview = Some((song.clone(), pb));
+                                } else if !p.is_empty() {
                                     reveal_path = Some(p.clone());
-                                    ui.close_menu();
                                 }
                             }
                         }
-                        if matches!(row_status, TaskStatus::Queued | TaskStatus::Downloading)
-                            && ui.button("暂停任务").clicked()
-                        {
-                            ctx_pause_id = Some(row_tid.clone());
-                            ui.close_menu();
-                        }
-                        if row_status == TaskStatus::Paused && ui.button("继续任务").clicked() {
-                            ctx_resume_id = Some(row_tid.clone());
-                            ui.close_menu();
-                        }
-                        if row_status == TaskStatus::Failed && ui.button("重试失败项").clicked()
-                        {
-                            ctx_retry_failed = true;
-                            ui.close_menu();
-                        }
-                        if !row_status.is_terminal() && ui.button("取消任务").clicked() {
-                            ctx_cancel_id = Some(row_tid.clone());
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("复制歌名与歌手").clicked() {
-                            ui.ctx().copy_text(format_song_copy_text(&row_song));
-                            ui.close_menu();
-                        }
+
+                        let row_tid = tid.clone();
+                        let row_status = task.status;
+                        let row_path = task.output_path.clone();
+                        let row_song = song.clone();
+                        row_resp.context_menu(|ui| {
+                            if row_status == TaskStatus::Completed {
+                                if let Some(ref p) = row_path {
+                                    let pb = PathBuf::from(p);
+                                    if pb.is_file() && ui.button("试听本地").clicked() {
+                                        ctx_preview = Some((row_song.clone(), pb));
+                                        ui.close_menu();
+                                    }
+                                    if !p.is_empty() && ui.button("在资源管理器中定位").clicked()
+                                    {
+                                        reveal_path = Some(p.clone());
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                            if matches!(row_status, TaskStatus::Queued | TaskStatus::Downloading)
+                                && ui.button("暂停任务").clicked()
+                            {
+                                ctx_pause_id = Some(row_tid.clone());
+                                ui.close_menu();
+                            }
+                            if row_status == TaskStatus::Paused && ui.button("继续任务").clicked()
+                            {
+                                ctx_resume_id = Some(row_tid.clone());
+                                ui.close_menu();
+                            }
+                            if row_status == TaskStatus::Failed && ui.button("重试失败项").clicked()
+                            {
+                                ctx_retry_failed = true;
+                                ui.close_menu();
+                            }
+                            if !row_status.is_terminal() && ui.button("取消任务").clicked() {
+                                ctx_cancel_id = Some(row_tid.clone());
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("复制歌名与歌手").clicked() {
+                                ui.ctx().copy_text(format_song_copy_text(&row_song));
+                                ui.close_menu();
+                            }
+                        });
                     });
                 }
             });

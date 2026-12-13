@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use zusic_core::{
     default_log_dir, default_tools_dir, AppError, DependencyItem, DependencyStatus,
-    EnvironmentReport, ErrorCode, RequestPhase,
+    EnvironmentReport, ErrorCode, RequestOverrides, RequestPhase,
 };
 use zusic_net::{HttpClient, HttpRequestOptions};
 
@@ -24,14 +24,14 @@ use crate::hls::{find_ffmpeg_in_path, CREATE_NO_WINDOW};
 
 pub const DEFAULT_FFMPEG_MIRRORS: &[&str] = &[
     "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64",
-    "https://gh-proxy.com/https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.0/ffmpeg-win32-x64",
 ];
 
 /// Pinned SHA-256 digests for version-immutable FFmpeg mirror URLs.
 pub fn pinned_sha256_for_url(url: &str) -> Option<&'static str> {
     match url.trim() {
-        "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64" => {
+        "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64"
+        | "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.0/ffmpeg-win32-x64" => {
             Some("e9fd5e711debab9d680955fc1e38a2c1160fd280b144476cc3f62bc43ef49db1")
         }
         _ => None,
@@ -607,6 +607,10 @@ async fn download_archive_to_part(
 
     let opts = HttpRequestOptions {
         phase: RequestPhase::Download,
+        request_overrides: Some(RequestOverrides {
+            verify: Some(true),
+            ..Default::default()
+        }),
         allow_redirects: true,
         stream: true,
         raise_for_status: true,
@@ -763,6 +767,17 @@ pub async fn install_ffmpeg_with_options(
             return Err(AppError::cancelled("FFmpeg installation cancelled.", None));
         }
 
+        let expected_sha256 = pinned_sha256_for_url(url);
+        if verify_exec && expected_sha256.is_none() {
+            let err = AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("Refusing unverified FFmpeg mirror without pinned SHA-256: {url}"),
+            );
+            tracing::warn!("{}", err);
+            last_err = Some(err);
+            continue;
+        }
+
         tracing::info!("Downloading FFmpeg from {}", url);
         if let Err(err) =
             download_archive_to_part(&http_client, url, &zip_part, &cancel, on_progress.as_ref())
@@ -777,7 +792,7 @@ pub async fn install_ffmpeg_with_options(
             continue;
         }
 
-        if let Some(expected_sha256) = pinned_sha256_for_url(url) {
+        if let Some(expected_sha256) = expected_sha256 {
             let hash_path = zip_part.clone();
             let actual_res = tokio::task::spawn_blocking(move || sha256_file_hex(&hash_path))
                 .await

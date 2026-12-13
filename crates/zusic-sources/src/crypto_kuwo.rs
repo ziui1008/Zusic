@@ -190,6 +190,9 @@ impl KuwoCryptoUtils {
     }
 
     pub fn xor_encrypt(data: &[u8], key: &[u8]) -> Vec<u8> {
+        if key.is_empty() {
+            return data.to_vec();
+        }
         data.iter()
             .enumerate()
             .map(|(i, &b)| b ^ key[i % key.len()])
@@ -214,9 +217,18 @@ impl KuwoCryptoUtils {
             return String::new();
         };
         let compressed = &buf[pos + 4..];
-        let mut decoder = ZlibDecoder::new(compressed);
+        const MAX_KUWO_LRC_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
+        let mut decoder =
+            ZlibDecoder::new(compressed).take((MAX_KUWO_LRC_DECOMPRESSED_BYTES + 1) as u64);
         let mut lrc_data = Vec::new();
         if decoder.read_to_end(&mut lrc_data).is_err() {
+            return String::new();
+        }
+        if lrc_data.len() > MAX_KUWO_LRC_DECOMPRESSED_BYTES {
+            tracing::warn!(
+                "Kuwo lyric zlib payload exceeded {} bytes limit; rejecting",
+                MAX_KUWO_LRC_DECOMPRESSED_BYTES
+            );
             return String::new();
         }
         if !is_get_lyricx {

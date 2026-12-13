@@ -238,18 +238,31 @@ impl DownloadHistoryStore {
             file.sync_all()?;
         }
 
-        if let Err(rename_err) = fs::rename(&tmp_path, &target) {
-            if target.exists() {
-                let _ = fs::remove_file(&target);
+        // On Windows, `fs::rename` replaces existing files atomically via ReplaceFile/MoveFileEx
+        // semantics; transient failures are usually brief AV/indexer sharing violations. Never
+        // delete `&target` before a successful rename — retry with short backoff and preserve
+        // `&target` if all attempts fail.
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..6u64 {
+            match fs::rename(&tmp_path, &target) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let retryable = err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32));
+                    last_err = Some(err);
+                    if !retryable || attempt == 5 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+                }
             }
-            if let Err(second_err) = fs::rename(&tmp_path, &target) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(if rename_err.kind() != io::ErrorKind::AlreadyExists {
-                    second_err
-                } else {
-                    rename_err
-                });
-            }
+        }
+        if let Some(err) = last_err {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
         Ok(target)

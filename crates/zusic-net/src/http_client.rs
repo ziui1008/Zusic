@@ -276,9 +276,11 @@ impl HttpClient {
         merged.headers = deduped_headers;
 
         if opts.isolate_cookies {
-            merged
-                .headers
-                .retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+            merged.headers.retain(|k, _| {
+                !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("authorization")
+            });
+            // Never forward global, per-source, or caller request_overrides cookies/auth
+            // when cookie isolation is requested (third-party APIs & cross-origin CDNs).
             merged.cookies = merge_request_overrides(
                 None,
                 None,
@@ -286,7 +288,7 @@ impl HttpClient {
                 None,
                 opts.base_cookies.as_ref(),
                 None,
-                opts.request_overrides.as_ref(),
+                None,
             )
             .cookies;
         }
@@ -310,11 +312,25 @@ impl HttpClient {
     }
 
     fn is_tls_error(err: &AppError) -> bool {
-        let msg = err.message.to_ascii_lowercase();
-        msg.contains("tls")
-            || msg.contains("ssl")
-            || msg.contains("certificate")
-            || msg.contains("handshake")
+        if err.message.starts_with("TLS/SSL ") {
+            return true;
+        }
+        // Strip URL tokens before keyword matching so URLs containing "ssl" or "tls"
+        // (e.g. https://ssl-cdn.example.com/...) do not falsely trigger TLS fallback.
+        let sanitized: String = err
+            .message
+            .split_whitespace()
+            .filter(|tok| {
+                let low = tok.to_ascii_lowercase();
+                !low.starts_with("http://") && !low.starts_with("https://")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        sanitized.contains("tls")
+            || sanitized.contains("ssl")
+            || sanitized.contains("certificate")
+            || sanitized.contains("handshake")
     }
 
     fn scope_key(
@@ -481,21 +497,20 @@ impl HttpClient {
                         if cancel.is_cancelled() {
                             return Err(AppError::cancelled("HTTP request cancelled.", source_ref));
                         }
+                        tracing::warn!(
+                            "TLS verification failed for {}; retrying without TLS verification (cookies & Authorization stripped)",
+                            req.url
+                        );
                         let mut insecure_req = req;
                         insecure_req.verify_tls = false;
+                        // Never transmit credentials or persist Set-Cookie over an unverified TLS connection.
+                        insecure_req.cookies.clear();
+                        insecure_req.headers.retain(|k, _| {
+                            !k.eq_ignore_ascii_case("cookie")
+                                && !k.eq_ignore_ascii_case("authorization")
+                        });
                         match transport.send(insecure_req, cancel.clone()).await {
                             Ok(resp) => {
-                                if current_cfg.maintain_session
-                                    && !opts.isolate_cookies
-                                    && !resp.set_cookies.is_empty()
-                                {
-                                    let mut jars =
-                                        self.cookie_jars.lock().unwrap_or_else(|e| e.into_inner());
-                                    let entry = jars.entry(jar_key.clone()).or_default();
-                                    for (k, v) in &resp.set_cookies {
-                                        entry.insert(k.clone(), v.clone());
-                                    }
-                                }
                                 if opts.raise_for_status && resp.status_code >= 400 {
                                     retry_after = resp.header("retry-after").map(str::to_string);
                                     non_retryable = Self::is_non_retryable_status(resp.status_code);

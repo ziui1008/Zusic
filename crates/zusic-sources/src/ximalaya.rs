@@ -544,6 +544,8 @@ impl XimalayaAdapter {
         let has_cookies = self
             .helper
             .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
+        // Official v1 tries user cookies first; fallback to telecom (0) is cookie-isolated via
+        // third_party_request_options + isolate_cookies: true (all cookies & Authorization stripped).
         let order: &[u8] = if has_cookies { &[1, 0, 2] } else { &[0, 2] };
 
         for &kind in order {

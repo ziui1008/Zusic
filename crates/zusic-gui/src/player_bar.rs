@@ -71,6 +71,7 @@ pub struct PlayerBar {
     dragging_seek_ms: Option<u64>,
     previous_status: PlaybackStatus,
     user_stopped: bool,
+    pending_auto_advance: bool,
     shuffle_counter: u64,
 }
 
@@ -168,21 +169,37 @@ impl PlayerBar {
             self.dragging_seek_ms = None;
         }
 
-        let natural_finish = self.previous_status == PlaybackStatus::Playing
+        if !snapshot.can_seek
+            || !matches!(
+                snapshot.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
+        {
+            self.dragging_seek_ms = None;
+        }
+
+        let became_naturally_ended = snapshot.ended_naturally
+            && (!self.snapshot.ended_naturally || self.previous_status == PlaybackStatus::Playing);
+        let natural_finish = became_naturally_ended
             && snapshot.status == PlaybackStatus::Idle
             && snapshot.song.is_some()
-            && !self.user_stopped
-            && snapshot
-                .duration_ms
-                .is_some_and(|dur| dur > 0 && snapshot.position_ms + 1_200 >= dur);
+            && !self.user_stopped;
 
+        if natural_finish {
+            self.pending_auto_advance = true;
+        }
         if snapshot.status == PlaybackStatus::Playing || snapshot.status == PlaybackStatus::Loading
         {
             self.user_stopped = false;
+            self.pending_auto_advance = false;
         }
         self.previous_status = snapshot.status;
         self.snapshot = snapshot;
         natural_finish
+    }
+
+    pub fn take_pending_auto_advance(&mut self) -> bool {
+        std::mem::take(&mut self.pending_auto_advance)
     }
 
     pub fn is_active(&self) -> bool {
@@ -728,63 +745,77 @@ impl PlayerBar {
                         .id_salt("play_queue_scroll")
                         .show_rows(ui, row_h, self.queue.len(), |ui, range| {
                             ui.set_width(ui.available_width());
+                            let mut clicked_idx: Option<usize> = None;
                             for idx in range {
                                 if let Some(song) = self.queue.get(idx) {
-                                    let is_cur = self.is_same_song(song);
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), row_h),
-                                        Sense::click(),
-                                    );
-                                    if ui.is_rect_visible(rect) {
-                                        if is_cur {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                CornerRadius::same(8),
-                                                t.accent_soft,
+                                    let is_cur = self
+                                        .queue_index
+                                        .map(|qi| qi == idx)
+                                        .unwrap_or_else(|| self.is_same_song(song));
+                                    ui.push_id(("queue_row", idx), |ui| {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), row_h),
+                                            Sense::click(),
+                                        );
+                                        if ui.is_rect_visible(rect) {
+                                            if is_cur {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(8),
+                                                    t.accent_soft,
+                                                );
+                                            } else if resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(8),
+                                                    t.row_hover,
+                                                );
+                                            }
+                                            let title =
+                                                song.song_name.as_deref().unwrap_or("未知歌曲");
+                                            let artist =
+                                                song.singers.as_deref().unwrap_or("未知歌手");
+                                            let title_color =
+                                                if is_cur { t.accent } else { t.text_primary };
+                                            let mut child_ui = ui.new_child(
+                                                egui::UiBuilder::new()
+                                                    .id_salt(("queue_row_inner", idx))
+                                                    .max_rect(rect.shrink2(vec2(10.0, 4.0)))
+                                                    .layout(egui::Layout::top_down(
+                                                        egui::Align::LEFT,
+                                                    )),
                                             );
-                                        } else if resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                CornerRadius::same(8),
-                                                t.row_hover,
+                                            child_ui.spacing_mut().item_spacing.y = 1.0;
+                                            child_ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(title)
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(title_color),
+                                                )
+                                                .truncate(),
+                                            );
+                                            child_ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(artist)
+                                                        .size(11.0)
+                                                        .color(t.text_muted),
+                                                )
+                                                .truncate(),
                                             );
                                         }
-                                        let title = song.song_name.as_deref().unwrap_or("未知歌曲");
-                                        let artist = song.singers.as_deref().unwrap_or("未知歌手");
-                                        let title_color =
-                                            if is_cur { t.accent } else { t.text_primary };
-                                        let mut child_ui = ui.new_child(
-                                            egui::UiBuilder::new()
-                                                .max_rect(rect.shrink2(vec2(10.0, 4.0)))
-                                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                                        );
-                                        child_ui.spacing_mut().item_spacing.y = 1.0;
-                                        child_ui.add(
-                                            egui::Label::new(
-                                                RichText::new(title)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(title_color),
-                                            )
-                                            .truncate(),
-                                        );
-                                        child_ui.add(
-                                            egui::Label::new(
-                                                RichText::new(artist)
-                                                    .size(11.0)
-                                                    .color(t.text_muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                    if resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.queue_index = Some(idx);
-                                        chosen = Some(song.clone());
-                                    }
+                                        if resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            clicked_idx = Some(idx);
+                                            chosen = Some(song.clone());
+                                        }
+                                    });
                                 }
+                            }
+                            if let Some(ci) = clicked_idx {
+                                self.queue_index = Some(ci);
                             }
                         });
                 }

@@ -4,7 +4,7 @@ use std::collections::{HashSet, VecDeque};
 
 use egui::{vec2, Color32, CornerRadius, RichText, Sense};
 use zusic_app::ZusicAppService;
-use zusic_core::{song_history_key, AppError, AppEvent, DownloadTask, SongInfo};
+use zusic_core::{song_history_key, AppError, AppEvent, DownloadTask, PlaybackStatus, SongInfo};
 
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::player_bar::PlayerBar;
@@ -714,238 +714,254 @@ impl PlaylistTab {
                     let is_checked = self.checked.get(idx).copied().unwrap_or(false);
                     let is_same_playing = player.is_some_and(|p| p.is_same_song(song));
                     let is_playing_now = player.is_some_and(|p| p.is_song_playing(song));
+                    let is_paused_now = is_same_playing
+                        && player.is_some_and(|p| p.snapshot.status == PlaybackStatus::Paused);
                     let is_dl =
                         song_history_key(song).is_some_and(|k| self.downloaded_keys.contains(&k));
 
-                    let (row_rect, row_resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                    let hovered = ui.rect_contains_pointer(row_rect);
-                    let show_actions = hovered || is_focused || is_same_playing;
+                    ui.push_id(("playlist_row", idx), |ui| {
+                        let (row_rect, row_resp) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                        let hovered = ui.rect_contains_pointer(row_rect);
+                        let show_actions = hovered || is_focused || is_same_playing;
 
-                    if ui.is_rect_visible(row_rect) {
-                        let bg = if is_same_playing {
-                            t.accent_soft
-                        } else if is_checked {
-                            t.selected_bg
-                        } else if hovered || is_focused {
-                            t.row_hover
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        if bg != Color32::TRANSPARENT {
-                            ui.painter()
-                                .rect_filled(row_rect, CornerRadius::same(8), bg);
-                        }
+                        if ui.is_rect_visible(row_rect) {
+                            let bg = if is_same_playing {
+                                t.accent_soft
+                            } else if is_checked {
+                                t.selected_bg
+                            } else if hovered || is_focused {
+                                t.row_hover
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter()
+                                    .rect_filled(row_rect, CornerRadius::same(8), bg);
+                            }
 
-                        let mut rui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(row_rect)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        rui.spacing_mut().item_spacing.x = 0.0;
+                            let mut rui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("playlist_row_inner", idx))
+                                    .max_rect(row_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            rui.spacing_mut().item_spacing.x = 0.0;
 
-                        rui.allocate_ui_with_layout(
-                            vec2(col_idx_w, row_h),
-                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                            |ui| {
-                                if is_checked || hovered || selected_count > 0 {
-                                    if let Some(flag) = self.checked.get_mut(idx) {
-                                        if paint_modern_checkbox(ui, *flag).clicked() {
-                                            *flag = !*flag;
+                            rui.allocate_ui_with_layout(
+                                vec2(col_idx_w, row_h),
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    if is_checked || hovered || selected_count > 0 {
+                                        if let Some(flag) = self.checked.get_mut(idx) {
+                                            if paint_modern_checkbox(ui, *flag).clicked() {
+                                                *flag = !*flag;
+                                            }
                                         }
+                                    } else if is_same_playing {
+                                        let (r, _) = ui
+                                            .allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                        paint_icon(ui.painter(), r, Icon::MusicNote, t.accent);
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!("{:02}", visible_pos + 1))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(t.text_muted),
+                                        );
                                     }
-                                } else if is_same_playing {
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                                    paint_icon(ui.painter(), r, Icon::MusicNote, t.accent);
-                                } else {
-                                    ui.label(
-                                        RichText::new(format!("{:02}", visible_pos + 1))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(t.text_muted),
-                                    );
-                                }
-                            },
-                        );
+                                },
+                            );
 
-                        rui.allocate_ui_with_layout(
-                            vec2(col_title_w, row_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let title_color = if is_same_playing {
-                                    t.accent
-                                } else {
-                                    t.text_primary
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(song.song_name.as_deref().unwrap_or("未知"))
+                            rui.allocate_ui_with_layout(
+                                vec2(col_title_w, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let title_color = if is_same_playing {
+                                        t.accent
+                                    } else {
+                                        t.text_primary
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                song.song_name.as_deref().unwrap_or("未知"),
+                                            )
                                             .size(13.5)
                                             .strong()
                                             .color(title_color),
-                                    )
-                                    .truncate(),
-                                );
-                                if let Some(ext) =
-                                    song.ext.as_deref().filter(|e| !e.trim().is_empty())
-                                {
-                                    let upper = ext.to_ascii_uppercase();
-                                    let (fg, bg) = if upper == "FLAC" || upper == "WAV" {
-                                        (t.accent, t.accent_soft)
-                                    } else {
-                                        (t.text_muted, t.input_bg)
-                                    };
-                                    micro_badge(ui, &upper, fg, bg);
-                                }
-                                if is_dl {
-                                    micro_badge(ui, "已下载", t.success, t.success_soft);
-                                }
-                                if let Some(sid) = song.source.as_deref() {
-                                    micro_badge(
-                                        ui,
-                                        source_short_name_zh(sid, sid),
-                                        t.text_secondary,
-                                        t.input_bg,
+                                        )
+                                        .truncate(),
                                     );
-                                }
-                            },
-                        );
-
-                        rui.allocate_ui_with_layout(
-                            vec2(col_artist_w, row_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(song.singers.as_deref().unwrap_or("—"))
-                                            .size(12.5)
-                                            .color(t.text_secondary),
-                                    )
-                                    .truncate(),
-                                );
-                            },
-                        );
-
-                        rui.allocate_ui_with_layout(
-                            vec2(col_album_w, row_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(song.album.as_deref().unwrap_or("—"))
-                                            .size(12.0)
-                                            .color(t.text_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            },
-                        );
-
-                        rui.allocate_ui_with_layout(
-                            vec2(col_right_w, row_h),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(8.0);
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if show_actions {
-                                    if icon_button(
-                                        ui,
-                                        Icon::MoreDots,
-                                        28.0,
-                                        14.0,
-                                        false,
-                                        "查看详情",
-                                    )
-                                    .clicked()
+                                    if let Some(ext) =
+                                        song.ext.as_deref().filter(|e| !e.trim().is_empty())
                                     {
-                                        ctx_detail_song = Some(song.clone());
+                                        let upper = ext.to_ascii_uppercase();
+                                        let (fg, bg) = if upper == "FLAC" || upper == "WAV" {
+                                            (t.accent, t.accent_soft)
+                                        } else {
+                                            (t.text_muted, t.input_bg)
+                                        };
+                                        micro_badge(ui, &upper, fg, bg);
                                     }
-                                    if icon_button(
-                                        ui,
-                                        Icon::Download,
-                                        28.0,
-                                        14.0,
-                                        false,
-                                        "下载此曲",
-                                    )
-                                    .clicked()
-                                    {
-                                        ctx_download_song = Some(song.clone());
+                                    if is_dl {
+                                        micro_badge(ui, "已下载", t.success, t.success_soft);
                                     }
-                                    if icon_button(
-                                        ui,
-                                        if is_playing_now {
-                                            Icon::Pause
-                                        } else {
-                                            Icon::Play
-                                        },
-                                        28.0,
-                                        13.0,
-                                        is_playing_now,
-                                        if is_playing_now {
-                                            "暂停试听"
-                                        } else {
-                                            "试听此曲"
-                                        },
-                                    )
-                                    .clicked()
-                                    {
-                                        if is_playing_now {
-                                            ctx_toggle_pause = true;
-                                        } else {
-                                            ctx_preview_song = Some(song.clone());
+                                    if let Some(sid) = song.source.as_deref() {
+                                        micro_badge(
+                                            ui,
+                                            source_short_name_zh(sid, sid),
+                                            t.text_secondary,
+                                            t.input_bg,
+                                        );
+                                    }
+                                },
+                            );
+
+                            rui.allocate_ui_with_layout(
+                                vec2(col_artist_w, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(song.singers.as_deref().unwrap_or("—"))
+                                                .size(12.5)
+                                                .color(t.text_secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+
+                            rui.allocate_ui_with_layout(
+                                vec2(col_album_w, row_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(song.album.as_deref().unwrap_or("—"))
+                                                .size(12.0)
+                                                .color(t.text_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+
+                            rui.allocate_ui_with_layout(
+                                vec2(col_right_w, row_h),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(8.0);
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if show_actions {
+                                        if icon_button(
+                                            ui,
+                                            Icon::MoreDots,
+                                            28.0,
+                                            14.0,
+                                            false,
+                                            "查看详情",
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx_detail_song = Some(song.clone());
                                         }
-                                    }
-                                } else {
-                                    ui.label(
-                                        RichText::new(song.duration.as_deref().unwrap_or("--:--"))
+                                        if icon_button(
+                                            ui,
+                                            Icon::Download,
+                                            28.0,
+                                            14.0,
+                                            false,
+                                            "下载此曲",
+                                        )
+                                        .clicked()
+                                        {
+                                            ctx_download_song = Some(song.clone());
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            if is_playing_now {
+                                                Icon::Pause
+                                            } else {
+                                                Icon::Play
+                                            },
+                                            28.0,
+                                            13.0,
+                                            is_playing_now,
+                                            if is_playing_now {
+                                                "暂停试听"
+                                            } else if is_paused_now {
+                                                "继续试听"
+                                            } else {
+                                                "试听此曲"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            if is_playing_now || is_paused_now {
+                                                ctx_toggle_pause = true;
+                                            } else {
+                                                ctx_preview_song = Some(song.clone());
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(
+                                                song.duration.as_deref().unwrap_or("--:--"),
+                                            )
                                             .monospace()
                                             .size(11.5)
                                             .color(t.text_muted),
-                                    );
+                                        );
+                                    }
+                                },
+                            );
+                        }
+
+                        if row_resp.clicked() {
+                            self.focused_index = Some(idx);
+                        }
+                        if row_resp.double_clicked() {
+                            self.focused_index = Some(idx);
+                            double_clicked_row = Some(idx);
+                        }
+
+                        let row_song = song.clone();
+                        row_resp.context_menu(|ui| {
+                            if is_playing_now {
+                                if ui.button("暂停试听").clicked() {
+                                    ctx_toggle_pause = true;
+                                    ui.close_menu();
                                 }
-                            },
-                        );
-                    }
-
-                    if row_resp.clicked() {
-                        self.focused_index = Some(idx);
-                    }
-                    if row_resp.double_clicked() {
-                        self.focused_index = Some(idx);
-                        double_clicked_row = Some(idx);
-                    }
-
-                    let row_song = song.clone();
-                    row_resp.context_menu(|ui| {
-                        if is_playing_now {
-                            if ui.button("暂停试听").clicked() {
-                                ctx_toggle_pause = true;
+                            } else if is_paused_now {
+                                if ui.button("继续试听").clicked() {
+                                    ctx_toggle_pause = true;
+                                    ui.close_menu();
+                                }
+                            } else if ui.button("试听此曲").clicked() {
+                                ctx_preview_song = Some(row_song.clone());
                                 ui.close_menu();
                             }
-                        } else if ui.button("试听此曲").clicked() {
-                            ctx_preview_song = Some(row_song.clone());
-                            ui.close_menu();
-                        }
-                        if ui.button("下载此曲").clicked() {
-                            ctx_download_song = Some(row_song.clone());
-                            ui.close_menu();
-                        }
-                        if ui.button("复制歌名与歌手").clicked() {
-                            let txt = format_song_copy_text(&row_song);
-                            ui.ctx().copy_text(txt.clone());
-                            ctx_copied_label = Some(txt);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("查看详情...").clicked() {
-                            ctx_detail_song = Some(row_song.clone());
-                            ui.close_menu();
-                        }
+                            if ui.button("下载此曲").clicked() {
+                                ctx_download_song = Some(row_song.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("复制歌名与歌手").clicked() {
+                                let txt = format_song_copy_text(&row_song);
+                                ui.ctx().copy_text(txt.clone());
+                                ctx_copied_label = Some(txt);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("查看详情...").clicked() {
+                                ctx_detail_song = Some(row_song.clone());
+                                ui.close_menu();
+                            }
+                        });
                     });
                 }
             });
@@ -1008,7 +1024,17 @@ impl PlaylistTab {
 
         if let Some(idx) = double_clicked_row {
             if let Some(song) = self.tracks.get(idx).cloned() {
-                action = PlaylistTabAction::PreviewPlay(Box::new(song));
+                if player.is_some_and(|p| {
+                    p.is_same_song(&song)
+                        && matches!(
+                            p.snapshot.status,
+                            PlaybackStatus::Playing | PlaybackStatus::Paused
+                        )
+                }) {
+                    action = PlaylistTabAction::PreviewTogglePause;
+                } else {
+                    action = PlaylistTabAction::PreviewPlay(Box::new(song));
+                }
             }
         }
         if ctx_toggle_pause {

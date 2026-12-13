@@ -2529,3 +2529,195 @@ async fn test_download_mid_stream_auto_resume_200_fallback_and_cancel_paused_cle
     );
     mgr2.shutdown_and_wait(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p0_ffmpeg_fail_closed_and_force_tls_verify() {
+    // 1. Every built-in default mirror must have a pinned SHA-256 and never use gh-proxy.com
+    assert!(!zusic_download::DEFAULT_FFMPEG_MIRRORS.is_empty());
+    for mirror in zusic_download::DEFAULT_FFMPEG_MIRRORS {
+        assert!(
+            !mirror.contains("gh-proxy.com"),
+            "default mirrors must not include unverified gh-proxy.com: {mirror}"
+        );
+        assert!(
+            zusic_download::pinned_sha256_for_url(mirror).is_some(),
+            "every default FFmpeg mirror must have a pinned SHA-256: {mirror}"
+        );
+    }
+
+    // 2. verify_exec = true refuses unverified mirror without making any HTTP request
+    let tmp = tempfile::tempdir().unwrap();
+    let tools_dir = tmp.path().join("tools");
+    let seen_reqs = Arc::new(Mutex::new(Vec::<TransportRequest>::new()));
+    let seen_reqs_c = Arc::clone(&seen_reqs);
+    let transport = Arc::new(MockTransport::new(move |req: &TransportRequest| {
+        seen_reqs_c.lock().unwrap().push(req.clone());
+        Ok(TransportResponse::from_bytes(
+            200,
+            &req.url,
+            BTreeMap::new(),
+            b"MZ_UNTRUSTED".to_vec(),
+        ))
+    }));
+    let client = Arc::new(HttpClient::with_transport(
+        AppConfig {
+            verify_tls: false,
+            ..AppConfig::default()
+        },
+        transport,
+    ));
+    let res = install_ffmpeg_with_options(
+        Arc::clone(&client),
+        tools_dir.clone(),
+        &["https://untrusted.example/ffmpeg-latest.zip".to_string()],
+        CancellationToken::new(),
+        true,
+        None,
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "production FFmpeg install must refuse unverified mirror"
+    );
+    assert!(
+        seen_reqs.lock().unwrap().is_empty(),
+        "unverified mirror must be rejected before downloading"
+    );
+
+    // 3. Even when AppConfig.verify_tls == false, FFmpeg download forces verify_tls == true
+    let pinned_url = zusic_download::DEFAULT_FFMPEG_MIRRORS[0].to_string();
+    let _ = install_ffmpeg_with_options(
+        client,
+        tools_dir,
+        &[pinned_url],
+        CancellationToken::new(),
+        true,
+        None,
+    )
+    .await;
+    let recorded = seen_reqs.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].verify_tls,
+        "FFmpeg executable download must always enforce verify_tls = true"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_p0_queued_pause_resume_never_spawns_duplicate_concurrent_workers() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct BlockerTransport {
+        blocker_started: Arc<tokio::sync::Notify>,
+        release_blocker: Arc<tokio::sync::Notify>,
+        task2_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for BlockerTransport {
+        async fn send(
+            &self,
+            req: TransportRequest,
+            _cancel: CancellationToken,
+        ) -> Result<TransportResponse, AppError> {
+            if req.url.contains("blocker") {
+                self.blocker_started.notify_one();
+                self.release_blocker.notified().await;
+                return Ok(TransportResponse::from_bytes(
+                    200,
+                    &req.url,
+                    BTreeMap::new(),
+                    b"BLOCKER_OK".to_vec(),
+                ));
+            }
+            self.task2_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::new(),
+                b"TARGET_PAYLOAD_OK".to_vec(),
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let blocker_started = Arc::new(tokio::sync::Notify::new());
+    let release_blocker = Arc::new(tokio::sync::Notify::new());
+    let task2_calls = Arc::new(AtomicUsize::new(0));
+
+    let cfg = AppConfig {
+        work_dir: tmp.path().to_string_lossy().into_owned(),
+        default_threads: 1, // single concurrency slot so task 2 stays Queued while blocker runs
+        auto_supplement_tags: false,
+        ..AppConfig::default()
+    };
+    let client = Arc::new(HttpClient::with_transport(
+        cfg.clone(),
+        Arc::new(BlockerTransport {
+            blocker_started: Arc::clone(&blocker_started),
+            release_blocker: Arc::clone(&release_blocker),
+            task2_calls: Arc::clone(&task2_calls),
+        }),
+    ));
+    let mgr = DownloadManager::new(cfg.clone(), Arc::new(EventBus::new()), client);
+
+    let s1 = SongInfo {
+        source: Some("QQMusicClient".to_string()),
+        song_name: Some("Blocker".to_string()),
+        ext: Some("mp3".to_string()),
+        identifier: Some("blk-1".to_string()),
+        download_url: Some("https://cdn.test/blocker.mp3".to_string()),
+        ..SongInfo::default()
+    };
+    let s2 = SongInfo {
+        source: Some("QQMusicClient".to_string()),
+        song_name: Some("Target".to_string()),
+        ext: Some("mp3".to_string()),
+        identifier: Some("tgt-2".to_string()),
+        download_url: Some("https://cdn.test/target.mp3".to_string()),
+        ..SongInfo::default()
+    };
+
+    let t1 = mgr.enqueue(&[s1], "q").unwrap().pop().unwrap();
+    blocker_started.notified().await;
+
+    let t2 = mgr.enqueue(&[s2], "q").unwrap().pop().unwrap();
+    assert_eq!(
+        mgr.get_task(&t2.task_id).unwrap().status,
+        TaskStatus::Queued
+    );
+
+    // Rapid Queued -> pause -> resume -> pause -> resume pushes duplicate IDs into queue_rx
+    assert!(mgr.pause_task(&t2.task_id));
+    assert!(mgr.resume_task(&t2.task_id).is_some());
+    assert!(mgr.pause_task(&t2.task_id));
+    assert!(mgr.resume_task(&t2.task_id).is_some());
+
+    // Now unblock task 1 and allow 2 threads so duplicate queue items would race if unguarded
+    let mut cfg2 = cfg.clone();
+    cfg2.default_threads = 2;
+    mgr.update_config(cfg2);
+    release_blocker.notify_one();
+
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&t1.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed)
+                && mgr
+                    .get_task(&t2.task_id)
+                    .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000,
+        )
+        .await
+    );
+    assert_eq!(
+        task2_calls.load(Ordering::SeqCst),
+        1,
+        "Queued -> pause -> resume must execute target task exactly once"
+    );
+    let out2 = PathBuf::from(mgr.get_task(&t2.task_id).unwrap().output_path.unwrap());
+    assert_eq!(std::fs::read(&out2).unwrap(), b"TARGET_PAYLOAD_OK");
+    mgr.shutdown_and_wait(true).await;
+}

@@ -1171,7 +1171,8 @@ impl QQAdapter {
     fn build_resolve_meta(song: &SongInfo) -> Value {
         let base = song
             .raw_data
-            .get("search_result")
+            .get("search")
+            .or_else(|| song.raw_data.get("search_result"))
             .filter(|v| v.is_object())
             .cloned()
             .or_else(|| song.raw_data.is_object().then(|| song.raw_data.clone()))
@@ -1184,10 +1185,11 @@ impl QQAdapter {
                 }
             }
         }
-        if !map.contains_key("name") && !map.contains_key("songname") {
+        if !map.contains_key("title") && !map.contains_key("songname") && !map.contains_key("name")
+        {
             if let Some(ref name) = song.song_name {
                 if !name.trim().is_empty() {
-                    map.insert("name".to_string(), Value::String(name.clone()));
+                    map.insert("title".to_string(), Value::String(name.clone()));
                 }
             }
         }

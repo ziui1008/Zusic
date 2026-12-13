@@ -1747,7 +1747,8 @@ impl NeteaseAdapter {
     fn build_resolve_meta(song: &SongInfo) -> Value {
         let base = song
             .raw_data
-            .get("search_result")
+            .get("search")
+            .or_else(|| song.raw_data.get("search_result"))
             .filter(|v| v.is_object())
             .cloned()
             .or_else(|| song.raw_data.is_object().then(|| song.raw_data.clone()))

@@ -121,6 +121,8 @@ impl AudioPlayer {
                     if dur > 0 && pos >= dur {
                         guard.snapshot.status = PlaybackStatus::Idle;
                         guard.snapshot.position_ms = 0;
+                        guard.snapshot.can_seek = false;
+                        guard.snapshot.ended_naturally = true;
                         if let Some(mc) = guard.mock_clock.as_mut() {
                             mc.started_at = None;
                             mc.accumulated_ms = 0;
@@ -152,6 +154,7 @@ impl AudioPlayer {
             guard.snapshot.position_ms = 0;
             guard.snapshot.duration_ms = duration_ms;
             guard.snapshot.can_seek = false;
+            guard.snapshot.ended_naturally = false;
             guard.snapshot.error = None;
             guard.mock_clock = None;
             (generation, guard.snapshot.clone())
@@ -172,6 +175,7 @@ impl AudioPlayer {
             }
             guard.snapshot.status = PlaybackStatus::Error;
             guard.snapshot.can_seek = false;
+            guard.snapshot.ended_naturally = false;
             guard.snapshot.error = Some(error);
             guard.mock_clock = None;
             guard.snapshot.clone()
@@ -208,6 +212,7 @@ impl AudioPlayer {
                 guard.snapshot.position_ms = 0;
                 guard.snapshot.duration_ms = final_duration;
                 guard.snapshot.can_seek = true;
+                guard.snapshot.ended_naturally = false;
                 guard.snapshot.error = None;
                 guard.mock_clock = Some(MockClockState {
                     started_at: Some(Instant::now()),
@@ -305,6 +310,7 @@ impl AudioPlayer {
             guard.snapshot.status = PlaybackStatus::Idle;
             guard.snapshot.position_ms = 0;
             guard.snapshot.can_seek = false;
+            guard.snapshot.ended_naturally = false;
             guard.snapshot.error = None;
             if clear_song {
                 guard.snapshot.song = None;
@@ -400,6 +406,7 @@ impl AudioPlayer {
             guard.snapshot.status = PlaybackStatus::Idle;
             guard.snapshot.position_ms = 0;
             guard.snapshot.can_seek = false;
+            guard.snapshot.ended_naturally = false;
             guard.mock_clock = None;
         }
         let slot = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -633,6 +640,7 @@ fn audio_worker_loop(
                         guard.snapshot.position_ms = 0;
                         guard.snapshot.duration_ms = duration_ms;
                         guard.snapshot.can_seek = true;
+                        guard.snapshot.ended_naturally = false;
                         guard.snapshot.error = None;
                         guard.snapshot.clone()
                     };
@@ -653,6 +661,7 @@ fn audio_worker_loop(
                         guard.snapshot.status = PlaybackStatus::Idle;
                         guard.snapshot.position_ms = 0;
                         guard.snapshot.can_seek = false;
+                        guard.snapshot.ended_naturally = true;
                         Some(guard.snapshot.clone())
                     } else {
                         None

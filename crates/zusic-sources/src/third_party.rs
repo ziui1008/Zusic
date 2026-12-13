@@ -118,17 +118,26 @@ pub fn sign_qqovo_request(
 }
 
 /// Builds fast-fail `HttpRequestOptions` (`3.0s` connect / `5.0s` read / `1` retry) for
-/// third-party fallback endpoints while honoring caller `request_overrides`.
+/// third-party fallback endpoints while honoring non-sensitive caller `request_overrides`
+/// (stripping cookies and `Authorization` headers to prevent credential leakage).
 pub fn third_party_request_options(
     source_id: &str,
     base_headers: BTreeMap<String, String>,
     request_overrides: Option<&RequestOverrides>,
 ) -> HttpRequestOptions {
+    let sanitized_overrides = request_overrides.map(|ro| {
+        let mut clean = ro.clone();
+        clean.cookies = None;
+        clean.headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("authorization")
+        });
+        clean
+    });
     HttpRequestOptions {
         source_id: Some(source_id.to_string()),
         phase: RequestPhase::Parse,
         base_headers,
-        request_overrides: request_overrides.cloned(),
+        request_overrides: sanitized_overrides,
         max_retries: Some(1),
         timeout_connect_s: Some(3.0),
         timeout_read_s: Some(5.0),

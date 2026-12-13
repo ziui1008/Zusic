@@ -72,7 +72,7 @@ pub struct GuiApp {
     pub detected_playlist_url: Option<String>,
     dismissed_playlist_url: Option<String>,
     focus_keyword_next_frame: bool,
-    source_picker_open: bool,
+    pub(crate) source_picker_open: bool,
     pub source_metadata: Vec<SourceMetadata>,
     pub source_checks: BTreeMap<String, bool>,
     pub active_search_id: Option<String>,
@@ -496,13 +496,13 @@ impl GuiApp {
 
     pub fn save_settings(&mut self) -> Result<AppConfig, String> {
         let saved = self.settings_tab.save_settings(&self.service)?;
-        self.on_config_saved(&saved);
+        self.on_config_saved(None, &saved);
         Ok(saved)
     }
 
     pub fn reset_settings_defaults(&mut self) -> Result<AppConfig, String> {
         let saved = self.settings_tab.reset_defaults(&self.service)?;
-        self.on_config_saved(&saved);
+        self.on_config_saved(None, &saved);
         Ok(saved)
     }
 
@@ -638,11 +638,16 @@ impl GuiApp {
             }
         }
 
-        if ctrl_f {
+        let has_modal = self.episode_picker.is_some()
+            || self.track_detail.is_some()
+            || self.cookie_help_open
+            || self.env_dialog_open;
+
+        if ctrl_f && !has_modal {
             self.focus_keyword_next_frame = true;
         }
 
-        if ctrl_a && !wants_text {
+        if ctrl_a && !wants_text && !has_modal && !self.player_bar.lyrics_panel_open {
             match self.active_tab {
                 ActiveTab::Search => self.search_tab.select_all(),
                 ActiveTab::Playlist => self.playlist_tab.select_all(),
@@ -651,8 +656,11 @@ impl GuiApp {
             }
         }
 
+        let any_widget_focused = ctx.memory(|m| m.focused().is_some());
         if space
             && !wants_text
+            && !has_modal
+            && !any_widget_focused
             && matches!(
                 self.player_bar.snapshot.status,
                 PlaybackStatus::Playing | PlaybackStatus::Paused
@@ -661,14 +669,14 @@ impl GuiApp {
             self.toggle_preview_pause();
         }
 
-        if esc {
-            if self.episode_picker.is_some()
-                || self.track_detail.is_some()
-                || self.cookie_help_open
-                || self.env_dialog_open
-            {
+        if esc && !wants_text {
+            if has_modal {
                 self.close_dialogs();
                 self.env_dialog_open = false;
+            } else if self.player_bar.queue_popup_open {
+                self.player_bar.queue_popup_open = false;
+            } else if self.source_picker_open {
+                self.source_picker_open = false;
             } else if self.player_bar.lyrics_panel_open {
                 self.player_bar.lyrics_panel_open = false;
             } else if self.active_search_id.is_some() {
@@ -756,14 +764,20 @@ impl GuiApp {
         self.player_bar.sync_snapshot(snap);
     }
 
-    fn on_config_saved(&mut self, new_cfg: &AppConfig) {
+    fn on_config_saved(&mut self, ctx: Option<&egui::Context>, new_cfg: &AppConfig) {
         self.quality_preference = new_cfg.quality_preference;
         if self.theme_mode != new_cfg.theme_mode || self.accent_color != new_cfg.accent_color {
             self.theme_mode = new_cfg.theme_mode;
             self.accent_color = new_cfg.accent_color;
-            self.applied_theme_key = None;
             set_active_theme_mode(new_cfg.theme_mode);
             set_active_accent_color(new_cfg.accent_color);
+            if let Some(egui_ctx) = ctx {
+                crate::theme::apply_theme_with_accent(egui_ctx, self.theme_mode, self.accent_color);
+                self.applied_theme_key = Some((self.theme_mode, self.accent_color));
+                egui_ctx.request_repaint();
+            } else {
+                self.applied_theme_key = None;
+            }
         }
         self.sync_source_checks_from_config(new_cfg);
         self.status_text = format!(
@@ -1146,13 +1160,12 @@ impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
         if self.player_bar.is_active() {
-            let natural_finish = self
-                .player_bar
+            self.player_bar
                 .sync_snapshot(self.service.playback_snapshot());
-            if natural_finish {
-                if let Some(next) = self.player_bar.next_song(false) {
-                    self.start_preview_song(next);
-                }
+        }
+        if self.player_bar.take_pending_auto_advance() {
+            if let Some(next) = self.player_bar.next_song(false) {
+                self.start_preview_song(next);
             }
         }
         self.search_tab.poll_decoded_covers(ctx);
@@ -1857,7 +1870,7 @@ impl eframe::App for GuiApp {
                         }
                         SettingsTabAction::ConfigSaved => {
                             let cfg = self.service.config();
-                            self.on_config_saved(&cfg);
+                            self.on_config_saved(Some(ctx), &cfg);
                         }
                     },
                 }
