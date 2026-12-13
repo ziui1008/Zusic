@@ -16,7 +16,8 @@ use crate::icons::{icon_button, icon_button_colored, paint_icon, Icon};
 use crate::motion::{extract_cover_palette, paint_dancing_eq_bars};
 use crate::player_bar::PlayerBar;
 use crate::table_utils::{
-    compute_smart_ranked_indices, format_song_copy_text, TableSortState, TrackSortColumn,
+    clean_album_display, compute_smart_ranked_indices, fixed_column_cell, format_song_copy_text,
+    TableSortState, TrackSortColumn,
 };
 use crate::theme::{
     active_theme, glass_elevated_frame, glass_pill_badge, micro_badge, source_display_name_zh,
@@ -1076,11 +1077,13 @@ impl SearchTab {
         let col_title_w =
             (total_w - col_idx_w - col_artist_w - col_album_w - col_right_w - 24.0).max(175.0);
 
-        // Minimal hairline header row (clickable column sort!)
+        // Minimal hairline header row (exact fixed-width aligned columns!)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(
-                vec2(col_idx_w, 26.0),
+            fixed_column_cell(
+                ui,
+                col_idx_w,
+                26.0,
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                 |ui| {
                     ui.label(RichText::new("#").size(11.5).color(t.text_muted));
@@ -1180,8 +1183,10 @@ impl SearchTab {
                             rui.spacing_mut().item_spacing.x = 0.0;
 
                             // Col 1: Index / Checkbox / Playing MusicNote
-                            rui.allocate_ui_with_layout(
-                                vec2(col_idx_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_idx_w,
+                                row_h,
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
                                     if is_checked || pointer_in_row || selected_count > 0 {
@@ -1213,10 +1218,13 @@ impl SearchTab {
                             );
 
                             // Col 2: Title + crisp micro tags (FLAC /已下载 / 源 / 剧集)
-                            rui.allocate_ui_with_layout(
-                                vec2(col_title_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_title_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.add_space(6.0);
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let title_str = song.song_name.as_deref().unwrap_or("未知歌曲");
                                     let title_color = if is_same_playing {
@@ -1266,8 +1274,10 @@ impl SearchTab {
                             );
 
                             // Col 3: Artist
-                            rui.allocate_ui_with_layout(
-                                vec2(col_artist_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_artist_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(6.0);
@@ -1282,17 +1292,21 @@ impl SearchTab {
                                 },
                             );
 
-                            // Col 4: Album
-                            rui.allocate_ui_with_layout(
-                                vec2(col_album_w, row_h),
+                            // Col 4: Album (clean `"NULL"` placeholders to `"—"`)
+                            fixed_column_cell(
+                                &mut rui,
+                                col_album_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(6.0);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(song.album.as_deref().unwrap_or("—"))
-                                                .size(12.0)
-                                                .color(t.text_muted),
+                                            RichText::new(clean_album_display(
+                                                song.album.as_deref(),
+                                            ))
+                                            .size(12.0)
+                                            .color(t.text_muted),
                                         )
                                         .truncate(),
                                     );
@@ -1300,8 +1314,10 @@ impl SearchTab {
                             );
 
                             // Col 5: Hover Action Icons OR clean duration timestamp
-                            rui.allocate_ui_with_layout(
-                                vec2(col_right_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_right_w,
+                                row_h,
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(8.0);
@@ -1670,28 +1686,33 @@ fn render_sort_header(
 ) {
     let t = active_theme();
     let label = sort.header_label(col, title);
-    ui.allocate_ui_with_layout(
-        vec2(width, 26.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
+    let layout = if col == TrackSortColumn::Duration {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    fixed_column_cell(ui, width, 26.0, layout, |ui| {
+        if col == TrackSortColumn::Duration {
+            ui.add_space(8.0);
+        } else {
             ui.add_space(6.0);
-            let active = sort.column == col;
-            let resp = ui
-                .add(
-                    egui::Label::new(RichText::new(label).size(11.5).color(if active {
-                        t.accent
-                    } else {
-                        t.text_muted
-                    }))
-                    .sense(Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("点击切换排序");
-            if resp.clicked() {
-                sort.toggle(col);
-            }
-        },
-    );
+        }
+        let active = sort.column == col;
+        let resp = ui
+            .add(
+                egui::Label::new(RichText::new(label).size(11.5).color(if active {
+                    t.accent
+                } else {
+                    t.text_muted
+                }))
+                .sense(Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("点击切换排序");
+        if resp.clicked() {
+            sort.toggle(col);
+        }
+    });
 }
 
 /// Crisp minimalist rounded checkbox painted directly for clean alignment inside 44px rows.

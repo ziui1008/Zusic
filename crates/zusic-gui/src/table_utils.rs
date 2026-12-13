@@ -245,22 +245,47 @@ fn json_number_at(val: &serde_json::Value, path: &[&str]) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-/// Extract platform-native popularity/heat signals (0.0 ..= 28.0) from `song.raw_data`.
+/// Extract the named original artist from cover markers such as
+/// `"晴天 (原唱 周杰伦)"`, `"晴天（原唱：周杰伦）"`, or `"晴天 (翻自 周杰伦)"`.
+fn extract_mentioned_original_artist(title: &str) -> Option<String> {
+    let (_, suffix) = split_title_and_suffix(title);
+    for text in [suffix.as_str(), title] {
+        for marker in ["原唱：", "原唱:", "原唱 ", "翻自：", "翻自:", "翻自 "] {
+            if let Some(pos) = text.find(marker) {
+                let after = text[pos + marker.len()..].trim();
+                let candidate = after
+                    .split([')', '）', ']', '】', '/', '|', '·', '(', '（'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let compact = primary_artist_compact(candidate);
+                if compact.chars().count() >= 2 {
+                    return Some(compact);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract balanced cross-platform popularity/heat signals (0.0 ..= 8.0) from `song.raw_data`.
+/// Kept intentionally bounded so one platform's `pop=100` (often assigned to viral covers)
+/// never overwhelms another platform's studio lossless original.
 fn extract_native_popularity_score(song: &SongInfo) -> f64 {
     let raw = &song.raw_data;
-    // NetEase `pop` (0..=100)
+    // NetEase `pop` (0..=100) -> 0..=8.0
     if let Some(pop) = json_number_at(raw, &["search", "pop"])
         .or_else(|| json_number_at(raw, &["search_result", "pop"]))
         .or_else(|| json_number_at(raw, &["pop"]))
     {
-        return (pop.clamp(0.0, 100.0) / 100.0) * 28.0;
+        return (pop.clamp(0.0, 100.0) / 100.0) * 8.0;
     }
 
-    // Kuwo `SCORE100` (0..=100) or `HOT`
+    // Kuwo `SCORE100` / `HOT` / `HASMV` -> 0..=8.0
     if let Some(score100) =
         json_number_at(raw, &["search", "SCORE100"]).or_else(|| json_number_at(raw, &["SCORE100"]))
     {
-        return (score100.clamp(0.0, 100.0) / 100.0) * 24.0;
+        return (score100.clamp(0.0, 100.0) / 100.0) * 8.0;
     }
     if let Some(hot) = json_number_at(raw, &["search", "HOT"])
         .or_else(|| json_number_at(raw, &["HOT"]))
@@ -268,11 +293,24 @@ fn extract_native_popularity_score(song: &SongInfo) -> f64 {
         .or_else(|| json_number_at(raw, &["hot"]))
     {
         if hot > 0.0 {
-            return ((hot + 1.0).log10() * 4.5).clamp(0.0, 24.0);
+            return ((hot + 1.0).log10() * 1.8).clamp(0.0, 8.0);
         }
     }
+    let has_kuwo_mv = raw
+        .get("search")
+        .and_then(|s| s.get("HASMV").or_else(|| s.get("MVFLAG")))
+        .or_else(|| raw.get("HASMV").or_else(|| raw.get("MVFLAG")))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim() == "1")
+                .or_else(|| v.as_i64().map(|n| n > 0))
+        })
+        .unwrap_or(false);
+    if has_kuwo_mv {
+        return 6.0;
+    }
 
-    // QQ Music signals: official MV vid / album presence / hot rank
+    // QQ Music signals: official MV vid / album pay flag -> 0..=8.0
     let mut qq_heat = 0.0_f64;
     let mv_vid = raw
         .get("search")
@@ -286,16 +324,16 @@ fn extract_native_popularity_score(song: &SongInfo) -> f64 {
         })
         .unwrap_or("");
     if !mv_vid.trim().is_empty() {
-        qq_heat += 10.0;
+        qq_heat += 6.0;
     }
     if let Some(payplay) = json_number_at(raw, &["search", "pay", "pay_play"])
         .or_else(|| json_number_at(raw, &["pay", "pay_play"]))
     {
         if payplay > 0.0 {
-            qq_heat += 4.0;
+            qq_heat += 2.0;
         }
     }
-    qq_heat.clamp(0.0, 20.0)
+    qq_heat.clamp(0.0, 8.0)
 }
 
 /// Compute a composite smart-ranking score combining keyword relevance, original-version boost,
@@ -306,9 +344,24 @@ pub fn smart_rank_score(
     source_rank_pos: usize,
     cross_source_hits: usize,
 ) -> f64 {
+    smart_rank_score_with_context(song, query, source_rank_pos, cross_source_hits, false)
+}
+
+fn smart_rank_score_with_context(
+    song: &SongInfo,
+    query: &str,
+    source_rank_pos: usize,
+    cross_source_hits: usize,
+    is_inferred_original_artist: bool,
+) -> f64 {
     let raw_title = song.song_name.as_deref().unwrap_or("").trim();
     let raw_artist = song.singers.as_deref().unwrap_or("").trim();
-    let raw_album = song.album.as_deref().unwrap_or("").trim();
+    let cleaned_album = clean_album_display(song.album.as_deref());
+    let raw_album = if cleaned_album == "—" {
+        ""
+    } else {
+        cleaned_album
+    };
 
     let (base_title, title_suffix) = split_title_and_suffix(raw_title);
     let title_compact = compact_match_text(raw_title);
@@ -411,6 +464,7 @@ pub fn smart_rank_score(
         "remix",
     ];
     const COVER_TAGS: &[&str] = &[
+        "原唱",
         "翻唱",
         "cover",
         "吉他弹唱",
@@ -419,25 +473,43 @@ pub fn smart_rank_score(
         "翻自",
         "尤克里里",
         "网友",
+        "女声版",
+        "男声版",
+        "女生版",
+        "男生版",
+        "深情版",
+        "温柔版",
+        "烟嗓版",
+        "治愈版",
+        "燃版",
+        "戏腔版",
+        "改编版",
+        "吉他版",
+        "合唱版",
+        "翻唱版",
     ];
     const LIVE_TAGS: &[&str] = &["live", "现场", "演唱会", "巡演"];
 
     let mut has_variant_tag = false;
+    let mut is_cover_or_derivative = false;
     if !contains_any_keyword(&query_lower, INST_TAGS)
         && contains_any_keyword(&meta_lower, INST_TAGS)
     {
         score -= 55.0;
         has_variant_tag = true;
+        is_cover_or_derivative = true;
     } else if !contains_any_keyword(&query_lower, DJ_TAGS)
         && contains_any_keyword(&meta_lower, DJ_TAGS)
     {
         score -= 48.0;
         has_variant_tag = true;
+        is_cover_or_derivative = true;
     } else if !contains_any_keyword(&query_lower, COVER_TAGS)
         && contains_any_keyword(&meta_lower, COVER_TAGS)
     {
-        score -= 36.0;
+        score -= 42.0;
         has_variant_tag = true;
+        is_cover_or_derivative = true;
     } else if !contains_any_keyword(&query_lower, LIVE_TAGS)
         && (contains_any_keyword(&title_lower, LIVE_TAGS)
             || contains_any_keyword(&suffix_lower, LIVE_TAGS))
@@ -454,6 +526,21 @@ pub fn smart_rank_score(
         && !raw_title.is_empty()
     {
         score += 12.0;
+    }
+
+    // Strong original-artist boost when other covers/albums in the result set point to this artist
+    // (e.g. `(原唱 周杰伦)` or multiple official versions by the same artist).
+    if is_inferred_original_artist && !is_cover_or_derivative && !is_short_preview_clip {
+        score += 28.0;
+    }
+
+    // Studio album distinction: a real non-eponymous album (e.g. `叶惠美` for `晴天`) is a strong
+    // authenticity signal vs. viral cover singles whose album simply repeats the song title or is NULL.
+    if !is_cover_or_derivative && !raw_album.is_empty() && !base_compact.is_empty() {
+        let is_distinct_album = album_compact != base_compact && album_compact != title_compact;
+        if is_distinct_album {
+            score += 12.0;
+        }
     }
 
     // 3. Popularity, platform native search rank & cross-source consensus
@@ -521,10 +608,12 @@ pub fn compute_smart_ranked_indices(
         return indices;
     }
 
-    // Compute per-source original rank position (0, 1, 2...) across the full search list
+    // Compute per-source original rank position (0, 1, 2...) across the full search list,
+    // cross-source track consensus, and crowd-inferred original artists from cover markers.
     let mut per_source_seen: HashMap<&str, usize> = HashMap::new();
     let mut source_ranks = vec![0usize; songs.len()];
     let mut consensus_sources: HashMap<(String, String), HashSet<&str>> = HashMap::new();
+    let mut inferred_original_artists: HashSet<String> = HashSet::new();
 
     for (idx, song) in songs.iter().enumerate() {
         let src = song.source.as_deref().unwrap_or("");
@@ -532,7 +621,12 @@ pub fn compute_smart_ranked_indices(
         source_ranks[idx] = *pos;
         *pos += 1;
 
-        let (base_title, _) = split_title_and_suffix(song.song_name.as_deref().unwrap_or(""));
+        let raw_title = song.song_name.as_deref().unwrap_or("");
+        if let Some(orig_artist) = extract_mentioned_original_artist(raw_title) {
+            inferred_original_artists.insert(orig_artist);
+        }
+
+        let (base_title, _) = split_title_and_suffix(raw_title);
         let title_key = compact_match_text(&base_title);
         let artist_key = primary_artist_compact(song.singers.as_deref().unwrap_or(""));
         if !title_key.is_empty() {
@@ -548,12 +642,12 @@ pub fn compute_smart_ranked_indices(
         .enumerate()
         .map(|(idx, song)| {
             let (base_title, _) = split_title_and_suffix(song.song_name.as_deref().unwrap_or(""));
-            let key = (
-                compact_match_text(&base_title),
-                primary_artist_compact(song.singers.as_deref().unwrap_or("")),
-            );
+            let artist_key = primary_artist_compact(song.singers.as_deref().unwrap_or(""));
+            let key = (compact_match_text(&base_title), artist_key.clone());
             let hits = consensus_sources.get(&key).map_or(1, HashSet::len);
-            smart_rank_score(song, query, source_ranks[idx], hits)
+            let is_inferred_orig =
+                !artist_key.is_empty() && inferred_original_artists.contains(&artist_key);
+            smart_rank_score_with_context(song, query, source_ranks[idx], hits, is_inferred_orig)
         })
         .collect();
 
@@ -570,6 +664,37 @@ fn cmp_str_ci(a: Option<&str>, b: Option<&str>) -> Ordering {
     let a_low = a.unwrap_or("").trim().to_ascii_lowercase();
     let b_low = b.unwrap_or("").trim().to_ascii_lowercase();
     a_low.cmp(&b_low)
+}
+
+/// Clean dirty placeholder album names (e.g. Kuwo `"NULL"`) for display and scoring.
+pub fn clean_album_display(album: Option<&str>) -> &str {
+    let trimmed = album.unwrap_or("").trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("n/a")
+        || trimmed == "未知"
+        || trimmed == "未知专辑"
+    {
+        "—"
+    } else {
+        trimmed
+    }
+}
+
+/// Allocate an exact fixed-width table cell clipped cleanly to `width x height` so header
+/// columns and virtualized track rows align vertically regardless of content length.
+pub fn fixed_column_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    layout: egui::Layout,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    cell_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    add_contents(&mut cell_ui);
 }
 
 /// Format a clean `"Song - Artist"` string for clipboard copying.

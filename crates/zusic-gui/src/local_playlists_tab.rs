@@ -12,7 +12,7 @@ use zusic_core::{song_history_key, LocalPlaylist, PlaybackStatus, SongInfo};
 use crate::icons::{icon_button, icon_button_colored, paint_icon, Icon};
 use crate::motion::paint_dancing_eq_bars;
 use crate::player_bar::PlayerBar;
-use crate::table_utils::format_song_copy_text;
+use crate::table_utils::{clean_album_display, fixed_column_cell, format_song_copy_text};
 use crate::theme::{active_theme, micro_badge, source_short_name_zh};
 
 #[derive(Debug, Clone)]
@@ -358,8 +358,10 @@ impl LocalPlaylistTab {
                             rui.spacing_mut().item_spacing.x = 0.0;
 
                             // Col 1: Index or Dancing EQ
-                            rui.allocate_ui_with_layout(
-                                vec2(col_idx_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_idx_w,
+                                row_h,
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
                                     if is_same {
@@ -384,10 +386,13 @@ impl LocalPlaylistTab {
                             );
 
                             // Col 2: Title + badges
-                            rui.allocate_ui_with_layout(
-                                vec2(col_title_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_title_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.add_space(6.0);
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let title = song.song_name.as_deref().unwrap_or("未知歌曲");
                                     ui.add(
@@ -413,8 +418,10 @@ impl LocalPlaylistTab {
                             );
 
                             // Col 3: Artist
-                            rui.allocate_ui_with_layout(
-                                vec2(col_artist_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_artist_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(6.0);
@@ -430,16 +437,20 @@ impl LocalPlaylistTab {
                             );
 
                             // Col 4: Album
-                            rui.allocate_ui_with_layout(
-                                vec2(col_album_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_album_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(6.0);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(song.album.as_deref().unwrap_or("—"))
-                                                .size(12.0)
-                                                .color(t.text_muted),
+                                            RichText::new(clean_album_display(
+                                                song.album.as_deref(),
+                                            ))
+                                            .size(12.0)
+                                            .color(t.text_muted),
                                         )
                                         .truncate(),
                                     );
@@ -447,8 +458,10 @@ impl LocalPlaylistTab {
                             );
 
                             // Col 5: Actions or duration
-                            rui.allocate_ui_with_layout(
-                                vec2(col_right_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_right_w,
+                                row_h,
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(8.0);

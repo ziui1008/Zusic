@@ -2264,4 +2264,53 @@ fn test_smart_ranking_match_popularity_original_and_cross_source() {
         ranked_inst[0], 1,
         "explicit '伴奏' query should rank accompaniment #1"
     );
+
+    // Real-world regression: NetEase pop=100 covers must NOT outrank Kuwo studio lossless original
+    // when covers cite `(原唱 周杰伦)` and the original has a distinct studio album (`叶惠美`).
+    let mut wy_cover_1 = make_song("NeteaseMusicClient", "晴天", "wc1", "https://t/wc1.mp3");
+    wy_cover_1.singers = Some("Lucky小爱".to_string());
+    wy_cover_1.album = Some("晴天".to_string());
+    wy_cover_1.duration_s = Some(279);
+    wy_cover_1.ext = Some("mp3".to_string());
+    wy_cover_1.raw_data = serde_json::json!({ "search": { "pop": 100 } });
+
+    let mut wy_cover_2 = make_song(
+        "NeteaseMusicClient",
+        "晴天 (原唱 周杰伦)",
+        "wc2",
+        "https://t/wc2.mp3",
+    );
+    wy_cover_2.singers = Some("RyaVocal".to_string());
+    wy_cover_2.album = Some("晴天".to_string());
+    wy_cover_2.duration_s = Some(271);
+    wy_cover_2.ext = Some("mp3".to_string());
+    wy_cover_2.raw_data = serde_json::json!({ "search": { "pop": 100 } });
+
+    let mut kw_orig = make_song("KuwoMusicClient", "晴天", "ko1", "https://t/ko1.flac");
+    kw_orig.singers = Some("周杰伦".to_string());
+    kw_orig.album = Some("叶惠美".to_string());
+    kw_orig.duration_s = Some(269);
+    kw_orig.ext = Some("flac".to_string());
+
+    let mut wy_female = make_song(
+        "NeteaseMusicClient",
+        "晴天 (女声版)",
+        "wf1",
+        "https://t/wf1.mp3",
+    );
+    wy_female.singers = Some("GYBeat".to_string());
+    wy_female.duration_s = Some(269);
+    wy_female.ext = Some("mp3".to_string());
+
+    let rw = vec![wy_cover_1, wy_cover_2, kw_orig, wy_female];
+    let rw_ranked = compute_smart_ranked_indices(&rw, "晴天", "", TableSortState::default());
+    assert_eq!(
+        rw_ranked[0], 2,
+        "Kuwo studio lossless original by 周杰伦 (叶惠美) must rank #1 over NetEase pop=100 covers"
+    );
+    assert!(
+        rw_ranked.iter().position(|&i| i == 1).unwrap() > 1
+            && rw_ranked.iter().position(|&i| i == 3).unwrap() > 1,
+        "`(原唱 周杰伦)` and `(女声版)` covers must be downranked below original tracks"
+    );
 }

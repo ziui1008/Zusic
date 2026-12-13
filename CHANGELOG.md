@@ -5,6 +5,12 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-13
+
+### Fixed
+- **Exact Fixed-Width Table Column Alignment & Dirty Album Cleanup (`zusic-gui`)**: Replaced shrinking `allocate_ui_with_layout` cells with clipped `fixed_column_cell` slots across Search, Playlist, and Local Playlist tables so `#` / `歌曲` / `歌手` / `专辑` / `时长` headers and rows align vertically with pixel accuracy, and sanitized placeholder album strings (`"NULL"`, `"none"`, `"N/A"`) to `"—"`.
+- **Smart Ranking Cross-Source Original-Artist Calibration (`zusic-gui`)**: Balanced platform-native popularity scoring (capping NetEase `pop` at `8.0` and adding Kuwo MV signals) so viral covers on one platform cannot outrank lossless studio originals on another; recognized cover markers like `(原唱 XXX)`, `(女声版)`, `(深情版)` for downranking while boosting the referenced original artist and distinct studio albums.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added

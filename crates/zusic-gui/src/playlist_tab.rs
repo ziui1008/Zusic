@@ -13,7 +13,8 @@ use crate::motion::paint_dancing_eq_bars;
 use crate::player_bar::PlayerBar;
 use crate::search_tab::{paint_modern_checkbox, source_display_name};
 use crate::table_utils::{
-    compute_visible_track_indices, format_song_copy_text, TableSortState, TrackSortColumn,
+    clean_album_display, compute_visible_track_indices, fixed_column_cell, format_song_copy_text,
+    TableSortState, TrackSortColumn,
 };
 use crate::theme::{
     active_theme, glass_elevated_frame, micro_badge, section_card_frame, source_short_name_zh,
@@ -672,11 +673,13 @@ impl PlaylistTab {
         let col_title_w =
             (total_w - col_idx_w - col_artist_w - col_album_w - col_right_w - 24.0).max(180.0);
 
-        // Minimal clickable header row
+        // Minimal clickable header row (exact fixed-width aligned columns)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(
-                vec2(col_idx_w, 24.0),
+            fixed_column_cell(
+                ui,
+                col_idx_w,
+                24.0,
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                 |ui| {
                     ui.label(RichText::new("#").size(11.5).color(t.text_muted));
@@ -690,29 +693,32 @@ impl PlaylistTab {
             ] {
                 let label = self.sort.header_label(col, title);
                 let active = self.sort.column == col;
-                ui.allocate_ui_with_layout(
-                    vec2(w, 24.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
+                let layout = if col == TrackSortColumn::Duration {
+                    egui::Layout::right_to_left(egui::Align::Center)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
+                fixed_column_cell(ui, w, 24.0, layout, |ui| {
+                    if col == TrackSortColumn::Duration {
+                        ui.add_space(8.0);
+                    } else {
                         ui.add_space(6.0);
-                        if ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(label).size(11.5).color(if active {
-                                        t.accent
-                                    } else {
-                                        t.text_muted
-                                    }),
-                                )
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.sort.toggle(col);
-                        }
-                    },
-                );
+                    }
+                    if ui
+                        .add(
+                            egui::Label::new(RichText::new(label).size(11.5).color(if active {
+                                t.accent
+                            } else {
+                                t.text_muted
+                            }))
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.sort.toggle(col);
+                    }
+                });
             }
         });
         let (sep_rect, _) = ui.allocate_exact_size(vec2(total_w, 1.0), Sense::hover());
@@ -784,8 +790,10 @@ impl PlaylistTab {
                             );
                             rui.spacing_mut().item_spacing.x = 0.0;
 
-                            rui.allocate_ui_with_layout(
-                                vec2(col_idx_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_idx_w,
+                                row_h,
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
                                     if is_checked || hovered || selected_count > 0 {
@@ -815,10 +823,13 @@ impl PlaylistTab {
                                 },
                             );
 
-                            rui.allocate_ui_with_layout(
-                                vec2(col_title_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_title_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.add_space(6.0);
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let title_color = if is_same_playing {
                                         t.accent
@@ -861,8 +872,10 @@ impl PlaylistTab {
                                 },
                             );
 
-                            rui.allocate_ui_with_layout(
-                                vec2(col_artist_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_artist_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(6.0);
@@ -877,24 +890,30 @@ impl PlaylistTab {
                                 },
                             );
 
-                            rui.allocate_ui_with_layout(
-                                vec2(col_album_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_album_w,
+                                row_h,
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(6.0);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(song.album.as_deref().unwrap_or("—"))
-                                                .size(12.0)
-                                                .color(t.text_muted),
+                                            RichText::new(clean_album_display(
+                                                song.album.as_deref(),
+                                            ))
+                                            .size(12.0)
+                                            .color(t.text_muted),
                                         )
                                         .truncate(),
                                     );
                                 },
                             );
 
-                            rui.allocate_ui_with_layout(
-                                vec2(col_right_w, row_h),
+                            fixed_column_cell(
+                                &mut rui,
+                                col_right_w,
+                                row_h,
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(8.0);
