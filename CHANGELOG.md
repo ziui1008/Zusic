@@ -5,6 +5,23 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+- **Minimalist 3-Panel Modern UI/UX Overhaul (`zusic-core`, `zusic-app`, `zusic-gui`)**: Redesigned the desktop layout inspired by LX Music and Apple Music with a `184px` left navigation rail, a single-row pill search bar with compact source-picker popover (`音源 N/M ▾`), full-width borderless `44px` track rows with hover vector actions and floating batch download bar, a persistent `74px` unified bottom player bar (edge seek bar, `48px` cover art, playback queue drawer, ListLoop / SingleLoop / Shuffle modes, custom thin volume bar), and a `240px` cover + large-type immersive synced LRC lyrics stage.
+- **26 Custom Painter Vector Icons & 5 Accent Themes (`zusic-core`, `zusic-gui`)**: Added pure `egui::Painter` anti-aliased vector icons (`icons.rs`) and persistent Light / Dark dual backdrops paired with 5 accent colors (`AccentColor::Ocean` soft blue default `#3B9EFF` / `#64B5FF`, `Emerald`, `Rose`, `Amber`, `Violet`).
+
+### Fixed
+- **Playback Auto-Advance on Natural Track Completion (`zusic-core`, `zusic-app`, `zusic-gui`)**: Added explicit `PlaybackSnapshot::ended_naturally` state set only on natural EOF (never on manual stop or error) and latched auto-advance inside `PlayerBar` so `ListLoop`, `SingleLoop`, and `Shuffle` reliably advance queues even when `AudioPlayer` resets `position_ms` to `0` and emits `PlaybackStateChanged` via `EventBus`.
+- **On-Demand `resolve_playable` Metadata Preservation (`zusic-sources`)**: Fixed `build_resolve_meta` across NetEase, QQ, Kugou, and Kuwo adapters to read `raw_data["search"]` (with fallback to `"search_result"`) and populate QQ `"title"` so `resolve_playable` retains `AlbumID`, `MixSongID`, `albummid`, and track metadata during URL refresh.
+- **Download Queue `Queued -> Pause -> Resume` Concurrency Race (`zusic-download`)**: Transitioned `Queued -> Downloading` atomically inside `DownloadManager::dispatch_loop` under lock and guarded `run_download_task` so duplicate queue entries can never spawn concurrent workers writing to the same `.part` file.
+- **Atomic History & Config Persistence on Windows (`zusic-core`)**: Removed destructive `fs::remove_file(&target)` fallback in `DownloadHistoryStore::save` and added bounded sharing-violation retry loops in both `history.rs` and `config.rs` so existing files are never erased on transient Windows file locks.
+- **GUI Virtualization, Controls & Theme Hygiene (`zusic-gui`)**: Added stable `push_id` / `.id_salt(...)` scopes to all 4 virtualized `show_rows` lists, resumed paused tracks cleanly on play/double-click instead of restarting from `00:00`, fixed `Esc` Z-order and IME/modal shortcut gating, applied Settings theme/accent updates immediately without waiting for the next input event (and removed the duplicate theme dropdown), and fixed cover cache failure retention and per-frame byte cloning while decoding.
+
+### Security
+- **Fail-Closed FFmpeg Installer & Enforced TLS Verification (`zusic-download`)**: Removed unverified `gh-proxy.com` and mutable `gyan.dev` fallback mirrors from `DEFAULT_FFMPEG_MIRRORS`, pinned SHA-256 verification across all built-in `b6.0` mirrors, refused unverified mirrors when `verify_exec = true`, and forced `verify: Some(true)` on FFmpeg binary downloads even when global `verify_tls` is disabled.
+- **Strict Cookie Isolation, TLS Fallback Hardening & Kuwo Zlib Cap (`zusic-net`, `zusic-sources`)**: Prevented `request_overrides.cookies` and `Cookie`/`Authorization` headers from leaking through `isolate_cookies: true`, third-party request builders, and non-first-party audio probes; stripped URL tokens before `is_tls_error` matching; stripped credentials and blocked `Set-Cookie` persistence on `tls_fallback` retries; guarded `KuwoCryptoUtils::xor_encrypt` against empty keys and capped `decode_lyrics` zlib decompression at `2 MiB`.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
