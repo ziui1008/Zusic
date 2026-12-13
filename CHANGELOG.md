@@ -5,6 +5,21 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- **Built-in Pure-Rust Audio Preview Player & Synced LRC Lyrics (`zusic-core`, `zusic-app`, `zusic-gui`)**: Added a 100% pure-Rust preview player powered by `rodio` + `symphonia` (`MP3`, `FLAC`, `AAC/M4A/MP4`, `OGG/Vorbis`, `WAV`) on a lazily-spawned dedicated audio thread with `0%` idle CPU usage, a floating Liquid Glass mini player bar (play/pause, stop, draggable seek bar, volume/mute, single-line live lyric ticker), an expandable synchronized LRC window + Search inspector live lyric highlight with auto-scroll-to-center and click-to-seek, local-file-first offline preview, and automatic expired-URL refresh via `SourceAdapter::resolve_playable`.
+- **Light Frost & Dark Obsidian Liquid Glass Theme (`zusic-core`, `zusic-app`, `zusic-gui`)**: Added persistent `ThemeMode` (`Light` / `Dark`) with a high-contrast Obsidian Liquid Glass dark palette (`#0B1018` ambient backdrop, frosted dark glass cards/toolbars/modals, crisp ice-blue accents), one-click top-bar toggle, and Settings sync while strictly preserving `0 Hz` idle repaint.
+- **Pause/Resume Downloads with HTTP `Range` Resume & Sanitized History (`zusic-core`, `zusic-download`, `zusic-app`, `zusic-gui`)**: Added `TaskStatus::Paused`, pause/resume/pause-all controls, `.part` preservation on pause/retry with HTTP `Range` + `If-Range` (`206` append / `200` safe rewrite / `416` handling), atomic sanitized `%APPDATA%\zusic\history.json` persistence (excluding raw payloads, signed URLs, and cookies), and instant `[已下载]` badges across Search and Playlist tables.
+- **Audio Quality Preference & On-Demand URL Resolution (`zusic-core`, `zusic-sources`, `zusic-app`, `zusic-gui`)**: Added `QualityPreference` (`LosslessFirst` / `High320k` / `Standard`) selector in the top bar and Settings, plus `SourceAdapter::resolve_playable` across NetEase, QQ, Kugou, and Kuwo adapters.
+- **Desktop Power-User UX (`zusic-gui`)**: Added clickable column sorting (Asc / Desc / Default) and live keyword filtering across Search and Playlist tables without breaking selection indices, right-click context menus across Search, Playlist, and Downloads tables, non-intrusive global shortcuts (`Ctrl+F`, `Ctrl+A`, `Space`, `Esc`), and zero-polling paste/input playlist URL detection with one-click jump to Playlist parsing.
+
+### Changed
+- **Search Pipeline Performance (`zusic-net`, `zusic-sources`)**: Added 300s instance-scoped TTL bootstrap caching (`qqovo`, `xiaoqin`, `znnu`, `jbsou`), consolidated `ensure_song_meta` to once per track with a sentinel guard, and enabled early-stop concurrent search parsing once strict page targets are met.
+
+### Security
+- **Removed Legacy Hardcoded NetEase `MUSIC_U` Cookie (`zusic-sources`)**: Cleared `DEFAULT_COOKIES` in `crypto_netease.rs` so anonymous visitor mode embeds zero account session credentials while preserving user-configured cookie overrides and third-party fallback routing.
+
 ## [0.3.2] - 2026-12-13
 
 ### Fixed
