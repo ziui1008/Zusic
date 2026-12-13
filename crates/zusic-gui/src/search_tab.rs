@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc};
 
 use egui_extras::{Column, TableBuilder};
 use zusic_app::ZusicAppService;
-use zusic_core::{AppError, DownloadTask, SongInfo};
+use zusic_core::{song_history_key, AppError, DownloadTask, SongInfo};
 
 use crate::dialogs::format_song_size;
 use crate::theme::{
@@ -273,6 +273,7 @@ pub struct SearchTab {
     pub cover_cache: CoverLruCache,
     pub cover_display: CoverDisplayState,
     pub progress: SearchProgressState,
+    pub downloaded_keys: HashSet<String>,
     cover_textures: HashMap<String, egui::TextureHandle>,
     decode_tx: mpsc::Sender<DecodedCoverResult>,
     decode_rx: mpsc::Receiver<DecodedCoverResult>,
@@ -299,6 +300,7 @@ impl SearchTab {
             cover_cache: CoverLruCache::new(MAX_COVER_CACHE),
             cover_display: CoverDisplayState::Empty,
             progress: SearchProgressState::default(),
+            downloaded_keys: HashSet::new(),
             cover_textures: HashMap::new(),
             decode_tx,
             decode_rx,
@@ -849,6 +851,11 @@ impl SearchTab {
                                             ui.label((idx + 1).to_string());
                                         });
                                         row.col(|ui| {
+                                            let is_dl = song_history_key(song)
+                                                .is_some_and(|k| self.downloaded_keys.contains(&k));
+                                            if is_dl {
+                                                ui.colored_label(Palette::SUCCESS, "[已下载]");
+                                            }
                                             ui.add(
                                                 egui::Label::new(
                                                     song.song_name.as_deref().unwrap_or("未知"),

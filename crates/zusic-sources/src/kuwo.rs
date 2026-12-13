@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, SongInfo,
+    AppError, AudioProbeResult, ErrorCode, PlaylistResult, QualityPreference, RequestOverrides,
+    RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
@@ -20,8 +21,9 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, build_url_with_query, json_as_f64, json_as_string, AdapterContext,
-    BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+    build_song_info, build_url_with_query, is_meta_checked, json_as_f64, json_as_string,
+    mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
+    ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
 };
 use crate::crypto_kuwo::KuwoCryptoUtils;
 use crate::third_party::{
@@ -280,10 +282,11 @@ impl KuwoAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<Value, AppError> {
-        if json_as_string(search_result.get("SONGNAME"))
-            .or_else(|| json_as_string(search_result.get("name")))
-            .or_else(|| json_as_string(search_result.get("songName")))
-            .is_some()
+        if is_meta_checked(search_result)
+            || json_as_string(search_result.get("SONGNAME"))
+                .or_else(|| json_as_string(search_result.get("name")))
+                .or_else(|| json_as_string(search_result.get("songName")))
+                .is_some()
         {
             return Ok(search_result.clone());
         }
@@ -763,17 +766,31 @@ impl KuwoAdapter {
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
+        let song_id = Self::extract_song_id(track_meta);
+        let mut enriched = if !song_id.is_empty() {
+            match self
+                .ensure_song_meta(ctx, track_meta, &song_id, request_overrides, cancel)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => track_meta.clone(),
+            }
+        } else {
+            track_meta.clone()
+        };
+        mark_meta_checked(&mut enriched);
         let lossless_is_sufficient =
             !self
                 .helper
                 .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
         let song_info_flac = self
-            .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
+            .parse_with_third_party_apis(ctx, &enriched, request_overrides, cancel)
             .await?;
         let song_info = match self
             .parse_with_official_api(
                 ctx,
-                track_meta,
+                &enriched,
                 song_info_flac.clone(),
                 lossless_is_sufficient,
                 request_overrides,
@@ -790,6 +807,40 @@ impl KuwoAdapter {
         } else {
             Ok(song_info_flac)
         }
+    }
+
+    fn build_resolve_meta(song: &SongInfo) -> Value {
+        let base = song
+            .raw_data
+            .get("search_result")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| song.raw_data.is_object().then(|| song.raw_data.clone()))
+            .unwrap_or_else(|| json!({}));
+        let mut map = base.as_object().cloned().unwrap_or_default();
+        if Self::extract_song_id(&Value::Object(map.clone())).is_empty() {
+            if let Some(ref ident) = song.identifier {
+                if !ident.trim().is_empty() {
+                    map.insert(
+                        "MUSICRID".to_string(),
+                        Value::String(ident.trim().to_string()),
+                    );
+                }
+            }
+        }
+        if !map.contains_key("SONGNAME") && !map.contains_key("name") {
+            if let Some(ref name) = song.song_name {
+                if !name.trim().is_empty() {
+                    map.insert("SONGNAME".to_string(), Value::String(name.clone()));
+                }
+            }
+        }
+        if !map.contains_key("DURATION") {
+            if let Some(dur_s) = song.duration_s.filter(|&d| d > 0) {
+                map.insert("DURATION".to_string(), json!(dur_s));
+            }
+        }
+        Value::Object(map)
     }
 
     pub fn extract_playlist_id(url: &str) -> Option<String> {
@@ -942,10 +993,15 @@ impl SourceAdapter for KuwoAdapter {
                             .clamp(4, 6);
                         let ctx_c = ctx.clone();
                         let ro_c = req_ov.clone();
+                        let target_valid = ctx
+                            .config
+                            .strict_limit_search_size_per_page
+                            .then_some(page_size);
                         let resolved = helper
-                            .resolve_items_concurrently_with_progress(
+                            .resolve_items_concurrently_with_early_stop(
                                 candidates,
                                 concurrency,
+                                target_valid,
                                 &cancel,
                                 sub_prog.as_ref(),
                                 move |item, cancel| {
@@ -958,6 +1014,7 @@ impl SourceAdapter for KuwoAdapter {
                                             .await
                                     }
                                 },
+                                BaseAdapterHelper::is_valid_song,
                             )
                             .await?;
 
@@ -1101,5 +1158,70 @@ impl SourceAdapter for KuwoAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let meta = Self::build_resolve_meta(song);
+        let resolved = match quality {
+            QualityPreference::LosslessFirst => {
+                self.parse_single_track(ctx, &meta, request_overrides, &cancel)
+                    .await?
+            }
+            QualityPreference::High320k | QualityPreference::Standard => {
+                let song_id = Self::extract_song_id(&meta);
+                let mut enriched = if !song_id.is_empty() {
+                    match self
+                        .ensure_song_meta(ctx, &meta, &song_id, request_overrides, &cancel)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                        Err(_) => meta.clone(),
+                    }
+                } else {
+                    meta.clone()
+                };
+                mark_meta_checked(&mut enriched);
+                let official = match self
+                    .parse_with_official_api(
+                        ctx,
+                        &enriched,
+                        self.empty_song(&enriched, json!({})),
+                        false,
+                        request_overrides,
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(s) if s.with_valid_download_url() => Some(s),
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    _ => None,
+                };
+                match official {
+                    Some(s) => s,
+                    None => {
+                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
+                            .await?
+                    }
+                }
+            }
+        };
+        if resolved.with_valid_download_url() {
+            Ok(merge_resolved_playable(song, resolved))
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "KuwoAdapter failed to resolve a playable URL.",
+                Some(&self.metadata.source_id),
+            ))
+        }
     }
 }

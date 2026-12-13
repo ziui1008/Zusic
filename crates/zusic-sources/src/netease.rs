@@ -18,7 +18,7 @@ use url::Url;
 
 use zusic_core::{
     is_valid_audio_ext, normalize_ext, AppError, AudioProbeResult, ErrorCode, PlaylistResult,
-    RequestOverrides, RequestPhase, SongInfo,
+    QualityPreference, RequestOverrides, RequestPhase, SongInfo,
 };
 use zusic_net::{
     byte2mb, clean_lrc, extract_duration_seconds_from_lrc, host_matches_suffix, legalize_string,
@@ -26,8 +26,9 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, encode_form_pairs, json_as_f64, json_as_string, AdapterContext,
-    BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+    build_song_info, encode_form_pairs, is_meta_checked, json_as_f64, json_as_string,
+    mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
+    ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata, BOOTSTRAP_CACHE_TTL,
 };
 use crate::crypto_netease::{EapiCryptoUtils, DEFAULT_COOKIES, MUSIC_QUALITIES};
 use crate::third_party::{
@@ -328,7 +329,7 @@ impl NeteaseAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<Value, AppError> {
-        if json_as_string(search_result.get("name")).is_some() {
+        if is_meta_checked(search_result) || json_as_string(search_result.get("name")).is_some() {
             return Ok(search_result.clone());
         }
         let Some(song_id) = json_as_string(search_result.get("id")) else {
@@ -456,25 +457,39 @@ impl NeteaseAdapter {
         headers.insert("Content-Type".to_string(), "application/json".to_string());
 
         self.helper.check_cancelled(cancel)?;
-        let ts_ms = chrono::Utc::now().timestamp_millis();
-        let mut ip_opts = third_party_request_options(
-            &self.metadata.source_id,
-            headers.clone(),
-            request_overrides,
-        );
-        ip_opts.body = Some(serde_json::to_vec(&json!({"timestamp": ts_ms})).unwrap());
-        ip_opts.tls_fallback = true;
-        let ip_resp = ctx
-            .http_client
-            .post(
-                "https://nextmusic.toubiec.cn/api/ip",
-                ip_opts,
-                cancel.clone(),
-            )
-            .await?;
-        let ip_json = parse_json_payload(&ip_resp.bytes().await?)?;
+        const XIAOQIN_IP_CACHE_KEY: &str = "bootstrap:netease:xiaoqin:ip";
         let ip_address =
-            json_as_string(safe_extract_from_dict(&ip_json, &["data", "ip"])).unwrap_or_default();
+            if let Some(cached) = ctx.http_client.get_cached_value(XIAOQIN_IP_CACHE_KEY) {
+                json_as_string(Some(&cached)).unwrap_or_default()
+            } else {
+                let ts_ms = chrono::Utc::now().timestamp_millis();
+                let mut ip_opts = third_party_request_options(
+                    &self.metadata.source_id,
+                    headers.clone(),
+                    request_overrides,
+                );
+                ip_opts.body = Some(serde_json::to_vec(&json!({"timestamp": ts_ms})).unwrap());
+                ip_opts.tls_fallback = true;
+                let ip_resp = ctx
+                    .http_client
+                    .post(
+                        "https://nextmusic.toubiec.cn/api/ip",
+                        ip_opts,
+                        cancel.clone(),
+                    )
+                    .await?;
+                let ip_json = parse_json_payload(&ip_resp.bytes().await?)?;
+                let ip = json_as_string(safe_extract_from_dict(&ip_json, &["data", "ip"]))
+                    .unwrap_or_default();
+                if !ip.is_empty() {
+                    ctx.http_client.set_cached_value(
+                        XIAOQIN_IP_CACHE_KEY,
+                        Value::String(ip.clone()),
+                        BOOTSTRAP_CACHE_TTL,
+                    );
+                }
+                ip
+            };
 
         let mut song_info = self.empty_song();
         for &music_quality in MUSIC_QUALITIES {
@@ -793,25 +808,50 @@ impl NeteaseAdapter {
         );
 
         self.helper.check_cancelled(cancel)?;
-        let mut key_headers = BTreeMap::new();
-        key_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-        let key_opts =
-            third_party_request_options(&self.metadata.source_id, key_headers, request_overrides);
-        let key_resp = ctx
-            .http_client
-            .get(&format!("{BASE_URL}/api/key"), key_opts, cancel.clone())
-            .await?;
-        let key_data = parse_json_payload(&key_resp.bytes().await?)?;
-        let Some(key_token) =
-            json_as_string(safe_extract_from_dict(&key_data, &["data", "keyToken"]))
-        else {
-            return Ok(self.empty_song());
-        };
-        let Some(b64_key) = json_as_string(safe_extract_from_dict(&key_data, &["data", "key"]))
-        else {
-            return Ok(self.empty_song());
+        const ZNNU_KEY_CACHE_KEY: &str = "bootstrap:netease:znnu:key";
+        let (key_token, b64_key) = if let Some(cached) =
+            ctx.http_client.get_cached_value(ZNNU_KEY_CACHE_KEY)
+        {
+            let tok = json_as_string(cached.get("keyToken"));
+            let key = json_as_string(cached.get("key"));
+            match (tok, key) {
+                (Some(t), Some(k)) => (t, k),
+                _ => {
+                    ctx.http_client.invalidate_cached_value(ZNNU_KEY_CACHE_KEY);
+                    return Ok(self.empty_song());
+                }
+            }
+        } else {
+            let mut key_headers = BTreeMap::new();
+            key_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+            let key_opts = third_party_request_options(
+                &self.metadata.source_id,
+                key_headers,
+                request_overrides,
+            );
+            let key_resp = ctx
+                .http_client
+                .get(&format!("{BASE_URL}/api/key"), key_opts, cancel.clone())
+                .await?;
+            let key_data = parse_json_payload(&key_resp.bytes().await?)?;
+            let Some(key_token) =
+                json_as_string(safe_extract_from_dict(&key_data, &["data", "keyToken"]))
+            else {
+                return Ok(self.empty_song());
+            };
+            let Some(b64_key) = json_as_string(safe_extract_from_dict(&key_data, &["data", "key"]))
+            else {
+                return Ok(self.empty_song());
+            };
+            ctx.http_client.set_cached_value(
+                ZNNU_KEY_CACHE_KEY,
+                json!({ "keyToken": key_token, "key": b64_key }),
+                BOOTSTRAP_CACHE_TTL,
+            );
+            (key_token, b64_key)
         };
         let Ok(aes_key) = BASE64_STANDARD.decode(b64_key.trim()) else {
+            ctx.http_client.invalidate_cached_value(ZNNU_KEY_CACHE_KEY);
             return Ok(self.empty_song());
         };
 
@@ -1667,15 +1707,24 @@ impl NeteaseAdapter {
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
+        let mut enriched = match self
+            .ensure_song_meta(ctx, track_meta, request_overrides, cancel)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(_) => track_meta.clone(),
+        };
+        mark_meta_checked(&mut enriched);
         let lossless_is_sufficient =
             self.third_party_allowed(ctx, RequestPhase::Parse, request_overrides);
         let song_info_flac = self
-            .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
+            .parse_with_third_party_apis(ctx, &enriched, request_overrides, cancel)
             .await?;
         let song_info = match self
             .parse_with_official_api(
                 ctx,
-                track_meta,
+                &enriched,
                 song_info_flac.clone(),
                 lossless_is_sufficient,
                 request_overrides,
@@ -1692,6 +1741,37 @@ impl NeteaseAdapter {
         } else {
             Ok(song_info_flac)
         }
+    }
+
+    fn build_resolve_meta(song: &SongInfo) -> Value {
+        let base = song
+            .raw_data
+            .get("search_result")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| song.raw_data.is_object().then(|| song.raw_data.clone()))
+            .unwrap_or_else(|| json!({}));
+        let mut map = base.as_object().cloned().unwrap_or_default();
+        if !map.contains_key("id") {
+            if let Some(ref ident) = song.identifier {
+                if !ident.trim().is_empty() {
+                    map.insert("id".to_string(), Value::String(ident.trim().to_string()));
+                }
+            }
+        }
+        if !map.contains_key("name") {
+            if let Some(ref name) = song.song_name {
+                if !name.trim().is_empty() {
+                    map.insert("name".to_string(), Value::String(name.clone()));
+                }
+            }
+        }
+        if !map.contains_key("dt") {
+            if let Some(dur_s) = song.duration_s.filter(|&d| d > 0) {
+                map.insert("dt".to_string(), json!(dur_s.saturating_mul(1000)));
+            }
+        }
+        Value::Object(map)
     }
 
     pub fn extract_playlist_id(url: &str) -> Option<String> {
@@ -1883,10 +1963,15 @@ impl SourceAdapter for NeteaseAdapter {
                             .clamp(4, 6);
                         let ctx_c = ctx.clone();
                         let ro_c = req_ov.clone();
+                        let target_valid = ctx
+                            .config
+                            .strict_limit_search_size_per_page
+                            .then_some(page_size);
                         let resolved = helper
-                            .resolve_items_concurrently_with_progress(
+                            .resolve_items_concurrently_with_early_stop(
                                 candidates,
                                 concurrency,
+                                target_valid,
                                 &cancel,
                                 sub_prog.as_ref(),
                                 move |item, cancel| {
@@ -1899,6 +1984,7 @@ impl SourceAdapter for NeteaseAdapter {
                                             .await
                                     }
                                 },
+                                BaseAdapterHelper::is_valid_song,
                             )
                             .await?;
 
@@ -2084,5 +2170,65 @@ impl SourceAdapter for NeteaseAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let meta = Self::build_resolve_meta(song);
+        let resolved = match quality {
+            QualityPreference::LosslessFirst => {
+                self.parse_single_track(ctx, &meta, request_overrides, &cancel)
+                    .await?
+            }
+            QualityPreference::High320k | QualityPreference::Standard => {
+                let mut enriched = match self
+                    .ensure_song_meta(ctx, &meta, request_overrides, &cancel)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => meta.clone(),
+                };
+                mark_meta_checked(&mut enriched);
+                let official = match self
+                    .parse_with_official_api(
+                        ctx,
+                        &enriched,
+                        self.empty_song(),
+                        false,
+                        request_overrides,
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(s) if s.with_valid_download_url() => Some(s),
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    _ => None,
+                };
+                match official {
+                    Some(s) => s,
+                    None => {
+                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
+                            .await?
+                    }
+                }
+            }
+        };
+        if resolved.with_valid_download_url() {
+            Ok(merge_resolved_playable(song, resolved))
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "NeteaseAdapter failed to resolve a playable URL.",
+                Some(&self.metadata.source_id),
+            ))
+        }
     }
 }

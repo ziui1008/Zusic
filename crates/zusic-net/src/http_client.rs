@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
@@ -72,6 +73,9 @@ impl Default for HttpRequestOptions {
 
 type CookieJarKey = (String, bool, String);
 type CookieJarMap = HashMap<CookieJarKey, BTreeMap<String, String>>;
+type BootstrapCacheMap = HashMap<String, (Instant, serde_json::Value)>;
+
+const MAX_BOOTSTRAP_CACHE_ENTRIES: usize = 128;
 
 pub struct HttpClient {
     config: RwLock<AppConfig>,
@@ -79,6 +83,7 @@ pub struct HttpClient {
     #[cfg(feature = "tls-impersonate")]
     impersonate_transport: Option<Arc<dyn HttpTransport>>,
     cookie_jars: Mutex<CookieJarMap>,
+    bootstrap_cache: Mutex<BootstrapCacheMap>,
     warned_missing_impersonate: AtomicBool,
     health_tracker: EndpointHealthTracker,
 }
@@ -91,6 +96,7 @@ impl HttpClient {
             #[cfg(feature = "tls-impersonate")]
             impersonate_transport: Some(Arc::new(crate::transport::WreqImpersonateTransport)),
             cookie_jars: Mutex::new(HashMap::new()),
+            bootstrap_cache: Mutex::new(HashMap::new()),
             warned_missing_impersonate: AtomicBool::new(false),
             health_tracker: EndpointHealthTracker::new(),
         }
@@ -103,6 +109,7 @@ impl HttpClient {
             #[cfg(feature = "tls-impersonate")]
             impersonate_transport: None,
             cookie_jars: Mutex::new(HashMap::new()),
+            bootstrap_cache: Mutex::new(HashMap::new()),
             warned_missing_impersonate: AtomicBool::new(false),
             health_tracker: EndpointHealthTracker::new(),
         }
@@ -110,6 +117,55 @@ impl HttpClient {
 
     pub fn health_tracker(&self) -> &EndpointHealthTracker {
         &self.health_tracker
+    }
+
+    /// Retrieve an instance-scoped cached bootstrap/handshake value if it has not expired.
+    pub fn get_cached_value(&self, key: &str) -> Option<serde_json::Value> {
+        let now = Instant::now();
+        let mut cache = self
+            .bootstrap_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((expires_at, val)) = cache.get(key) {
+            if now < *expires_at {
+                return Some(val.clone());
+            }
+            cache.remove(key);
+        }
+        None
+    }
+
+    /// Store an instance-scoped bootstrap/handshake value with a bounded TTL.
+    pub fn set_cached_value(
+        &self,
+        key: impl Into<String>,
+        value: serde_json::Value,
+        ttl: Duration,
+    ) {
+        if ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self
+            .bootstrap_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_BOOTSTRAP_CACHE_ENTRIES {
+            cache.retain(|_, (expires_at, _)| now < *expires_at);
+            if cache.len() >= MAX_BOOTSTRAP_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(key.into(), (now + ttl, value));
+    }
+
+    /// Invalidate a single cached bootstrap entry (e.g. when a cached token is rejected).
+    pub fn invalidate_cached_value(&self, key: &str) {
+        let mut cache = self
+            .bootstrap_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.remove(key);
     }
 
     pub fn config(&self) -> AppConfig {
@@ -139,6 +195,10 @@ impl HttpClient {
 
     pub fn close(&self) {
         self.renew_session(None);
+        self.bootstrap_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn jar_count(&self) -> usize {

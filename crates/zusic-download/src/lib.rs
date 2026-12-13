@@ -20,7 +20,7 @@ pub use hls::{
     find_ffmpeg_in_path, parse_m3u8_text, run_cancellable_command, DownloadReport, HlsDownloader,
     HlsProgressCallback, KeySpec, MapSpec, SegmentSpec, VariantInfo, CREATE_NO_WINDOW,
 };
-pub use manager::DownloadManager;
+pub use manager::{DownloadCompletedCallback, DownloadManager};
 pub use tagger::{audio_readable, safe_edit_audio, TagWriteResult, TagWriter};
 
 pub fn crate_name() -> &'static str {

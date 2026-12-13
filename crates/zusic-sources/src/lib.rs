@@ -17,9 +17,10 @@ pub mod third_party;
 pub mod ximalaya;
 
 pub use base::{
-    build_song_info, build_url_with_query, encode_form_pairs, json_as_f64, json_as_string,
-    AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter,
-    SourceMetadata,
+    build_song_info, build_url_with_query, encode_form_pairs, is_meta_checked, json_as_f64,
+    json_as_string, mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
+    ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata, BOOTSTRAP_CACHE_TTL,
+    META_CHECKED_SENTINEL,
 };
 pub use bilibili::BilibiliAdapter;
 pub use crypto_kugou::KugouCryptoUtils;

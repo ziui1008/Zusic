@@ -736,3 +736,72 @@ fn test_logging_ring_buffer_file_and_windows_null_handle_safety() {
     // Verify Windows GetStdHandle helper does not panic
     let _ = has_valid_stderr_handle();
 }
+
+#[test]
+fn test_paused_status_and_download_history_store_persistence() {
+    assert_eq!(TaskStatus::Paused.as_str(), "paused");
+    assert!(!TaskStatus::Paused.is_terminal());
+    assert_eq!(
+        serde_json::to_string(&TaskStatus::Paused).unwrap(),
+        "\"paused\""
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let history_path = tmp.path().join("history.json");
+
+    let mut song = SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        identifier: Some("track-42".to_string()),
+        song_name: Some("Midnight Rain".to_string()),
+        singers: Some("Alice".to_string()),
+        album: Some("Blue Hour".to_string()),
+        ext: Some("flac".to_string()),
+        bitrate: Some(980),
+        file_size_bytes: Some(20_480_000),
+        download_url: Some("https://secret-signed.cdn.test/track?token=abc".to_string()),
+        raw_data: serde_json::json!({ "huge_secret_blob": "must_never_be_saved" }),
+        ..Default::default()
+    };
+    song.default_download_cookies
+        .insert("MUSIC_U".to_string(), "super-secret-cookie".to_string());
+
+    let mut store = DownloadHistoryStore::new();
+    let entry1 =
+        DownloadHistoryEntry::from_song_and_path(&song, r"C:\Music\Midnight Rain.flac", 0, 1000.0);
+    store.record(entry1);
+    assert!(store.contains_song(&song));
+    assert_eq!(store.len(), 1);
+
+    // Recording same song again deduplicates and promotes to index 0 with updated path.
+    let entry2 = DownloadHistoryEntry::from_song_and_path(
+        &song,
+        r"C:\Music\Midnight Rain (2).flac",
+        21_000_000,
+        2000.0,
+    );
+    store.record(entry2);
+    assert_eq!(store.len(), 1);
+    assert_eq!(
+        store.entries()[0].saved_path,
+        r"C:\Music\Midnight Rain (2).flac"
+    );
+    assert_eq!(store.entries()[0].file_size_bytes, 21_000_000);
+
+    // Save atomically and verify no raw_data, signed URL, or cookies are persisted.
+    store.save(Some(&history_path)).unwrap();
+    let raw_json = fs::read_to_string(&history_path).unwrap();
+    assert!(!raw_json.contains("huge_secret_blob"));
+    assert!(!raw_json.contains("super-secret-cookie"));
+    assert!(!raw_json.contains("secret-signed.cdn.test"));
+
+    // Reload roundtrip.
+    let reloaded = DownloadHistoryStore::load(Some(&history_path));
+    assert_eq!(reloaded.len(), 1);
+    assert!(reloaded.contains_song(&song));
+
+    // Corrupt file triggers .json.corrupt backup and clean empty fallback.
+    fs::write(&history_path, "{broken json").unwrap();
+    let recovered = DownloadHistoryStore::load(Some(&history_path));
+    assert!(recovered.is_empty());
+    assert!(history_path.with_extension("json.corrupt").exists());
+}

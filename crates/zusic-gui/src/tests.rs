@@ -1365,3 +1365,57 @@ fn test_settings_tab_non_blocking_folder_picker_polling() {
 
     service.shutdown(true);
 }
+
+#[test]
+fn test_gui_paused_task_is_idle_and_history_cache_syncs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let history_path = tmp.path().join("history.json");
+
+    let song = make_song(
+        "NeteaseMusicClient",
+        "Cached Song",
+        "cached-1",
+        "https://cdn.test/cached.mp3",
+    );
+    let mut initial_store = zusic_core::DownloadHistoryStore::new();
+    initial_store.record(zusic_core::DownloadHistoryEntry::from_song_and_path(
+        &song,
+        r"C:\Music\Cached Song.mp3",
+        1024,
+        100.0,
+    ));
+    initial_store.save(Some(&history_path)).unwrap();
+
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                auto_supplement_tags: false,
+                ..Default::default()
+            })
+            .history_path(&history_path)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    // Startup loads history keys into both SearchTab and PlaylistTab.
+    let key = zusic_core::song_history_key(&song).unwrap();
+    assert!(app.search_tab.downloaded_keys.contains(&key));
+    assert!(app.playlist_tab.downloaded_keys.contains(&key));
+    assert_eq!(app.downloads_tab.history_count, 1);
+
+    // Paused download task must NOT keep active 10 Hz repaint loop running (stays 0 Hz idle).
+    let mut paused_task = zusic_core::DownloadTask::new("t-paused".to_string(), song.clone());
+    paused_task.status = TaskStatus::Paused;
+    paused_task.progress_pct = 50.0;
+    app.downloads_tab.upsert_task(paused_task);
+    assert!(!app.downloads_tab.has_active_tasks());
+    assert!(!app.has_active_async_work());
+    assert_eq!(app.next_repaint_hint(), None);
+
+    app.shutdown();
+}

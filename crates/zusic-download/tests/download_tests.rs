@@ -2211,3 +2211,321 @@ async fn test_p0_env_verify_corrupted_ffmpeg_and_truncated_download_rejected() {
     )
     .is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_download_pause_keeps_part_and_resumes_via_http_range_206() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type ObservedRangeHeaders = Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let second_req_reached = Arc::new(Notify::new());
+    let release_second_req = Arc::new(Notify::new());
+    let observed_ranges: ObservedRangeHeaders = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    struct PauseResumeTransport {
+        calls: Arc<AtomicUsize>,
+        second_req_reached: Arc<Notify>,
+        release_second_req: Arc<Notify>,
+        observed_ranges: ObservedRangeHeaders,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for PauseResumeTransport {
+        async fn send(
+            &self,
+            req: TransportRequest,
+            cancel: CancellationToken,
+        ) -> Result<TransportResponse, AppError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let range_hdr = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+                .map(|(_, v)| v.clone());
+            let if_range_hdr = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("if-range"))
+                .map(|(_, v)| v.clone());
+            self.observed_ranges
+                .lock()
+                .unwrap()
+                .push((range_hdr.clone(), if_range_hdr));
+
+            if n == 0 {
+                // First request delivers the first 8 of 16 bytes with ETag, then disconnects
+                // so the stream retries and enters request #1 while .part has 8 bytes flushed.
+                let mut h = BTreeMap::new();
+                h.insert("Content-Length".to_string(), "16".to_string());
+                h.insert("ETag".to_string(), "\"etag-v1\"".to_string());
+                return Ok(TransportResponse::from_chunks(
+                    200,
+                    req.url,
+                    h,
+                    vec![b"ABCDEFGH".to_vec()],
+                ));
+            }
+            if n == 1 {
+                // Hold here until test invokes pause_task(), simulating an in-flight pause.
+                self.second_req_reached.notify_one();
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(AppError::cancelled("Cancelled while paused", None));
+                    }
+                    _ = self.release_second_req.notified() => {}
+                }
+            }
+
+            // Resumed request should carry Range: bytes=8- and receive 206 Partial Content.
+            if range_hdr.as_deref() == Some("bytes=8-") {
+                let mut h = BTreeMap::new();
+                h.insert("Content-Length".to_string(), "8".to_string());
+                h.insert("Content-Range".to_string(), "bytes 8-15/16".to_string());
+                h.insert("ETag".to_string(), "\"etag-v1\"".to_string());
+                return Ok(TransportResponse::from_bytes(
+                    206,
+                    req.url,
+                    h,
+                    b"IJKLMNOP".to_vec(),
+                ));
+            }
+
+            let mut h = BTreeMap::new();
+            h.insert("Content-Length".to_string(), "16".to_string());
+            Ok(TransportResponse::from_bytes(
+                200,
+                req.url,
+                h,
+                b"ABCDEFGHIJKLMNOP".to_vec(),
+            ))
+        }
+    }
+
+    let cfg = AppConfig {
+        work_dir: tmp.path().to_string_lossy().into_owned(),
+        auto_supplement_tags: false,
+        max_retries: 3,
+        ..AppConfig::default()
+    };
+    let client = Arc::new(HttpClient::with_transport(
+        cfg.clone(),
+        Arc::new(PauseResumeTransport {
+            calls: Arc::clone(&calls),
+            second_req_reached: Arc::clone(&second_req_reached),
+            release_second_req: Arc::clone(&release_second_req),
+            observed_ranges: Arc::clone(&observed_ranges),
+        }),
+    ));
+    let mgr = DownloadManager::new(cfg, Arc::new(EventBus::new()), client);
+
+    let song = SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        song_name: Some("ResumeTrack".to_string()),
+        ext: Some("mp3".to_string()),
+        identifier: Some("res-1".to_string()),
+        download_url: Some("https://cdn.test/resume.mp3".to_string()),
+        ..SongInfo::default()
+    };
+    let task = mgr.enqueue(&[song], "q").unwrap().pop().unwrap();
+    let out_path = PathBuf::from(task.output_path.as_ref().unwrap());
+    let part_path = PathBuf::from(format!("{}.part", out_path.display()));
+
+    // Wait until first 8 bytes are flushed and retry enters transport #1, then pause.
+    second_req_reached.notified().await;
+    assert!(mgr.pause_task(&task.task_id));
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&task.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Paused),
+            5000,
+        )
+        .await,
+        "task should transition to Paused"
+    );
+
+    // .part must remain on disk with the 8 bytes already downloaded.
+    assert!(
+        part_path.exists(),
+        ".part file must be preserved while paused"
+    );
+    assert_eq!(std::fs::read(&part_path).unwrap(), b"ABCDEFGH");
+    assert!(!out_path.exists());
+
+    // Resume and verify HTTP Range 206 completion.
+    let resumed = mgr
+        .resume_task(&task.task_id)
+        .expect("resume_task should re-queue paused task");
+    assert_eq!(resumed.status, TaskStatus::Queued);
+
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&task.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000,
+        )
+        .await,
+        "resumed task should complete cleanly"
+    );
+
+    assert_eq!(std::fs::read(&out_path).unwrap(), b"ABCDEFGHIJKLMNOP");
+    assert!(!part_path.exists(), ".part should be renamed to final file");
+
+    let seen = observed_ranges.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(r, ir)| r.as_deref() == Some("bytes=8-") && ir.as_deref() == Some("\"etag-v1\"")),
+        "Expected Range: bytes=8- with If-Range: \"etag-v1\", got {:?}",
+        seen
+    );
+
+    mgr.shutdown_and_wait(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_download_mid_stream_auto_resume_200_fallback_and_cancel_paused_cleans_part() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Mid-stream truncated stream auto-resumes inside the same task; when server ignores
+    //    Range and replies 200 OK, DownloadManager truncates and writes a clean full file.
+    let calls = Arc::new(AtomicUsize::new(0));
+    struct Fallback200Transport {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for Fallback200Transport {
+        async fn send(
+            &self,
+            req: TransportRequest,
+            _cancel: CancellationToken,
+        ) -> Result<TransportResponse, AppError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut h = BTreeMap::new();
+            h.insert("Content-Length".to_string(), "16".to_string());
+            if n == 0 {
+                return Ok(TransportResponse::from_chunks(
+                    200,
+                    req.url,
+                    h,
+                    vec![b"ABCDEFGH".to_vec()],
+                ));
+            }
+            // Server ignores Range and sends 200 OK full payload
+            Ok(TransportResponse::from_bytes(
+                200,
+                req.url,
+                h,
+                b"0123456789ABCDEF".to_vec(),
+            ))
+        }
+    }
+
+    let cfg = AppConfig {
+        work_dir: tmp.path().to_string_lossy().into_owned(),
+        auto_supplement_tags: false,
+        max_retries: 3,
+        ..AppConfig::default()
+    };
+    let client = Arc::new(HttpClient::with_transport(
+        cfg.clone(),
+        Arc::new(Fallback200Transport {
+            calls: Arc::clone(&calls),
+        }),
+    ));
+    let mgr = DownloadManager::new(cfg.clone(), Arc::new(EventBus::new()), client);
+
+    let song = SongInfo {
+        source: Some("QQMusicClient".to_string()),
+        song_name: Some("Fallback200".to_string()),
+        ext: Some("mp3".to_string()),
+        identifier: Some("fb-200".to_string()),
+        download_url: Some("https://cdn.test/fb200.mp3".to_string()),
+        ..SongInfo::default()
+    };
+    let task = mgr.enqueue(&[song], "q").unwrap().pop().unwrap();
+    let out_path = PathBuf::from(task.output_path.as_ref().unwrap());
+    assert!(
+        wait_until(
+            || mgr
+                .get_task(&task.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            5000,
+        )
+        .await
+    );
+    assert_eq!(
+        std::fs::read(&out_path).unwrap(),
+        b"0123456789ABCDEF",
+        "200 OK fallback must truncate and rewrite instead of appending corrupt data"
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    mgr.shutdown_and_wait(true).await;
+
+    // 2. Cancelling a Paused task deletes its leftover .part file immediately.
+    let reached = Arc::new(Notify::new());
+    struct HoldTransport {
+        reached: Arc<Notify>,
+    }
+    #[async_trait::async_trait]
+    impl HttpTransport for HoldTransport {
+        async fn send(
+            &self,
+            _req: TransportRequest,
+            cancel: CancellationToken,
+        ) -> Result<TransportResponse, AppError> {
+            self.reached.notify_one();
+            cancel.cancelled().await;
+            Err(AppError::cancelled("Cancelled", None))
+        }
+    }
+    let client2 = Arc::new(HttpClient::with_transport(
+        cfg.clone(),
+        Arc::new(HoldTransport {
+            reached: Arc::clone(&reached),
+        }),
+    ));
+    let mgr2 = DownloadManager::new(cfg, Arc::new(EventBus::new()), client2);
+    let song2 = SongInfo {
+        source: Some("QQMusicClient".to_string()),
+        song_name: Some("CancelPaused".to_string()),
+        ext: Some("mp3".to_string()),
+        identifier: Some("cp-1".to_string()),
+        download_url: Some("https://cdn.test/cp.mp3".to_string()),
+        ..SongInfo::default()
+    };
+    let task2 = mgr2.enqueue(&[song2], "q").unwrap().pop().unwrap();
+    let out_path2 = PathBuf::from(task2.output_path.as_ref().unwrap());
+    let part_path2 = PathBuf::from(format!("{}.part", out_path2.display()));
+    reached.notified().await;
+    std::fs::create_dir_all(out_path2.parent().unwrap()).unwrap();
+    std::fs::write(&part_path2, b"PARTIAL_DATA").unwrap();
+
+    assert!(mgr2.pause_task(&task2.task_id));
+    assert!(
+        wait_until(
+            || mgr2
+                .get_task(&task2.task_id)
+                .is_some_and(|t| t.status == TaskStatus::Paused),
+            5000,
+        )
+        .await
+    );
+    assert!(part_path2.exists());
+
+    assert!(mgr2.cancel_task(&task2.task_id));
+    assert_eq!(
+        mgr2.get_task(&task2.task_id).unwrap().status,
+        TaskStatus::Cancelled
+    );
+    assert!(
+        !part_path2.exists(),
+        "cancelling a paused task must remove its .part file"
+    );
+    mgr2.shutdown_and_wait(true).await;
+}

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Local;
@@ -14,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use zusic_core::{
     is_valid_audio_ext, sanitize_filepath_windows, AppConfig, AppError, AudioProbeResult,
-    CookieInput, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, ResolvedRequestOptions,
-    SongInfo,
+    CookieInput, ErrorCode, PlaylistResult, QualityPreference, RequestOverrides, RequestPhase,
+    ResolvedRequestOptions, SongInfo,
 };
 use zusic_net::{
     clean_lrc, legalize_string, AudioProbe, HttpClient, HttpRequestOptions, TransportResponse,
@@ -23,6 +24,89 @@ use zusic_net::{
 };
 
 pub type ProgressCallback = Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
+pub const BOOTSTRAP_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const META_CHECKED_SENTINEL: &str = "__zusic_meta_checked";
+
+pub fn is_meta_checked(val: &serde_json::Value) -> bool {
+    val.get(META_CHECKED_SENTINEL)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+pub fn mark_meta_checked(val: &mut serde_json::Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            META_CHECKED_SENTINEL.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+}
+
+/// Merge authoritative metadata from an original `SongInfo` into a freshly resolved playable `SongInfo`
+/// when the refreshed resolution omitted non-URL fields (such as authoritative duration, lyrics, or cover).
+pub fn merge_resolved_playable(original: &SongInfo, mut resolved: SongInfo) -> SongInfo {
+    if resolved.source.as_deref().is_none_or(str::is_empty) {
+        resolved.source = original.source.clone();
+    }
+    if resolved.root_source.as_deref().is_none_or(str::is_empty) {
+        resolved.root_source = original.root_source.clone();
+    }
+    if resolved.identifier.as_deref().is_none_or(str::is_empty) {
+        resolved.identifier = original.identifier.clone();
+    }
+    if resolved
+        .song_name
+        .as_deref()
+        .is_none_or(|s| s.is_empty() || s == "NULL")
+    {
+        resolved.song_name = original.song_name.clone();
+    }
+    if resolved
+        .singers
+        .as_deref()
+        .is_none_or(|s| s.is_empty() || s == "NULL")
+    {
+        resolved.singers = original.singers.clone();
+    }
+    if resolved
+        .album
+        .as_deref()
+        .is_none_or(|s| s.is_empty() || s == "NULL")
+    {
+        resolved.album = original.album.clone();
+    }
+    if resolved.duration_s.unwrap_or(0) == 0 && original.duration_s.unwrap_or(0) > 0 {
+        resolved.duration_s = original.duration_s;
+        resolved.duration = original.duration.clone();
+    } else if resolved
+        .duration
+        .as_deref()
+        .is_none_or(|s| s.is_empty() || s == "-:-:-")
+    {
+        resolved.duration = original.duration.clone();
+    }
+    if resolved
+        .lyric
+        .as_deref()
+        .is_none_or(|s| s.is_empty() || s == "NULL")
+    {
+        resolved.lyric = original.lyric.clone();
+    }
+    if resolved
+        .cover_url
+        .as_deref()
+        .is_none_or(|s| s.is_empty() || s == "NULL")
+    {
+        resolved.cover_url = original.cover_url.clone();
+    }
+    if resolved.parent_folder.is_none() {
+        resolved.parent_folder = original.parent_folder.clone();
+    }
+    if resolved.work_dir == "./" && original.work_dir != "./" {
+        resolved.work_dir = original.work_dir.clone();
+    }
+    resolved
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceMetadata {
@@ -141,6 +225,38 @@ pub trait SourceAdapter: Send + Sync {
             ),
             Some(&self.metadata().source_id),
         ))
+    }
+
+    /// Resolve or refresh a playable download URL for a track using the requested quality preference.
+    ///
+    /// Default implementation returns the existing `SongInfo` if it already has a valid `download_url`;
+    /// mainstream source adapters override this to refresh expired signed URLs and honor quality tiers.
+    async fn resolve_playable(
+        &self,
+        _ctx: &AdapterContext,
+        song: &SongInfo,
+        _quality: QualityPreference,
+        _request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled(
+                format!("{} operation cancelled.", self.metadata().source_id),
+                Some(&self.metadata().source_id),
+            ));
+        }
+        if song.with_valid_download_url() {
+            Ok(song.clone())
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                format!(
+                    "{} has no playable URL and does not implement on-demand resolution.",
+                    self.metadata().source_id
+                ),
+                Some(&self.metadata().source_id),
+            ))
+        }
     }
 }
 
@@ -642,21 +758,53 @@ impl BaseAdapterHelper {
         F: Fn(T, CancellationToken) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<R, AppError>> + Send + 'static,
     {
+        self.resolve_items_concurrently_with_early_stop(
+            items,
+            max_concurrency,
+            None,
+            cancel,
+            on_progress,
+            item_fn,
+            |_| true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_items_concurrently_with_early_stop<T, R, F, Fut, P>(
+        &self,
+        items: Vec<T>,
+        max_concurrency: usize,
+        target_valid: Option<usize>,
+        cancel: &CancellationToken,
+        on_progress: Option<&ProgressCallback>,
+        item_fn: F,
+        is_valid: P,
+    ) -> Result<Vec<R>, AppError>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T, CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, AppError>> + Send + 'static,
+        P: Fn(&R) -> bool,
+    {
         self.check_cancelled(cancel)?;
         let total = items.len();
         if total == 0 {
             return Ok(Vec::new());
         }
+        let target_limit = target_valid.filter(|&n| n > 0);
 
         let max_workers = max_concurrency.clamp(1, 8).min(total).max(1);
         let sem = Arc::new(Semaphore::new(max_workers));
         let item_fn = Arc::new(item_fn);
+        let child_cancel = cancel.child_token();
 
         let mut join_set: JoinSet<(usize, Result<R, AppError>)> = JoinSet::new();
         for (idx, item) in items.into_iter().enumerate() {
             self.check_cancelled(cancel)?;
             let sem_clone = Arc::clone(&sem);
-            let cancel_clone = cancel.clone();
+            let cancel_clone = child_cancel.clone();
             let fn_clone = Arc::clone(&item_fn);
 
             join_set.spawn(async move {
@@ -685,9 +833,11 @@ impl BaseAdapterHelper {
 
         let mut slots: Vec<Option<R>> = (0..total).map(|_| None).collect();
         let mut completed = 0usize;
+        let mut valid_count = 0usize;
 
         loop {
             if cancel.is_cancelled() {
+                child_cancel.cancel();
                 join_set.abort_all();
                 return Err(AppError::cancelled(
                     "Item resolution cancelled.",
@@ -696,6 +846,7 @@ impl BaseAdapterHelper {
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    child_cancel.cancel();
                     join_set.abort_all();
                     return Err(AppError::cancelled("Item resolution cancelled.", Some(&self.source_id)));
                 }
@@ -703,20 +854,41 @@ impl BaseAdapterHelper {
                     match joined {
                         None => break,
                         Some(Ok((idx, Ok(val)))) => {
+                            let ok = is_valid(&val);
                             slots[idx] = Some(val);
                             completed += 1;
+                            if ok {
+                                valid_count += 1;
+                            }
                             if let Some(cb) = on_progress {
-                                cb(&self.source_id, completed, total);
+                                let reported_total = target_limit.unwrap_or(total);
+                                let reported_done = if target_limit.is_some() {
+                                    valid_count.min(reported_total)
+                                } else {
+                                    completed
+                                };
+                                cb(&self.source_id, reported_done, reported_total);
+                            }
+                            if let Some(limit) = target_limit {
+                                if valid_count >= limit {
+                                    child_cancel.cancel();
+                                    join_set.abort_all();
+                                    break;
+                                }
                             }
                         }
                         Some(Ok((idx, Err(err)))) => {
                             if err.code == ErrorCode::Cancelled {
-                                join_set.abort_all();
-                                return Err(AppError::with_source(
-                                    ErrorCode::Cancelled,
-                                    err.message,
-                                    Some(&self.source_id),
-                                ));
+                                if cancel.is_cancelled() {
+                                    child_cancel.cancel();
+                                    join_set.abort_all();
+                                    return Err(AppError::with_source(
+                                        ErrorCode::Cancelled,
+                                        err.message,
+                                        Some(&self.source_id),
+                                    ));
+                                }
+                                continue;
                             }
                             tracing::warn!(
                                 "{} item #{} resolution failed: {}",
@@ -726,14 +898,21 @@ impl BaseAdapterHelper {
                             );
                             completed += 1;
                             if let Some(cb) = on_progress {
-                                cb(&self.source_id, completed, total);
+                                if target_limit.is_none() {
+                                    cb(&self.source_id, completed, total);
+                                }
                             }
                         }
                         Some(Err(join_err)) => {
+                            if join_err.is_cancelled() && !cancel.is_cancelled() {
+                                continue;
+                            }
                             tracing::warn!("{} item task panicked: {}", self.source_id, join_err);
                             completed += 1;
                             if let Some(cb) = on_progress {
-                                cb(&self.source_id, completed, total);
+                                if target_limit.is_none() {
+                                    cb(&self.source_id, completed, total);
+                                }
                             }
                         }
                     }
@@ -741,7 +920,16 @@ impl BaseAdapterHelper {
             }
         }
 
-        Ok(slots.into_iter().flatten().collect())
+        let collected: Vec<R> = slots.into_iter().flatten().collect();
+        if let Some(limit) = target_limit {
+            Ok(collected
+                .into_iter()
+                .filter(|item| is_valid(item))
+                .take(limit)
+                .collect())
+        } else {
+            Ok(collected)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

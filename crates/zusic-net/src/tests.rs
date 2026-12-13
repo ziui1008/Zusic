@@ -1135,3 +1135,44 @@ async fn test_p0_cookie_isolation_206_range_size_and_non_retryable_404() {
     assert_eq!(err.code, ErrorCode::NetworkError);
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn test_http_client_bootstrap_ttl_cache_expiry_and_isolation() {
+    let client_a = HttpClient::new(AppConfig::default());
+    let client_b = HttpClient::new(AppConfig::default());
+
+    assert!(client_a.get_cached_value("k1").is_none());
+    client_a.set_cached_value(
+        "k1",
+        serde_json::json!({"token": "abc"}),
+        std::time::Duration::from_secs(60),
+    );
+    assert_eq!(
+        client_a.get_cached_value("k1"),
+        Some(serde_json::json!({"token": "abc"}))
+    );
+    // Instance isolation: client_b does not see client_a's cached values.
+    assert!(client_b.get_cached_value("k1").is_none());
+
+    // Explicit invalidation clears the entry.
+    client_a.invalidate_cached_value("k1");
+    assert!(client_a.get_cached_value("k1").is_none());
+
+    // Short TTL expires cleanly.
+    client_a.set_cached_value(
+        "short",
+        serde_json::json!("v"),
+        std::time::Duration::from_millis(25),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+    assert!(client_a.get_cached_value("short").is_none());
+
+    // close() clears remaining cached entries.
+    client_a.set_cached_value(
+        "long",
+        serde_json::json!("v2"),
+        std::time::Duration::from_secs(60),
+    );
+    client_a.close();
+    assert!(client_a.get_cached_value("long").is_none());
+}

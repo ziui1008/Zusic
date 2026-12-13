@@ -138,7 +138,17 @@ impl GuiApp {
             is_busy: false,
         };
         app.load_initial_logs();
+        app.refresh_download_history_cache();
         app
+    }
+
+    pub fn refresh_download_history_cache(&mut self) {
+        let keys = self.service.downloaded_history_keys();
+        let count = self.service.list_download_history().len();
+        self.search_tab.downloaded_keys = keys.clone();
+        self.playlist_tab.downloaded_keys = keys;
+        self.downloads_tab.history_count = count;
+        self.downloads_tab.history_dirty = false;
     }
 
     /// Construct a headless `GuiApp` for automated tests without an `egui::Context` or HWND.
@@ -640,6 +650,15 @@ impl GuiApp {
                 if let Some(status) = self.downloads_tab.handle_event(ev, &self.service) {
                     self.status_text = status;
                 }
+                if matches!(
+                    ev,
+                    AppEvent::DownloadStateChanged {
+                        status: zusic_core::TaskStatus::Completed,
+                        ..
+                    }
+                ) {
+                    self.refresh_download_history_cache();
+                }
             }
             AppEvent::CoverFetched {
                 identifier,
@@ -1110,6 +1129,9 @@ impl eframe::App for GuiApp {
                 },
                 ActiveTab::Downloads => {
                     self.downloads_tab.ui(ui, &self.service);
+                    if self.downloads_tab.history_dirty {
+                        self.refresh_download_history_cache();
+                    }
                 }
                 ActiveTab::Settings => match self.settings_tab.ui(ui, &self.service) {
                     SettingsTabAction::None => {}

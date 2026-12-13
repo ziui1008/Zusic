@@ -109,6 +109,12 @@ pub fn default_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
+pub fn default_history_path() -> PathBuf {
+    BaseDirs::new()
+        .map(|b| b.config_dir().join("zusic").join("history.json"))
+        .unwrap_or_else(|| PathBuf::from("history.json"))
+}
+
 pub fn default_log_dir() -> PathBuf {
     BaseDirs::new()
         .map(|b| b.data_local_dir().join("zusic").join("Logs"))
@@ -215,6 +221,8 @@ pub struct AppConfig {
     pub enable_download_curl_cffi: bool,
     pub auto_supplement_tags: bool,
     pub overwrite_tags: bool,
+    #[serde(default)]
+    pub quality_preference: crate::models::QualityPreference,
     pub auto_check_env_on_startup: bool,
     pub auto_install_missing_deps: bool,
     pub proxy: ProxyConfig,
@@ -245,6 +253,7 @@ impl Default for AppConfig {
             enable_download_curl_cffi: false,
             auto_supplement_tags: true,
             overwrite_tags: false,
+            quality_preference: crate::models::QualityPreference::LosslessFirst,
             auto_check_env_on_startup: true,
             auto_install_missing_deps: true,
             proxy: ProxyConfig::default(),

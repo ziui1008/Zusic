@@ -1,6 +1,6 @@
 //! Headless `ZusicAppService` facade coordinating search, playlist parsing, downloads, covers, and config.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,13 +12,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    default_tools_dir, now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput, DownloadTask,
-    EnvironmentReport, ErrorCode, EventBus, LogEntry, PlaylistResult, RequestOverrides,
-    RequestPhase, RingBufferHandle, SearchRequest, SongInfo,
+    default_tools_dir, now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput,
+    DownloadHistoryEntry, DownloadHistoryStore, DownloadTask, EnvironmentReport, ErrorCode,
+    EventBus, LogEntry, PlaylistResult, QualityPreference, RequestOverrides, RequestPhase,
+    RingBufferHandle, SearchRequest, SongInfo,
 };
 use zusic_download::{
-    check_environment_with_verify, install_ffmpeg_with_options, DownloadManager,
-    EnvProgressCallback, DEFAULT_FFMPEG_MIRRORS,
+    check_environment_with_verify, install_ffmpeg_with_options, DownloadCompletedCallback,
+    DownloadManager, EnvProgressCallback, DEFAULT_FFMPEG_MIRRORS,
 };
 use zusic_net::{AudioProbe, HttpClient, HttpRequestOptions, HttpTransport};
 use zusic_sources::{
@@ -41,6 +42,7 @@ struct ServiceState {
 pub struct ZusicAppServiceBuilder {
     config: Option<AppConfig>,
     config_path: Option<PathBuf>,
+    history_path: Option<PathBuf>,
     event_bus: Option<Arc<EventBus>>,
     transport: Option<Arc<dyn HttpTransport>>,
     http_client: Option<Arc<HttpClient>>,
@@ -61,6 +63,7 @@ impl Default for ZusicAppServiceBuilder {
         Self {
             config: None,
             config_path: None,
+            history_path: None,
             event_bus: None,
             transport: None,
             http_client: None,
@@ -90,6 +93,11 @@ impl ZusicAppServiceBuilder {
 
     pub fn config_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.config_path = Some(path.into());
+        self
+    }
+
+    pub fn history_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.history_path = Some(path.into());
         self
     }
 
@@ -199,6 +207,43 @@ impl ZusicAppServiceBuilder {
             .registry
             .unwrap_or_else(|| Arc::new(SourceRegistry::new(true)));
         let resolved_tools_dir = self.tools_dir.unwrap_or_else(default_tools_dir);
+        let resolved_history_path = self.history_path.or_else(|| {
+            self.config_path
+                .as_ref()
+                .map(|p| p.with_file_name("history.json"))
+        });
+        let initial_history = match resolved_history_path.as_deref() {
+            Some(path) => DownloadHistoryStore::load(Some(path)),
+            None => DownloadHistoryStore::new(),
+        };
+        let history = Arc::new(Mutex::new(initial_history));
+        let on_download_completed: DownloadCompletedCallback = {
+            let history_store = Arc::clone(&history);
+            let history_path = resolved_history_path.clone();
+            Arc::new(move |task: &DownloadTask| {
+                let saved_path = task.output_path.as_deref().unwrap_or("");
+                let entry = DownloadHistoryEntry::from_song_and_path(
+                    &task.song_info,
+                    saved_path,
+                    task.bytes_downloaded,
+                    task.updated_at,
+                );
+                let snapshot = {
+                    let mut guard = history_store.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.record(entry);
+                    history_path.as_ref().map(|_| guard.clone())
+                };
+                if let (Some(path), Some(store)) = (history_path.as_deref(), snapshot) {
+                    if let Err(err) = store.save(Some(path)) {
+                        tracing::warn!(
+                            "Failed to persist download history to {}: {}",
+                            path.display(),
+                            err
+                        );
+                    }
+                }
+            })
+        };
         let download_manager = self.download_manager.unwrap_or_else(|| {
             Arc::new(
                 DownloadManager::new(
@@ -207,7 +252,8 @@ impl ZusicAppServiceBuilder {
                     Arc::clone(&http_client),
                 )
                 .with_runtime_handle(runtime_handle.clone())
-                .with_tools_dir(resolved_tools_dir.clone()),
+                .with_tools_dir(resolved_tools_dir.clone())
+                .with_on_completed(on_download_completed),
             )
         });
 
@@ -216,6 +262,8 @@ impl ZusicAppServiceBuilder {
             runtime_handle,
             config: Arc::new(RwLock::new(resolved_config)),
             config_path: self.config_path,
+            history_path: resolved_history_path,
+            history,
             event_bus,
             http_client,
             audio_probe,
@@ -251,6 +299,8 @@ pub struct ZusicAppService {
     runtime_handle: tokio::runtime::Handle,
     config: Arc<RwLock<AppConfig>>,
     config_path: Option<PathBuf>,
+    history_path: Option<PathBuf>,
+    history: Arc<Mutex<DownloadHistoryStore>>,
     event_bus: Arc<EventBus>,
     http_client: Arc<HttpClient>,
     audio_probe: Arc<AudioProbe>,
@@ -784,6 +834,95 @@ impl ZusicAppService {
         count
     }
 
+    pub async fn resolve_playable_async(
+        &self,
+        song: &SongInfo,
+        quality: Option<QualityPreference>,
+        cancel: &CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        let cfg = self.config();
+        let pref = quality.unwrap_or(cfg.quality_preference);
+        let source_id = song
+            .source
+            .as_deref()
+            .or(song.root_source.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(sid) = source_id else {
+            if song.with_valid_download_url() {
+                return Ok(song.clone());
+            }
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "SongInfo is missing a source identifier for playable resolution.",
+            ));
+        };
+        let Ok(adapter) = self.registry.create(sid) else {
+            if song.with_valid_download_url() {
+                return Ok(song.clone());
+            }
+            return Err(AppError::with_source(
+                ErrorCode::UnsupportedUrl,
+                format!("No registered adapter found for source `{sid}`."),
+                Some(sid),
+            ));
+        };
+        let ctx = AdapterContext::new(
+            cfg,
+            Arc::clone(&self.http_client),
+            Arc::clone(&self.audio_probe),
+        );
+        adapter
+            .resolve_playable(&ctx, song, pref, None, cancel.clone())
+            .await
+    }
+
+    pub fn resolve_playable_sync(
+        &self,
+        song: &SongInfo,
+        quality: Option<QualityPreference>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<SongInfo, AppError> {
+        let song_owned = song.clone();
+        let cfg = self.config();
+        let pref = quality.unwrap_or(cfg.quality_preference);
+        let registry = Arc::clone(&self.registry);
+        let http_client = Arc::clone(&self.http_client);
+        let audio_probe = Arc::clone(&self.audio_probe);
+        let cancel_tok = cancel.cloned().unwrap_or_default();
+        self.run_on_service_runtime(async move {
+            let source_id = song_owned
+                .source
+                .as_deref()
+                .or(song_owned.root_source.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(sid) = source_id else {
+                if song_owned.with_valid_download_url() {
+                    return Ok(song_owned);
+                }
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "SongInfo is missing a source identifier for playable resolution.",
+                ));
+            };
+            let Ok(adapter) = registry.create(sid) else {
+                if song_owned.with_valid_download_url() {
+                    return Ok(song_owned);
+                }
+                return Err(AppError::with_source(
+                    ErrorCode::UnsupportedUrl,
+                    format!("No registered adapter found for source `{sid}`."),
+                    Some(sid),
+                ));
+            };
+            let ctx = AdapterContext::new(cfg, http_client, audio_probe);
+            adapter
+                .resolve_playable(&ctx, &song_owned, pref, None, cancel_tok)
+                .await
+        })
+    }
+
     pub fn enqueue_downloads(
         &self,
         songs: &[SongInfo],
@@ -799,6 +938,18 @@ impl ZusicAppService {
             }
         }
         self.download_manager.enqueue(songs, context_label)
+    }
+
+    pub fn pause_download(&self, task_id: &str) -> bool {
+        self.download_manager.pause_task(task_id)
+    }
+
+    pub fn pause_all_downloads(&self) -> usize {
+        self.download_manager.pause_all()
+    }
+
+    pub fn resume_download(&self, task_id: &str) -> Option<DownloadTask> {
+        self.download_manager.resume_task(task_id)
     }
 
     pub fn cancel_download(&self, task_id: &str) -> bool {
@@ -823,6 +974,47 @@ impl ZusicAppService {
 
     pub fn get_download_task(&self, task_id: &str) -> Option<DownloadTask> {
         self.download_manager.get_task(task_id)
+    }
+
+    pub fn list_download_history(&self) -> Vec<DownloadHistoryEntry> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries()
+            .to_vec()
+    }
+
+    pub fn downloaded_history_keys(&self) -> HashSet<String> {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history_keys()
+    }
+
+    pub fn is_song_downloaded(&self, song: &SongInfo) -> bool {
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_song(song)
+    }
+
+    pub fn clear_download_history(&self) -> Result<(), AppError> {
+        let snapshot = {
+            let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+            self.history_path.as_ref().map(|_| guard.clone())
+        };
+        if let (Some(path), Some(store)) = (self.history_path.as_deref(), snapshot) {
+            store.save(Some(path)).map_err(|e| {
+                AppError::with_cause(
+                    ErrorCode::InvalidInput,
+                    format!("Failed to save download history: {e}"),
+                    None,
+                    e,
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub async fn fetch_cover_bytes_async(
@@ -2702,6 +2894,158 @@ mod tests {
             )
             .expect_err("Current-thread runtime re-entry must fail fast instead of deadlocking");
         assert_eq!(err.code, ErrorCode::InvalidInput);
+
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_service_download_history_persists_across_restart_and_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_path = tmp.path().join("history.json");
+
+        let song = make_valid_song("SourceHist", "Persisted Song", "hist-1");
+        let transport = Arc::new(MockTransport::new(|req| {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "audio/mpeg".to_string());
+            headers.insert("content-length".to_string(), "12".to_string());
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                headers,
+                b"ID3MOCKAUDIO".to_vec(),
+            ))
+        }));
+
+        let svc1 = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                auto_supplement_tags: false,
+                ..Default::default()
+            })
+            .history_path(&history_path)
+            .transport(transport)
+            .build();
+
+        assert!(!svc1.is_song_downloaded(&song));
+        let tasks = svc1
+            .enqueue_downloads(std::slice::from_ref(&song), "hist")
+            .unwrap();
+        let tid = tasks[0].task_id.clone();
+        assert!(wait_until(
+            || svc1
+                .get_download_task(&tid)
+                .is_some_and(|t| t.status == TaskStatus::Completed),
+            Duration::from_secs(5),
+        ));
+        assert!(svc1.is_song_downloaded(&song));
+        assert_eq!(svc1.list_download_history().len(), 1);
+        assert!(history_path.exists());
+        svc1.shutdown(true);
+
+        // New service instance pointing at the same history.json restores entries on startup.
+        let svc2 = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                auto_supplement_tags: false,
+                ..Default::default()
+            })
+            .history_path(&history_path)
+            .build();
+        assert!(svc2.is_song_downloaded(&song));
+        assert_eq!(svc2.list_download_history().len(), 1);
+        assert_eq!(svc2.list_download_history()[0].song_name, "Persisted Song");
+
+        svc2.clear_download_history().unwrap();
+        assert!(!svc2.is_song_downloaded(&song));
+        assert!(svc2.list_download_history().is_empty());
+        svc2.shutdown(true);
+
+        // Reloading after clear confirms empty state persisted to disk.
+        let reloaded = DownloadHistoryStore::load(Some(&history_path));
+        assert!(reloaded.is_empty());
+    }
+
+    #[test]
+    fn test_service_resolve_playable_sync_delegates_and_honors_quality_pref() {
+        struct PlayableStubAdapter {
+            meta: SourceMetadata,
+        }
+
+        #[async_trait::async_trait]
+        impl SourceAdapter for PlayableStubAdapter {
+            fn metadata(&self) -> &SourceMetadata {
+                &self.meta
+            }
+
+            async fn search(
+                &self,
+                _ctx: &AdapterContext,
+                _keyword: &str,
+                _opts: SearchOptions,
+                _cancel: CancellationToken,
+                _on_progress: Option<ProgressCallback>,
+            ) -> Result<Vec<SongInfo>, AppError> {
+                Ok(Vec::new())
+            }
+
+            async fn resolve_playable(
+                &self,
+                _ctx: &AdapterContext,
+                song: &SongInfo,
+                quality: QualityPreference,
+                _request_overrides: Option<&RequestOverrides>,
+                _cancel: CancellationToken,
+            ) -> Result<SongInfo, AppError> {
+                let mut out = song.clone();
+                out.download_url = Some(format!(
+                    "https://cdn.test/{}/{}.mp3",
+                    song.identifier.as_deref().unwrap_or("id"),
+                    quality.as_str()
+                ));
+                Ok(out)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(SourceRegistry::new(false));
+        let meta = SourceMetadata::new("PlayStub", "Play Stub");
+        registry
+            .register(make_factory(meta.clone(), move || {
+                Arc::new(PlayableStubAdapter { meta: meta.clone() })
+            }))
+            .unwrap();
+
+        let svc = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().to_string_lossy().into_owned(),
+                quality_preference: QualityPreference::Standard,
+                ..Default::default()
+            })
+            .registry(registry)
+            .build();
+
+        let song = SongInfo {
+            source: Some("PlayStub".to_string()),
+            identifier: Some("s99".to_string()),
+            song_name: Some("Demo".to_string()),
+            ..Default::default()
+        };
+
+        // Uses AppConfig::quality_preference when quality arg is None.
+        let r_default = svc.resolve_playable_sync(&song, None, None).unwrap();
+        assert_eq!(
+            r_default.download_url.as_deref(),
+            Some("https://cdn.test/s99/standard.mp3")
+        );
+
+        // Explicit quality overrides config default.
+        let r_high = svc
+            .resolve_playable_sync(&song, Some(QualityPreference::High320k), None)
+            .unwrap();
+        assert_eq!(
+            r_high.download_url.as_deref(),
+            Some("https://cdn.test/s99/high_320k.mp3")
+        );
 
         svc.shutdown(true);
     }

@@ -332,27 +332,51 @@ pub(crate) async fn fetch_qqovo_raw(
     );
     headers.insert("Origin".to_string(), "https://qqovo.top".to_string());
 
-    let mut boot_headers = headers.clone();
-    boot_headers.insert("Content-Type".to_string(), "application/json".to_string());
-    let boot_body = format!("{{\"deviceId\":\"{}\"}}", Uuid::new_v4()).into_bytes();
+    const QQOVO_BOOTSTRAP_CACHE_KEY: &str = "bootstrap:qqovo";
+    let (api_sign_key, boot_cookies, used_cache) =
+        if let Some(cached) = ctx.http_client.get_cached_value(QQOVO_BOOTSTRAP_CACHE_KEY) {
+            let key = json_as_string(cached.get("apiSignKey")).unwrap_or_default();
+            let cookies: BTreeMap<String, String> = cached
+                .get("cookies")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            (key, cookies, true)
+        } else {
+            let mut boot_headers = headers.clone();
+            boot_headers.insert("Content-Type".to_string(), "application/json".to_string());
+            let boot_body = format!("{{\"deviceId\":\"{}\"}}", Uuid::new_v4()).into_bytes();
 
-    let mut boot_opts =
-        third_party_request_options(&helper.source_id, boot_headers, request_overrides);
-    boot_opts.body = Some(boot_body);
+            let mut boot_opts =
+                third_party_request_options(&helper.source_id, boot_headers, request_overrides);
+            boot_opts.body = Some(boot_body);
 
-    let boot_resp = ctx
-        .http_client
-        .post(
-            "https://qqovo.top/api/session/bootstrap",
-            boot_opts,
-            cancel.clone(),
-        )
-        .await?;
+            let boot_resp = ctx
+                .http_client
+                .post(
+                    "https://qqovo.top/api/session/bootstrap",
+                    boot_opts,
+                    cancel.clone(),
+                )
+                .await?;
 
-    let boot_cookies: BTreeMap<String, String> = boot_resp.set_cookies.iter().cloned().collect();
-    let boot_json = parse_json_payload(&boot_resp.bytes().await?)?;
-    let api_sign_key =
-        json_as_string(safe_extract_from_dict(&boot_json, &["apiSignKey"])).unwrap_or_default();
+            let boot_cookies: BTreeMap<String, String> =
+                boot_resp.set_cookies.iter().cloned().collect();
+            let boot_json = parse_json_payload(&boot_resp.bytes().await?)?;
+            let api_sign_key = json_as_string(safe_extract_from_dict(&boot_json, &["apiSignKey"]))
+                .unwrap_or_default();
+
+            if !api_sign_key.is_empty() || !boot_cookies.is_empty() {
+                ctx.http_client.set_cached_value(
+                    QQOVO_BOOTSTRAP_CACHE_KEY,
+                    serde_json::json!({
+                        "apiSignKey": api_sign_key,
+                        "cookies": boot_cookies,
+                    }),
+                    crate::base::BOOTSTRAP_CACHE_TTL,
+                );
+            }
+            (api_sign_key, boot_cookies, false)
+        };
 
     let track_url = format!(
         "https://qqovo.top/api/meting?server={server}&type=url&id={song_id}&quality=lossless"
@@ -371,14 +395,28 @@ pub(crate) async fn fetch_qqovo_raw(
         third_party_request_options(&helper.source_id, signed_headers, request_overrides);
     track_opts.base_cookies = Some(CookieInput::Map(boot_cookies));
 
-    let track_resp = ctx
+    let track_resp = match ctx
         .http_client
         .get(&track_url, track_opts, cancel.clone())
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if used_cache {
+                ctx.http_client
+                    .invalidate_cached_value(QQOVO_BOOTSTRAP_CACHE_KEY);
+            }
+            return Err(err);
+        }
+    };
 
     let download_result = parse_json_payload(&track_resp.bytes().await?)?;
     let download_url = json_as_string(safe_extract_from_dict(&download_result, &["url"]));
     let Some(url) = download_url.filter(|u| u.starts_with("http")) else {
+        if used_cache {
+            ctx.http_client
+                .invalidate_cached_value(QQOVO_BOOTSTRAP_CACHE_KEY);
+        }
         return Ok(None);
     };
     let probe = helper

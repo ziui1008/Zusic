@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, AudioProbeResult, ErrorCode, PlaylistResult, RequestOverrides, RequestPhase, SongInfo,
+    AppError, AudioProbeResult, ErrorCode, PlaylistResult, QualityPreference, RequestOverrides,
+    RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, extract_duration_seconds_from_lrc, host_matches_suffix, legalize_string,
@@ -20,8 +21,9 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, json_as_f64, json_as_string, AdapterContext, BaseAdapterHelper,
-    ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata,
+    build_song_info, is_meta_checked, json_as_f64, json_as_string, mark_meta_checked,
+    merge_resolved_playable, AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions,
+    SourceAdapter, SourceMetadata,
 };
 use crate::crypto_qq::{
     Credential, QQCryptoUtils, ENCRYPTED_SORTED_QUALITIES, SORTED_QUALITIES, VKEYS_QUALITIES,
@@ -206,7 +208,8 @@ impl QQAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<Value, AppError> {
-        if json_as_string(safe_extract_from_dict(search_result, &["album", "title"])).is_some()
+        if is_meta_checked(search_result)
+            || json_as_string(safe_extract_from_dict(search_result, &["album", "title"])).is_some()
             || json_as_string(search_result.get("albumname")).is_some()
         {
             return Ok(search_result.clone());
@@ -1127,17 +1130,26 @@ impl QQAdapter {
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
+        let mut enriched = match self
+            .ensure_song_meta(ctx, track_meta, request_overrides, cancel)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(_) => track_meta.clone(),
+        };
+        mark_meta_checked(&mut enriched);
         let lossless_is_sufficient =
             !self
                 .helper
                 .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
         let song_info_flac = self
-            .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
+            .parse_with_third_party_apis(ctx, &enriched, request_overrides, cancel)
             .await?;
         let song_info = match self
             .parse_with_official_api(
                 ctx,
-                track_meta,
+                &enriched,
                 song_info_flac.clone(),
                 lossless_is_sufficient,
                 request_overrides,
@@ -1154,6 +1166,37 @@ impl QQAdapter {
         } else {
             Ok(song_info_flac)
         }
+    }
+
+    fn build_resolve_meta(song: &SongInfo) -> Value {
+        let base = song
+            .raw_data
+            .get("search_result")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| song.raw_data.is_object().then(|| song.raw_data.clone()))
+            .unwrap_or_else(|| json!({}));
+        let mut map = base.as_object().cloned().unwrap_or_default();
+        if !map.contains_key("mid") && !map.contains_key("songmid") {
+            if let Some(ref ident) = song.identifier {
+                if !ident.trim().is_empty() {
+                    map.insert("mid".to_string(), Value::String(ident.trim().to_string()));
+                }
+            }
+        }
+        if !map.contains_key("name") && !map.contains_key("songname") {
+            if let Some(ref name) = song.song_name {
+                if !name.trim().is_empty() {
+                    map.insert("name".to_string(), Value::String(name.clone()));
+                }
+            }
+        }
+        if !map.contains_key("interval") {
+            if let Some(dur_s) = song.duration_s.filter(|&d| d > 0) {
+                map.insert("interval".to_string(), json!(dur_s));
+            }
+        }
+        Value::Object(map)
     }
 
     pub fn extract_playlist_id(url: &str) -> Option<String> {
@@ -1355,10 +1398,15 @@ impl SourceAdapter for QQAdapter {
                             .clamp(4, 6);
                         let ctx_c = ctx.clone();
                         let ro_c = req_ov.clone();
+                        let target_valid = ctx
+                            .config
+                            .strict_limit_search_size_per_page
+                            .then_some(page_size);
                         let resolved = helper
-                            .resolve_items_concurrently_with_progress(
+                            .resolve_items_concurrently_with_early_stop(
                                 candidates,
                                 concurrency,
+                                target_valid,
                                 &cancel,
                                 sub_prog.as_ref(),
                                 move |item, cancel| {
@@ -1371,6 +1419,7 @@ impl SourceAdapter for QQAdapter {
                                             .await
                                     }
                                 },
+                                BaseAdapterHelper::is_valid_song,
                             )
                             .await?;
 
@@ -1519,5 +1568,65 @@ impl SourceAdapter for QQAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let meta = Self::build_resolve_meta(song);
+        let resolved = match quality {
+            QualityPreference::LosslessFirst => {
+                self.parse_single_track(ctx, &meta, request_overrides, &cancel)
+                    .await?
+            }
+            QualityPreference::High320k | QualityPreference::Standard => {
+                let mut enriched = match self
+                    .ensure_song_meta(ctx, &meta, request_overrides, &cancel)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => meta.clone(),
+                };
+                mark_meta_checked(&mut enriched);
+                let official = match self
+                    .parse_with_official_api(
+                        ctx,
+                        &enriched,
+                        self.empty_song(&enriched, json!({})),
+                        false,
+                        request_overrides,
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(s) if s.with_valid_download_url() => Some(s),
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    _ => None,
+                };
+                match official {
+                    Some(s) => s,
+                    None => {
+                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
+                            .await?
+                    }
+                }
+            }
+        };
+        if resolved.with_valid_download_url() {
+            Ok(merge_resolved_playable(song, resolved))
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "QQAdapter failed to resolve a playable URL.",
+                Some(&self.metadata.source_id),
+            ))
+        }
     }
 }

@@ -1,10 +1,10 @@
 //! Playlist Parser tab for URL resolution, track inspection, and batch downloading.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use egui_extras::{Column, TableBuilder};
 use zusic_app::ZusicAppService;
-use zusic_core::{AppError, AppEvent, DownloadTask, SongInfo};
+use zusic_core::{song_history_key, AppError, AppEvent, DownloadTask, SongInfo};
 
 use crate::dialogs::format_song_size;
 use crate::search_tab::source_display_name;
@@ -38,6 +38,7 @@ pub struct PlaylistTab {
     pub progress_total: usize,
     pub progress_source: String,
     pub progress_message: String,
+    pub downloaded_keys: HashSet<String>,
     superseded_request_ids: VecDeque<String>,
 }
 
@@ -62,6 +63,7 @@ impl PlaylistTab {
             progress_total: 0,
             progress_source: String::new(),
             progress_message: String::new(),
+            downloaded_keys: HashSet::new(),
             superseded_request_ids: VecDeque::new(),
         }
     }
@@ -552,6 +554,11 @@ impl PlaylistTab {
                                 ui.label((idx + 1).to_string());
                             });
                             row.col(|ui| {
+                                let is_dl = song_history_key(song)
+                                    .is_some_and(|k| self.downloaded_keys.contains(&k));
+                                if is_dl {
+                                    ui.colored_label(Palette::SUCCESS, "[已下载]");
+                                }
                                 ui.add(
                                     egui::Label::new(song.song_name.as_deref().unwrap_or("未知"))
                                         .truncate(),

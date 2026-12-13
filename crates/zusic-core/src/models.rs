@@ -69,6 +69,7 @@ pub fn is_valid_audio_ext(ext: Option<&str>) -> bool {
 pub enum TaskStatus {
     Queued,
     Downloading,
+    Paused,
     Tagging,
     Completed,
     Failed,
@@ -80,6 +81,7 @@ impl TaskStatus {
         match self {
             Self::Queued => "queued",
             Self::Downloading => "downloading",
+            Self::Paused => "paused",
             Self::Tagging => "tagging",
             Self::Completed => "completed",
             Self::Failed => "failed",
@@ -93,6 +95,31 @@ impl TaskStatus {
 }
 
 impl fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreference {
+    #[default]
+    LosslessFirst,
+    High320k,
+    Standard,
+}
+
+impl QualityPreference {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LosslessFirst => "lossless_first",
+            Self::High320k => "high_320k",
+            Self::Standard => "standard",
+        }
+    }
+}
+
+impl fmt::Display for QualityPreference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }

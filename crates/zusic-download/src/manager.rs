@@ -1,6 +1,6 @@
 //! Concurrent download queue manager with dynamic `Semaphore`, path reservation, cancellation, and post-download tagging.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,6 +23,14 @@ use crate::hls::{HlsDownloader, HlsProgressCallback};
 use crate::tagger::TagWriter;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100); // 10 Hz max per task
+
+pub type DownloadCompletedCallback = Arc<dyn Fn(&DownloadTask) + Send + Sync>;
+
+#[derive(Debug, Clone, Default)]
+struct ResumeMeta {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
 
 struct ConcurrencyController {
     semaphore: Arc<Semaphore>,
@@ -76,6 +84,8 @@ struct ManagerState {
     tasks: HashMap<String, DownloadTask>,
     task_order: Vec<String>,
     cancel_tokens: HashMap<String, CancellationToken>,
+    paused_tasks: HashSet<String>,
+    resume_meta: HashMap<String, ResumeMeta>,
     handles: HashMap<String, JoinHandle<()>>,
     reserved_paths: HashMap<String, String>,
     task_contexts: HashMap<String, String>,
@@ -92,6 +102,7 @@ pub struct DownloadManager {
     hls_downloader: Option<Arc<HlsDownloader>>,
     tag_writer: Arc<TagWriter>,
     tools_dir: Option<PathBuf>,
+    on_completed: Option<DownloadCompletedCallback>,
     queue_tx: mpsc::UnboundedSender<String>,
     shutdown_notify: Arc<Notify>,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -115,6 +126,8 @@ impl DownloadManager {
                 tasks: HashMap::new(),
                 task_order: Vec::new(),
                 cancel_tokens: HashMap::new(),
+                paused_tasks: HashSet::new(),
+                resume_meta: HashMap::new(),
                 handles: HashMap::new(),
                 reserved_paths: HashMap::new(),
                 task_contexts: HashMap::new(),
@@ -128,6 +141,7 @@ impl DownloadManager {
             hls_downloader: None,
             tag_writer,
             tools_dir: None,
+            on_completed: None,
             queue_tx,
             shutdown_notify: Arc::new(Notify::new()),
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -147,6 +161,11 @@ impl DownloadManager {
 
     pub fn with_tools_dir(mut self, tools_dir: PathBuf) -> Self {
         self.tools_dir = Some(tools_dir);
+        self
+    }
+
+    pub fn with_on_completed(mut self, callback: DownloadCompletedCallback) -> Self {
+        self.on_completed = Some(callback);
         self
     }
 
@@ -529,6 +548,7 @@ impl DownloadManager {
         let hls_downloader = self.hls_downloader.clone();
         let tag_writer = Arc::clone(&self.tag_writer);
         let tools_dir = self.tools_dir.clone();
+        let on_completed = self.on_completed.clone();
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         let spawn_handle = handle.clone();
 
@@ -544,14 +564,152 @@ impl DownloadManager {
                 hls_downloader,
                 tag_writer,
                 tools_dir,
+                on_completed,
             )
             .await;
         });
         state.dispatch_handle = Some(jh);
     }
 
+    pub fn pause_task(&self, task_id: &str) -> bool {
+        let mut emit_event: Option<AppEvent> = None;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(status) = state.tasks.get(task_id).map(|t| t.status) else {
+                return false;
+            };
+            if !matches!(status, TaskStatus::Queued | TaskStatus::Downloading) {
+                return false;
+            }
+            state.paused_tasks.insert(task_id.to_string());
+            if let Some(tok) = state.cancel_tokens.get(task_id) {
+                tok.cancel();
+            }
+            if status == TaskStatus::Queued {
+                let (out_path, song_info) = {
+                    let task = state.tasks.get_mut(task_id).unwrap();
+                    task.status = TaskStatus::Paused;
+                    task.speed_bps = 0.0;
+                    task.error_message = None;
+                    task.updated_at = now_epoch_seconds();
+                    (task.output_path.clone(), task.song_info.clone())
+                };
+                emit_event = Some(AppEvent::DownloadStateChanged {
+                    timestamp: now_epoch_seconds(),
+                    task_id: task_id.to_string(),
+                    status: TaskStatus::Paused,
+                    output_path: out_path,
+                    error_message: None,
+                    warning_message: None,
+                    song_info: event_song_snapshot(&song_info),
+                });
+            }
+        }
+        if let Some(ev) = emit_event {
+            self.event_bus.publish(ev);
+        }
+        true
+    }
+
+    pub fn pause_all(&self) -> usize {
+        let target_ids: Vec<String> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .task_order
+                .iter()
+                .filter(|tid| {
+                    state.tasks.get(*tid).is_some_and(|t| {
+                        matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading)
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        let mut count = 0usize;
+        for tid in target_ids {
+            if self.pause_task(&tid) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn resume_task(&self, task_id: &str) -> Option<DownloadTask> {
+        let handle = self.resolve_runtime_handle();
+
+        let (snapshot, emit_event) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return None;
+            }
+            let existing = state.tasks.get(task_id)?;
+            if existing.status != TaskStatus::Paused {
+                return None;
+            }
+            let mut song = existing.song_info.clone();
+            if !Self::has_valid_payload(&song) {
+                return None;
+            }
+            let existing_out = existing.output_path.clone();
+            let reserved_path = if let Some(path) = existing_out.filter(|p| !p.is_empty()) {
+                let norm = Self::normalize_reservation_key(&path);
+                let norm_part = Self::normalize_reservation_key(&format!("{path}.part"));
+                state
+                    .reserved_paths
+                    .entry(norm)
+                    .or_insert_with(|| task_id.to_string());
+                state
+                    .reserved_paths
+                    .entry(norm_part)
+                    .or_insert_with(|| task_id.to_string());
+                path
+            } else {
+                let context_label = state
+                    .task_contexts
+                    .get(task_id)
+                    .cloned()
+                    .unwrap_or_default();
+                Self::reserve_unique_path_locked(&mut state, task_id, &mut song, &context_label)?
+            };
+
+            state.paused_tasks.remove(task_id);
+            state.handles.retain(|_, h| !h.is_finished());
+
+            let cancel_token = CancellationToken::new();
+            let task = state.tasks.get_mut(task_id).unwrap();
+            task.status = TaskStatus::Queued;
+            task.song_info = song.clone();
+            task.output_path = Some(reserved_path.clone());
+            task.speed_bps = 0.0;
+            task.error_message = None;
+            task.updated_at = now_epoch_seconds();
+            let snap = task.clone();
+
+            state
+                .cancel_tokens
+                .insert(task_id.to_string(), cancel_token);
+            self.ensure_dispatcher_locked(&mut state, &handle);
+            let _ = self.queue_tx.send(task_id.to_string());
+
+            let ev = AppEvent::DownloadStateChanged {
+                timestamp: now_epoch_seconds(),
+                task_id: task_id.to_string(),
+                status: TaskStatus::Queued,
+                output_path: Some(reserved_path),
+                error_message: None,
+                warning_message: None,
+                song_info: event_song_snapshot(&song),
+            };
+            (snap, ev)
+        };
+
+        self.event_bus.publish(emit_event);
+        Some(snapshot)
+    }
+
     pub fn cancel_task(&self, task_id: &str) -> bool {
         let mut emit_event: Option<AppEvent> = None;
+        let mut part_to_cleanup: Option<String> = None;
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(status) = state.tasks.get(task_id).map(|t| t.status) else {
@@ -560,17 +718,25 @@ impl DownloadManager {
             if status.is_terminal() {
                 return false;
             }
+            state.paused_tasks.remove(task_id);
             if let Some(tok) = state.cancel_tokens.get(task_id) {
                 tok.cancel();
             }
-            if status == TaskStatus::Queued {
+            if matches!(status, TaskStatus::Queued | TaskStatus::Paused) {
                 let (out_path, song_info) = {
                     let task = state.tasks.get_mut(task_id).unwrap();
                     task.status = TaskStatus::Cancelled;
                     task.error_message = Some("Cancelled".to_string());
+                    task.speed_bps = 0.0;
                     task.updated_at = now_epoch_seconds();
                     (task.output_path.clone(), task.song_info.clone())
                 };
+                if let Some(ref path) = out_path {
+                    if !path.is_empty() {
+                        part_to_cleanup = Some(format!("{path}.part"));
+                    }
+                }
+                state.resume_meta.remove(task_id);
                 Self::release_reserved_path_locked(&mut state, out_path.as_deref(), Some(task_id));
                 emit_event = Some(AppEvent::DownloadStateChanged {
                     timestamp: now_epoch_seconds(),
@@ -582,6 +748,9 @@ impl DownloadManager {
                     song_info: event_song_snapshot(&song_info),
                 });
             }
+        }
+        if let Some(part_path) = part_to_cleanup {
+            let _ = std::fs::remove_file(part_path);
         }
         if let Some(ev) = emit_event {
             self.event_bus.publish(ev);
@@ -694,6 +863,8 @@ impl DownloadManager {
             if should_remove {
                 state.tasks.remove(&tid);
                 state.cancel_tokens.remove(&tid);
+                state.paused_tasks.remove(&tid);
+                state.resume_meta.remove(&tid);
                 state.handles.remove(&tid);
                 state.task_contexts.remove(&tid);
                 removed += 1;
@@ -795,10 +966,14 @@ struct ReservationGuard {
     state: Arc<Mutex<ManagerState>>,
     reserved_path: String,
     task_id: String,
+    keep_reservation: bool,
 }
 
 impl Drop for ReservationGuard {
     fn drop(&mut self) {
+        if self.keep_reservation {
+            return;
+        }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         DownloadManager::release_reserved_path_locked(
             &mut guard,
@@ -834,6 +1009,7 @@ async fn dispatch_loop(
     hls_downloader: Option<Arc<HlsDownloader>>,
     tag_writer: Arc<TagWriter>,
     tools_dir: Option<PathBuf>,
+    on_completed: Option<DownloadCompletedCallback>,
 ) {
     loop {
         let task_id = tokio::select! {
@@ -891,10 +1067,11 @@ async fn dispatch_loop(
                 let hls = hls_downloader.clone();
                 let tw = Arc::clone(&tag_writer);
                 let td = tools_dir.clone();
+                let oc = on_completed.clone();
                 let tid = task_id.clone();
                 let tok = cancel_token.clone();
                 let jh = spawn_handle.spawn(async move {
-                    run_download_task(tid, tok, permit, st, cc, eb, hc, hls, tw, td).await;
+                    run_download_task(tid, tok, permit, st, cc, eb, hc, hls, tw, td, oc).await;
                 });
                 guard.handles.insert(task_id, jh);
                 continue;
@@ -923,6 +1100,7 @@ async fn run_download_task(
     hls_downloader: Option<Arc<HlsDownloader>>,
     tag_writer: Arc<TagWriter>,
     tools_dir: Option<PathBuf>,
+    on_completed: Option<DownloadCompletedCallback>,
 ) {
     let _permit_guard = PermitGuard {
         controller: Arc::clone(&concurrency),
@@ -936,21 +1114,31 @@ async fn run_download_task(
         let Some(task) = guard.tasks.get(&task_id) else {
             return;
         };
-        if task.status == TaskStatus::Cancelled {
+        if matches!(task.status, TaskStatus::Cancelled | TaskStatus::Paused) {
             return;
         }
         let out_path = task.output_path.clone();
         if cancel_token.is_cancelled() {
+            let is_paused = guard.paused_tasks.contains(&task_id);
             let song = task.song_info.clone();
+            let (status, err_msg) = if is_paused {
+                (TaskStatus::Paused, None)
+            } else {
+                (TaskStatus::Cancelled, Some("Cancelled".to_string()))
+            };
             let t = guard.tasks.get_mut(&task_id).unwrap();
-            t.status = TaskStatus::Cancelled;
-            t.error_message = Some("Cancelled".to_string());
+            t.status = status;
+            t.error_message = err_msg.clone();
+            t.speed_bps = 0.0;
             t.updated_at = now_epoch_seconds();
-            DownloadManager::release_reserved_path_locked(
-                &mut guard,
-                out_path.as_deref(),
-                Some(&task_id),
-            );
+            if !is_paused {
+                guard.resume_meta.remove(&task_id);
+                DownloadManager::release_reserved_path_locked(
+                    &mut guard,
+                    out_path.as_deref(),
+                    Some(&task_id),
+                );
+            }
             (
                 song.clone(),
                 out_path.clone().unwrap_or_default(),
@@ -958,9 +1146,9 @@ async fn run_download_task(
                 Some(AppEvent::DownloadStateChanged {
                     timestamp: now_epoch_seconds(),
                     task_id: task_id.clone(),
-                    status: TaskStatus::Cancelled,
+                    status,
                     output_path: out_path,
-                    error_message: Some("Cancelled".to_string()),
+                    error_message: err_msg,
                     warning_message: None,
                     song_info: event_song_snapshot(&song),
                 }),
@@ -998,10 +1186,11 @@ async fn run_download_task(
         return;
     }
 
-    let _reservation_guard = ReservationGuard {
+    let mut reservation_guard = ReservationGuard {
         state: Arc::clone(&state),
         reserved_path: reserved_path.clone(),
         task_id: task_id.clone(),
+        keep_reservation: false,
     };
 
     event_bus.publish(AppEvent::DownloadStateChanged {
@@ -1173,14 +1362,28 @@ async fn run_download_task(
                 }
             }
         } else {
-            download_http_stream(
+            let initial_resume_meta = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.resume_meta.get(&task_id).cloned().unwrap_or_default()
+            };
+            let mut updated_resume_meta = initial_resume_meta;
+            let res = download_http_stream(
                 &http_client,
                 &song,
                 Path::new(&part_path),
                 &cancel_token,
+                cfg.max_retries,
+                &mut updated_resume_meta,
                 &emit_progress,
             )
-            .await?;
+            .await;
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .resume_meta
+                    .insert(task_id.clone(), updated_resume_meta);
+            }
+            res?;
         }
 
         if cancel_token.is_cancelled() {
@@ -1203,8 +1406,46 @@ async fn run_download_task(
     .await;
 
     if let Err(err) = download_res {
-        let _ = tokio::fs::remove_file(&part_path).await;
+        let is_paused = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused_tasks.contains(&task_id)
+        };
         let is_cancelled = err.code == ErrorCode::Cancelled || cancel_token.is_cancelled();
+        if is_paused && is_cancelled {
+            reservation_guard.keep_reservation = true;
+            let part_bytes = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = guard.tasks.get_mut(&task_id) {
+                    t.status = TaskStatus::Paused;
+                    if part_bytes > 0 {
+                        t.bytes_downloaded = part_bytes;
+                        if t.total_bytes > 0 {
+                            t.progress_pct = ((part_bytes as f64) / (t.total_bytes as f64) * 100.0)
+                                .clamp(0.0, 100.0);
+                        }
+                    }
+                    t.error_message = None;
+                    t.speed_bps = 0.0;
+                    t.updated_at = now_epoch_seconds();
+                }
+            }
+            event_bus.publish(AppEvent::DownloadStateChanged {
+                timestamp: now_epoch_seconds(),
+                task_id,
+                status: TaskStatus::Paused,
+                output_path: Some(reserved_path),
+                error_message: None,
+                warning_message: None,
+                song_info: event_song_snapshot(&song),
+            });
+            return;
+        }
+
+        let _ = tokio::fs::remove_file(&part_path).await;
         let (status, err_msg) = if is_cancelled {
             (TaskStatus::Cancelled, "Cancelled".to_string())
         } else {
@@ -1212,6 +1453,8 @@ async fn run_download_task(
         };
         {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.paused_tasks.remove(&task_id);
+            guard.resume_meta.remove(&task_id);
             if let Some(t) = guard.tasks.get_mut(&task_id) {
                 t.status = status;
                 t.error_message = Some(err_msg.clone());
@@ -1297,8 +1540,10 @@ async fn run_download_task(
         });
 
     song.downloaded_contents = None;
-    let snap_total = {
+    let (snap_total, completed_snapshot) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused_tasks.remove(&task_id);
+        guard.resume_meta.remove(&task_id);
         if let Some(t) = guard.tasks.get_mut(&task_id) {
             t.status = TaskStatus::Completed;
             t.song_info = song.clone();
@@ -1311,11 +1556,15 @@ async fn run_download_task(
             t.output_path = Some(reserved_path.clone());
             t.warning_message = warning_message.clone();
             t.updated_at = now_epoch_seconds();
-            t.total_bytes
+            (t.total_bytes, Some(t.clone()))
         } else {
-            final_size
+            (final_size, None)
         }
     };
+
+    if let (Some(cb), Some(ref completed_task)) = (on_completed.as_ref(), completed_snapshot) {
+        cb(completed_task);
+    }
 
     event_bus.publish(AppEvent::DownloadProgress {
         timestamp: now_epoch_seconds(),
@@ -1391,120 +1640,332 @@ where
     Ok(())
 }
 
+/// Parse an HTTP `Content-Range` header into `(range_start, total_size)`.
+///
+/// Examples:
+/// - `bytes 1024-2047/4096` -> `Some((Some(1024), Some(4096)))`
+/// - `bytes 1024-2047/*` -> `Some((Some(1024), None))`
+/// - `bytes */4096` -> `Some((None, Some(4096)))`
+fn parse_content_range(header: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+        .or_else(|| {
+            trimmed
+                .split_once(' ')
+                .and_then(|(unit, r)| unit.eq_ignore_ascii_case("bytes").then_some(r))
+        })?
+        .trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    let start = if range_part.trim() == "*" {
+        None
+    } else {
+        let (s, _e) = range_part.trim().split_once('-')?;
+        Some(s.trim().parse::<u64>().ok()?)
+    };
+    Some((start, total))
+}
+
 async fn download_http_stream<F>(
     http_client: &HttpClient,
     song: &SongInfo,
     part_path: &Path,
     cancel: &CancellationToken,
+    max_retries: usize,
+    resume_meta: &mut ResumeMeta,
     on_progress: &F,
 ) -> Result<(), AppError>
 where
     F: Fn(u64, u64, f64, bool),
 {
     let url = song.download_url.as_deref().unwrap_or("");
-    let opts = HttpRequestOptions {
-        source_id: song.source.clone(),
-        phase: RequestPhase::Download,
-        base_headers: song.default_download_headers.clone(),
-        base_cookies: if song.default_download_cookies.is_empty() {
-            None
-        } else {
-            Some(CookieInput::Map(song.default_download_cookies.clone()))
-        },
-        tls_fallback: true,
-        ..Default::default()
-    };
-
-    let mut resp = http_client.get_stream(url, opts, cancel.clone()).await?;
-    let header_content_length = resp
-        .header("content-length")
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let total_bytes = header_content_length.unwrap_or_else(|| song.file_size_bytes.unwrap_or(0));
-
-    let mut file = tokio::fs::File::create(part_path).await.map_err(|e| {
-        AppError::with_cause(
-            ErrorCode::DownloadFailed,
-            format!("Failed creating .part file {}: {e}", part_path.display()),
-            song.source.as_deref(),
-            e,
-        )
-    })?;
-
-    let mut downloaded = 0u64;
-    let start_ts = Instant::now();
+    let max_stream_retries = max_retries.saturating_sub(1).min(4);
+    let mut attempt = 0usize;
+    let mut force_restart_from_zero = false;
 
     loop {
         if cancel.is_cancelled() {
             return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
         }
-        let chunk = tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
-            }
-            res = resp.next_chunk() => {
-                match res {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        if cancel.is_cancelled() || e.code == ErrorCode::Cancelled {
-                            return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
-                        }
-                        return Err(e);
-                    }
+
+        let existing_len = if force_restart_from_zero {
+            force_restart_from_zero = false;
+            0
+        } else {
+            tokio::fs::metadata(part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+
+        let mut base_headers = song.default_download_headers.clone();
+        if existing_len > 0 {
+            base_headers.insert("Range".to_string(), format!("bytes={existing_len}-"));
+            if let Some(validator) = resume_meta
+                .etag
+                .as_deref()
+                .or(resume_meta.last_modified.as_deref())
+            {
+                if !validator.trim().is_empty() {
+                    base_headers.insert("If-Range".to_string(), validator.trim().to_string());
                 }
             }
+        }
+
+        let opts = HttpRequestOptions {
+            source_id: song.source.clone(),
+            phase: RequestPhase::Download,
+            base_headers,
+            base_cookies: if song.default_download_cookies.is_empty() {
+                None
+            } else {
+                Some(CookieInput::Map(song.default_download_cookies.clone()))
+            },
+            raise_for_status: existing_len == 0,
+            tls_fallback: true,
+            ..Default::default()
         };
-        let Some(bytes) = chunk else {
-            break;
-        };
-        if bytes.is_empty() {
+
+        let mut resp = http_client.get_stream(url, opts, cancel.clone()).await?;
+
+        if existing_len > 0 && resp.status_code == 416 {
+            let range_total = resp
+                .header("content-range")
+                .and_then(parse_content_range)
+                .and_then(|(_, total)| total);
+            if range_total.is_some_and(|total| total > 0 && existing_len == total) {
+                on_progress(existing_len, existing_len, 0.0, true);
+                return Ok(());
+            }
+            // Stale or oversized .part file: discard and restart from byte 0 once.
+            let _ = tokio::fs::remove_file(part_path).await;
+            *resume_meta = ResumeMeta::default();
+            force_restart_from_zero = true;
             continue;
         }
-        file.write_all(&bytes).await.map_err(|e| {
+
+        if resp.status_code >= 400 {
+            return Err(AppError::with_source(
+                ErrorCode::NetworkError,
+                format!("HTTP {} for {}", resp.status_code, resp.url),
+                song.source.as_deref(),
+            ));
+        }
+
+        if let Some(etag) = resp.header("etag").map(str::trim).filter(|v| !v.is_empty()) {
+            resume_meta.etag = Some(etag.to_string());
+        }
+        if let Some(lm) = resp
+            .header("last-modified")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            resume_meta.last_modified = Some(lm.to_string());
+        }
+
+        let header_content_length = resp
+            .header("content-length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+
+        let (append_mode, initial_offset, expected_total_bytes) =
+            if existing_len > 0 && resp.status_code == 206 {
+                let parsed_cr = resp.header("content-range").and_then(parse_content_range);
+                match parsed_cr {
+                    Some((Some(start), total_opt)) if start == existing_len => {
+                        let expected_total = total_opt.or_else(|| {
+                            header_content_length.map(|cl| existing_len.saturating_add(cl))
+                        });
+                        (true, existing_len, expected_total)
+                    }
+                    _ => {
+                        // Server returned a mismatched 206 Content-Range; restart cleanly from 0.
+                        let _ = tokio::fs::remove_file(part_path).await;
+                        *resume_meta = ResumeMeta::default();
+                        force_restart_from_zero = true;
+                        continue;
+                    }
+                }
+            } else {
+                (false, 0u64, header_content_length)
+            };
+
+        let total_bytes = expected_total_bytes.unwrap_or_else(|| song.file_size_bytes.unwrap_or(0));
+
+        let mut file = if append_mode {
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .append(true)
+                .open(part_path)
+                .await
+                .map_err(|e| {
+                    AppError::with_cause(
+                        ErrorCode::DownloadFailed,
+                        format!(
+                            "Failed opening .part file for resume {}: {e}",
+                            part_path.display()
+                        ),
+                        song.source.as_deref(),
+                        e,
+                    )
+                })?
+        } else {
+            tokio::fs::File::create(part_path).await.map_err(|e| {
+                AppError::with_cause(
+                    ErrorCode::DownloadFailed,
+                    format!("Failed creating .part file {}: {e}", part_path.display()),
+                    song.source.as_deref(),
+                    e,
+                )
+            })?
+        };
+
+        let mut downloaded = initial_offset;
+        let mut session_bytes = 0u64;
+        let start_ts = Instant::now();
+        if initial_offset > 0 {
+            on_progress(downloaded, total_bytes, 0.0, true);
+        }
+
+        let mut stream_err: Option<AppError> = None;
+        loop {
+            if cancel.is_cancelled() {
+                let _ = file.flush().await;
+                return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
+            }
+            let chunk = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = file.flush().await;
+                    return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
+                }
+                res = resp.next_chunk() => {
+                    match res {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            if cancel.is_cancelled() || e.code == ErrorCode::Cancelled {
+                                let _ = file.flush().await;
+                                return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
+                            }
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            };
+            let Some(bytes) = chunk else {
+                break;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            file.write_all(&bytes).await.map_err(|e| {
+                AppError::with_cause(
+                    ErrorCode::DownloadFailed,
+                    format!("Failed writing .part file: {e}"),
+                    song.source.as_deref(),
+                    e,
+                )
+            })?;
+            let n = bytes.len() as u64;
+            downloaded = downloaded.saturating_add(n);
+            session_bytes = session_bytes.saturating_add(n);
+            let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
+            on_progress(
+                downloaded,
+                total_bytes,
+                session_bytes as f64 / elapsed,
+                false,
+            );
+        }
+
+        if cancel.is_cancelled() {
+            let _ = file.flush().await;
+            return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
+        }
+
+        file.flush().await.map_err(|e| {
             AppError::with_cause(
                 ErrorCode::DownloadFailed,
-                format!("Failed writing .part file: {e}"),
+                format!("Failed flushing .part file: {e}"),
                 song.source.as_deref(),
                 e,
             )
         })?;
-        downloaded += bytes.len() as u64;
-        let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
-        on_progress(downloaded, total_bytes, downloaded as f64 / elapsed, false);
-    }
+        drop(file);
 
-    if cancel.is_cancelled() {
-        return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
-    }
-
-    file.flush().await.map_err(|e| {
-        AppError::with_cause(
-            ErrorCode::DownloadFailed,
-            format!("Failed flushing .part file: {e}"),
-            song.source.as_deref(),
-            e,
-        )
-    })?;
-
-    if let Some(expected_len) = header_content_length {
-        if expected_len > 0 && downloaded != expected_len {
-            return Err(AppError::with_source(
-                ErrorCode::DownloadFailed,
-                format!(
-                    "Download truncated: expected {expected_len} bytes, received {downloaded} bytes."
-                ),
-                song.source.as_deref(),
-            ));
+        if let Some(err) = stream_err {
+            if attempt < max_stream_retries {
+                attempt += 1;
+                let backoff_ms = 300u64.saturating_mul(1u64 << (attempt - 1).min(4));
+                tracing::debug!(
+                    "Mid-stream download error (attempt {}/{}), resuming from {} bytes after {}ms: {}",
+                    attempt,
+                    max_stream_retries,
+                    downloaded,
+                    backoff_ms,
+                    err
+                );
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                continue;
+            }
+            return Err(err);
         }
-    }
 
-    let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
-    let final_total = if total_bytes > 0 {
-        total_bytes
-    } else {
-        downloaded
-    };
-    on_progress(downloaded, final_total, downloaded as f64 / elapsed, true);
-    Ok(())
+        if let Some(expected_len) = expected_total_bytes {
+            if expected_len > 0 && downloaded != expected_len {
+                if downloaded < expected_len && attempt < max_stream_retries {
+                    attempt += 1;
+                    let backoff_ms = 300u64.saturating_mul(1u64 << (attempt - 1).min(4));
+                    tracing::debug!(
+                        "Truncated stream ({}/{} bytes), resuming attempt {}/{} after {}ms",
+                        downloaded,
+                        expected_len,
+                        attempt,
+                        max_stream_retries,
+                        backoff_ms
+                    );
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(AppError::cancelled("Cancelled", song.source.as_deref()));
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    continue;
+                }
+                return Err(AppError::with_source(
+                    ErrorCode::DownloadFailed,
+                    format!(
+                        "Download truncated: expected {expected_len} bytes, received {downloaded} bytes."
+                    ),
+                    song.source.as_deref(),
+                ));
+            }
+        }
+
+        let elapsed = start_ts.elapsed().as_secs_f64().max(1e-6);
+        let final_total = if total_bytes > 0 {
+            total_bytes
+        } else {
+            downloaded
+        };
+        on_progress(
+            downloaded,
+            final_total,
+            session_bytes as f64 / elapsed,
+            true,
+        );
+        return Ok(());
+    }
 }
 
 // Re-export unused types check helper if needed

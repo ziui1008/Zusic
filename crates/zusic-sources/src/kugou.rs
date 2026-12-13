@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use zusic_core::{
-    AppError, AudioProbeResult, CookieInput, ErrorCode, PlaylistResult, RequestOverrides,
-    RequestPhase, SongInfo,
+    AppError, AudioProbeResult, CookieInput, ErrorCode, PlaylistResult, QualityPreference,
+    RequestOverrides, RequestPhase, SongInfo,
 };
 use zusic_net::{
     clean_lrc, host_matches_suffix, legalize_string, obtain_hostname, resp2json,
@@ -23,9 +23,9 @@ use zusic_net::{
 };
 
 use crate::base::{
-    build_song_info, build_url_with_query, encode_form_pairs, json_as_f64, json_as_string,
-    AdapterContext, BaseAdapterHelper, ProgressCallback, SearchOptions, SourceAdapter,
-    SourceMetadata,
+    build_song_info, build_url_with_query, encode_form_pairs, is_meta_checked, json_as_f64,
+    json_as_string, mark_meta_checked, merge_resolved_playable, AdapterContext, BaseAdapterHelper,
+    ProgressCallback, SearchOptions, SourceAdapter, SourceMetadata, BOOTSTRAP_CACHE_TTL,
 };
 use crate::crypto_kugou::{KugouCryptoUtils, MUSIC_QUALITIES};
 use crate::third_party::{
@@ -207,6 +207,9 @@ impl KugouAdapter {
         request_overrides: Option<&RequestOverrides>,
         cancel: &CancellationToken,
     ) -> Result<Value, AppError> {
+        if is_meta_checked(search_result) {
+            return Ok(search_result.clone());
+        }
         let has_dur = json_as_f64(search_result.get("duration"))
             .or_else(|| json_as_f64(search_result.get("Duration")))
             .or_else(|| json_as_f64(search_result.get("timelen")))
@@ -672,17 +675,33 @@ impl KugouAdapter {
             return Ok(self.empty_song(&search_result, json!({})));
         };
         const BASE_URL: &str = "https://www.jbsou.cn/";
+        const JBSOU_COOKIES_CACHE_KEY: &str = "bootstrap:kugou:jbsou:cookies";
         self.helper.check_cancelled(cancel)?;
-        let mut init_headers = BTreeMap::new();
-        init_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
-        let init_opts =
-            third_party_request_options(&self.metadata.source_id, init_headers, request_overrides);
-        let init_resp = ctx
-            .http_client
-            .get(BASE_URL, init_opts, cancel.clone())
-            .await?;
-        let init_cookies: BTreeMap<String, String> =
-            init_resp.set_cookies.iter().cloned().collect();
+        let (init_cookies, used_cache) = if let Some(cached) =
+            ctx.http_client.get_cached_value(JBSOU_COOKIES_CACHE_KEY)
+        {
+            let cookies: BTreeMap<String, String> =
+                serde_json::from_value(cached).unwrap_or_default();
+            (cookies, true)
+        } else {
+            let mut init_headers = BTreeMap::new();
+            init_headers.insert("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string());
+            let init_opts = third_party_request_options(
+                &self.metadata.source_id,
+                init_headers,
+                request_overrides,
+            );
+            let init_resp = ctx
+                .http_client
+                .get(BASE_URL, init_opts, cancel.clone())
+                .await?;
+            let cookies: BTreeMap<String, String> = init_resp.set_cookies.iter().cloned().collect();
+            if let Ok(val) = serde_json::to_value(&cookies) {
+                ctx.http_client
+                    .set_cached_value(JBSOU_COOKIES_CACHE_KEY, val, BOOTSTRAP_CACHE_TTL);
+            }
+            (cookies, false)
+        };
 
         let mut headers = BTreeMap::new();
         headers.insert("Origin".to_string(), "https://www.jbsou.cn".to_string());
@@ -711,15 +730,29 @@ impl KugouAdapter {
         post_opts.base_cookies = Some(CookieInput::Map(init_cookies.clone()));
         post_opts.body = Some(body);
         post_opts.tls_fallback = true;
-        let resp = ctx
+        let resp = match ctx
             .http_client
             .post(BASE_URL, post_opts, cancel.clone())
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if used_cache {
+                    ctx.http_client
+                        .invalidate_cached_value(JBSOU_COOKIES_CACHE_KEY);
+                }
+                return Err(err);
+            }
+        };
         let download_result = parse_json_payload(&resp.bytes().await?)?;
         let Some(raw_url) = json_as_string(safe_extract_from_dict(
             &download_result,
             &["data", "0", "url"],
         )) else {
+            if used_cache {
+                ctx.http_client
+                    .invalidate_cached_value(JBSOU_COOKIES_CACHE_KEY);
+            }
             return Ok(self.empty_song(&search_result, download_result));
         };
         let joined = Url::parse(BASE_URL)
@@ -1250,17 +1283,26 @@ impl KugouAdapter {
         cancel: &CancellationToken,
     ) -> Result<SongInfo, AppError> {
         self.helper.check_cancelled(cancel)?;
+        let mut enriched = match self
+            .ensure_song_meta(ctx, track_meta, request_overrides, cancel)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+            Err(_) => track_meta.clone(),
+        };
+        mark_meta_checked(&mut enriched);
         let lossless_is_sufficient =
             !self
                 .helper
                 .has_user_cookies(ctx, RequestPhase::Parse, request_overrides);
         let song_info_flac = self
-            .parse_with_third_party_apis(ctx, track_meta, request_overrides, cancel)
+            .parse_with_third_party_apis(ctx, &enriched, request_overrides, cancel)
             .await?;
         let song_info = match self
             .parse_with_official_api(
                 ctx,
-                track_meta,
+                &enriched,
                 song_info_flac.clone(),
                 lossless_is_sufficient,
                 request_overrides,
@@ -1277,6 +1319,37 @@ impl KugouAdapter {
         } else {
             Ok(song_info_flac)
         }
+    }
+
+    fn build_resolve_meta(song: &SongInfo) -> Value {
+        let base = song
+            .raw_data
+            .get("search_result")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| song.raw_data.is_object().then(|| song.raw_data.clone()))
+            .unwrap_or_else(|| json!({}));
+        let mut map = base.as_object().cloned().unwrap_or_default();
+        if !map.contains_key("hash") && !map.contains_key("FileHash") {
+            if let Some(ref ident) = song.identifier {
+                if !ident.trim().is_empty() {
+                    map.insert("hash".to_string(), Value::String(ident.trim().to_string()));
+                }
+            }
+        }
+        if !map.contains_key("songname") && !map.contains_key("SongName") {
+            if let Some(ref name) = song.song_name {
+                if !name.trim().is_empty() {
+                    map.insert("songname".to_string(), Value::String(name.clone()));
+                }
+            }
+        }
+        if !map.contains_key("duration") && !map.contains_key("Duration") {
+            if let Some(dur_s) = song.duration_s.filter(|&d| d > 0) {
+                map.insert("duration".to_string(), json!(dur_s));
+            }
+        }
+        Value::Object(map)
     }
 
     pub fn extract_playlist_id(url: &str) -> Option<String> {
@@ -1413,10 +1486,15 @@ impl SourceAdapter for KugouAdapter {
                             .clamp(4, 6);
                         let ctx_c = ctx.clone();
                         let ro_c = req_ov.clone();
+                        let target_valid = ctx
+                            .config
+                            .strict_limit_search_size_per_page
+                            .then_some(page_size);
                         let resolved = helper
-                            .resolve_items_concurrently_with_progress(
+                            .resolve_items_concurrently_with_early_stop(
                                 candidates,
                                 concurrency,
+                                target_valid,
                                 &cancel,
                                 sub_prog.as_ref(),
                                 move |item, cancel| {
@@ -1429,6 +1507,7 @@ impl SourceAdapter for KugouAdapter {
                                             .await
                                     }
                                 },
+                                BaseAdapterHelper::is_valid_song,
                             )
                             .await?;
 
@@ -1620,5 +1699,65 @@ impl SourceAdapter for KugouAdapter {
                 },
             )
             .await
+    }
+
+    async fn resolve_playable(
+        &self,
+        ctx: &AdapterContext,
+        song: &SongInfo,
+        quality: QualityPreference,
+        request_overrides: Option<&RequestOverrides>,
+        cancel: CancellationToken,
+    ) -> Result<SongInfo, AppError> {
+        self.helper.check_cancelled(&cancel)?;
+        let meta = Self::build_resolve_meta(song);
+        let resolved = match quality {
+            QualityPreference::LosslessFirst => {
+                self.parse_single_track(ctx, &meta, request_overrides, &cancel)
+                    .await?
+            }
+            QualityPreference::High320k | QualityPreference::Standard => {
+                let mut enriched = match self
+                    .ensure_song_meta(ctx, &meta, request_overrides, &cancel)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    Err(_) => meta.clone(),
+                };
+                mark_meta_checked(&mut enriched);
+                let official = match self
+                    .parse_with_official_api(
+                        ctx,
+                        &enriched,
+                        self.empty_song(&enriched, json!({})),
+                        false,
+                        request_overrides,
+                        &cancel,
+                    )
+                    .await
+                {
+                    Ok(s) if s.with_valid_download_url() => Some(s),
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    _ => None,
+                };
+                match official {
+                    Some(s) => s,
+                    None => {
+                        self.parse_with_third_party_apis(ctx, &enriched, request_overrides, &cancel)
+                            .await?
+                    }
+                }
+            }
+        };
+        if resolved.with_valid_download_url() {
+            Ok(merge_resolved_playable(song, resolved))
+        } else {
+            Err(AppError::with_source(
+                ErrorCode::ParseFailed,
+                "KugouAdapter failed to resolve a playable URL.",
+                Some(&self.metadata.source_id),
+            ))
+        }
     }
 }

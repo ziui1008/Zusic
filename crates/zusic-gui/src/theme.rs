@@ -492,6 +492,7 @@ pub fn task_status_zh(status: zusic_core::TaskStatus) -> &'static str {
     match status {
         zusic_core::TaskStatus::Queued => "排队中",
         zusic_core::TaskStatus::Downloading => "下载中",
+        zusic_core::TaskStatus::Paused => "已暂停",
         zusic_core::TaskStatus::Tagging => "写入标签",
         zusic_core::TaskStatus::Completed => "已完成",
         zusic_core::TaskStatus::Failed => "失败",

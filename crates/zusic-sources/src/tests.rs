@@ -2903,3 +2903,179 @@ async fn test_netease_bugpk_preserves_authoritative_dt_for_instrumental_and_play
     assert_eq!(pl.tracks[0].duration_s, Some(163));
     assert_eq!(pl.tracks[0].duration.as_deref(), Some("00:02:43"));
 }
+
+#[tokio::test]
+async fn test_phase2b_early_stop_cancels_remaining_items_and_preserves_order() {
+    let helper = BaseAdapterHelper::new("EarlyStopTest");
+    let cancel = CancellationToken::new();
+    let started = std::time::Instant::now();
+
+    let items = vec![0usize, 1, 2, 3, 4, 5];
+    let out = helper
+        .resolve_items_concurrently_with_early_stop(
+            items,
+            4,
+            Some(2),
+            &cancel,
+            None,
+            |idx, item_cancel| async move {
+                if idx < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    Ok(Some(idx))
+                } else {
+                    tokio::select! {
+                        _ = item_cancel.cancelled() => {
+                            Err(AppError::cancelled("early-stopped", None))
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                            Ok(Some(idx))
+                        }
+                    }
+                }
+            },
+            |opt: &Option<usize>| opt.is_some(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out, vec![Some(0), Some(1)]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(800),
+        "early stop should cancel slow trailing tasks instead of waiting 2s; elapsed={:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn test_phase2b_qqovo_bootstrap_ttl_cache_dedups_and_invalidates_on_miss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bootstrap_hits = Arc::new(AtomicUsize::new(0));
+    let meting_hits = Arc::new(AtomicUsize::new(0));
+    let bh = Arc::clone(&bootstrap_hits);
+    let mh = Arc::clone(&meting_hits);
+
+    let (ctx, _) = make_ctx(AppConfig::default(), move |req| {
+        if req.url.contains("qqovo.top/api/session/bootstrap") {
+            bh.fetch_add(1, Ordering::SeqCst);
+            return Ok(
+                json_resp(&req.url, json!({ "apiSignKey": "cached-secret-key" }))
+                    .with_set_cookies(vec![("sid".to_string(), "s1".to_string())]),
+            );
+        }
+        if req.url.contains("qqovo.top/api/meting") {
+            let n = mh.fetch_add(1, Ordering::SeqCst);
+            if n == 2 {
+                // Third call returns empty url -> should invalidate cached bootstrap.
+                return Ok(json_resp(&req.url, json!({ "url": "" })));
+            }
+            return Ok(json_resp(
+                &req.url,
+                json!({ "url": "https://cdn.example.com/qqovo.flac" }),
+            ));
+        }
+        if req.url.contains("cdn.example.com/qqovo.flac") {
+            return Ok(audio_head_resp(&req.url, "audio/flac", 24_000_000));
+        }
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("unmocked {}", req.url),
+        ))
+    });
+
+    let helper = BaseAdapterHelper::new("QQMusicClient");
+    let cancel = CancellationToken::new();
+
+    // Call 1 + Call 2: bootstrap should execute only ONCE due to TTL cache.
+    let r1 = crate::third_party::fetch_qqovo(&helper, &ctx, "id1", "tencent", None, &cancel)
+        .await
+        .unwrap();
+    let r2 = crate::third_party::fetch_qqovo(&helper, &ctx, "id2", "tencent", None, &cancel)
+        .await
+        .unwrap();
+    assert!(r1.is_some());
+    assert!(r2.is_some());
+    assert_eq!(bootstrap_hits.load(Ordering::SeqCst), 1);
+
+    // Call 3: empty url invalidates cache -> Call 4 refreshes bootstrap (total = 2).
+    let r3 = crate::third_party::fetch_qqovo(&helper, &ctx, "id3", "tencent", None, &cancel)
+        .await
+        .unwrap();
+    assert!(r3.is_none());
+    let r4 = crate::third_party::fetch_qqovo(&helper, &ctx, "id4", "tencent", None, &cancel)
+        .await
+        .unwrap();
+    assert!(r4.is_some());
+    assert_eq!(bootstrap_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_phase2b_resolve_playable_refreshes_url_and_preserves_metadata() {
+    let (ctx, _) = make_ctx(AppConfig::default(), |req| {
+        if req
+            .url
+            .contains("interface3.music.163.com/eapi/song/enhance/player/url/v1")
+        {
+            return Ok(json_resp(
+                &req.url,
+                json!({
+                    "code": 200,
+                    "data": [{
+                        "id": 555666,
+                        "url": "https://cdn.example.com/refreshed_320.mp3",
+                        "br": 320000,
+                        "type": "mp3"
+                    }]
+                }),
+            ));
+        }
+        if req.url.contains("cdn.example.com/refreshed_320.mp3") {
+            return Ok(audio_head_resp(&req.url, "audio/mpeg", 9_800_000));
+        }
+        if req.url.contains("api/song/lyric") {
+            return Ok(json_resp(&req.url, json!({})));
+        }
+        Err(AppError::new(
+            ErrorCode::NetworkError,
+            format!("unmocked {}", req.url),
+        ))
+    });
+
+    let original = zusic_core::SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        identifier: Some("555666".to_string()),
+        song_name: Some("Refreshed Song".to_string()),
+        singers: Some("Artist X".to_string()),
+        album: Some("Album Y".to_string()),
+        duration_s: Some(245),
+        duration: Some("00:04:05".to_string()),
+        lyric: Some("[00:10.00]Original Lyric".to_string()),
+        cover_url: Some("https://img.example.com/orig.jpg".to_string()),
+        download_url: None,
+        ..Default::default()
+    };
+
+    let adapter = NeteaseAdapter::new();
+    let refreshed = adapter
+        .resolve_playable(
+            &ctx,
+            &original,
+            zusic_core::QualityPreference::High320k,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("resolve_playable should obtain a fresh URL");
+
+    assert_eq!(
+        refreshed.download_url.as_deref(),
+        Some("https://cdn.example.com/refreshed_320.mp3")
+    );
+    assert_eq!(refreshed.duration_s, Some(245));
+    assert_eq!(refreshed.duration.as_deref(), Some("00:04:05"));
+    assert_eq!(refreshed.lyric.as_deref(), Some("[00:10.00]Original Lyric"));
+    assert_eq!(
+        refreshed.cover_url.as_deref(),
+        Some("https://img.example.com/orig.jpg")
+    );
+}

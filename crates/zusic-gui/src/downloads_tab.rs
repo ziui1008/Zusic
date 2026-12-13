@@ -45,6 +45,8 @@ pub struct DownloadsTab {
     pub selected_task_ids: HashSet<String>,
     pub warnings: HashMap<String, String>,
     pub last_error: Option<String>,
+    pub history_count: usize,
+    pub history_dirty: bool,
 }
 
 impl Default for DownloadsTab {
@@ -61,6 +63,8 @@ impl DownloadsTab {
             selected_task_ids: HashSet::new(),
             warnings: HashMap::new(),
             last_error: None,
+            history_count: 0,
+            history_dirty: false,
         }
     }
 
@@ -202,6 +206,32 @@ impl DownloadsTab {
         (active, total, sum / (total as f64))
     }
 
+    pub fn pause_selected(&self, service: &ZusicAppService) -> usize {
+        let mut count = 0;
+        for tid in &self.selected_task_ids {
+            if service.pause_download(tid) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn resume_selected(&mut self, service: &ZusicAppService) -> usize {
+        let mut count = 0;
+        let ids: Vec<String> = self.selected_task_ids.iter().cloned().collect();
+        for tid in ids {
+            if let Some(task) = service.resume_download(&tid) {
+                self.upsert_task(task);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn pause_all(&self, service: &ZusicAppService) -> usize {
+        service.pause_all_downloads()
+    }
+
     pub fn cancel_selected(&self, service: &ZusicAppService) -> usize {
         let mut count = 0;
         for tid in &self.selected_task_ids {
@@ -274,7 +304,41 @@ impl DownloadsTab {
         ui.add_space(6.0);
 
         // Action bar
-        ui.horizontal(|ui| {
+        let has_pausable_sel = self.selected_task_ids.iter().any(|tid| {
+            self.tasks
+                .get(tid)
+                .is_some_and(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading))
+        });
+        let has_resumable_sel = self.selected_task_ids.iter().any(|tid| {
+            self.tasks
+                .get(tid)
+                .is_some_and(|t| t.status == TaskStatus::Paused)
+        });
+        let has_any_pausable = self
+            .tasks
+            .values()
+            .any(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading));
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(has_pausable_sel, egui::Button::new("暂停所选"))
+                .clicked()
+            {
+                self.pause_selected(service);
+            }
+            if ui
+                .add_enabled(has_resumable_sel, egui::Button::new("继续所选"))
+                .clicked()
+            {
+                self.resume_selected(service);
+            }
+            if ui
+                .add_enabled(has_any_pausable, egui::Button::new("全部暂停"))
+                .clicked()
+            {
+                self.pause_all(service);
+            }
+            ui.separator();
             if ui.button("取消所选").clicked() {
                 self.cancel_selected(service);
             }
@@ -291,6 +355,24 @@ impl DownloadsTab {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("打开输出目录").clicked() {
                     let _ = self.open_output_folder(service);
+                }
+                if self.history_count > 0 {
+                    if ui.button("清空历史").clicked() {
+                        match service.clear_download_history() {
+                            Ok(()) => {
+                                self.history_count = 0;
+                                self.history_dirty = true;
+                                self.last_error = None;
+                            }
+                            Err(err) => {
+                                self.last_error = Some(format!("清空下载历史失败: {err}"));
+                            }
+                        }
+                    }
+                    ui.colored_label(
+                        Palette::TEXT_SECONDARY,
+                        format!("历史记录：{} 条", self.history_count),
+                    );
                 }
             });
         });
@@ -390,7 +472,7 @@ impl DownloadsTab {
                             let status_color = match task.status {
                                 TaskStatus::Completed => Palette::SUCCESS,
                                 TaskStatus::Failed => Palette::DANGER,
-                                TaskStatus::Cancelled => Palette::WARNING,
+                                TaskStatus::Paused | TaskStatus::Cancelled => Palette::WARNING,
                                 _ => Palette::TEXT_PRIMARY,
                             };
 
@@ -437,6 +519,17 @@ impl DownloadsTab {
                                             &format!("{pct:.1}%"),
                                             bar_w,
                                             16.0,
+                                        );
+                                    }
+                                    TaskStatus::Paused => {
+                                        let pct = task.progress_pct.clamp(0.0, 100.0);
+                                        glass_progress_bar_colored(
+                                            ui,
+                                            (pct / 100.0) as f32,
+                                            &format!("已暂停 {pct:.0}%"),
+                                            bar_w,
+                                            16.0,
+                                            Palette::WARNING,
                                         );
                                     }
                                     TaskStatus::Tagging => {
