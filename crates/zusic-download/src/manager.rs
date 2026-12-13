@@ -1540,7 +1540,30 @@ async fn run_download_task(
         });
 
     song.downloaded_contents = None;
-    let (snap_total, completed_snapshot) = {
+    let completed_at = now_epoch_seconds();
+    let completed_snapshot = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tasks.get(&task_id).cloned().map(|mut t| {
+            t.status = TaskStatus::Completed;
+            t.song_info = song.clone();
+            t.bytes_downloaded = final_size;
+            if t.total_bytes == 0 {
+                t.total_bytes = final_size;
+            }
+            t.progress_pct = 100.0;
+            t.speed_bps = 0.0;
+            t.output_path = Some(reserved_path.clone());
+            t.warning_message = warning_message.clone();
+            t.updated_at = completed_at;
+            t
+        })
+    };
+
+    if let (Some(cb), Some(ref completed_task)) = (on_completed.as_ref(), completed_snapshot) {
+        cb(completed_task);
+    }
+
+    let snap_total = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         guard.paused_tasks.remove(&task_id);
         guard.resume_meta.remove(&task_id);
@@ -1555,16 +1578,12 @@ async fn run_download_task(
             t.speed_bps = 0.0;
             t.output_path = Some(reserved_path.clone());
             t.warning_message = warning_message.clone();
-            t.updated_at = now_epoch_seconds();
-            (t.total_bytes, Some(t.clone()))
+            t.updated_at = completed_at;
+            t.total_bytes
         } else {
-            (final_size, None)
+            final_size
         }
     };
-
-    if let (Some(cb), Some(ref completed_task)) = (on_completed.as_ref(), completed_snapshot) {
-        cb(completed_task);
-    }
 
     event_bus.publish(AppEvent::DownloadProgress {
         timestamp: now_epoch_seconds(),

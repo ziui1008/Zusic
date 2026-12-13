@@ -236,9 +236,11 @@ impl ZusicAppServiceBuilder {
             None => DownloadHistoryStore::new(),
         };
         let history = Arc::new(Mutex::new(initial_history));
+        let history_save_lock = Arc::new(Mutex::new(()));
         let on_download_completed: DownloadCompletedCallback = {
             let history_store = Arc::clone(&history);
             let history_path = resolved_history_path.clone();
+            let save_lock = Arc::clone(&history_save_lock);
             Arc::new(move |task: &DownloadTask| {
                 let saved_path = task.output_path.as_deref().unwrap_or("");
                 let entry = DownloadHistoryEntry::from_song_and_path(
@@ -247,13 +249,17 @@ impl ZusicAppServiceBuilder {
                     task.bytes_downloaded,
                     task.updated_at,
                 );
-                let snapshot = {
+                {
                     let mut guard = history_store.lock().unwrap_or_else(|e| e.into_inner());
                     guard.record(entry);
-                    history_path.as_ref().map(|_| guard.clone())
-                };
-                if let (Some(path), Some(store)) = (history_path.as_deref(), snapshot) {
-                    if let Err(err) = store.save(Some(path)) {
+                }
+                if let Some(path) = history_path.as_deref() {
+                    let _io_guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let snapshot = history_store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Err(err) = snapshot.save(Some(path)) {
                         tracing::warn!(
                             "Failed to persist download history to {}: {}",
                             path.display(),
@@ -291,6 +297,7 @@ impl ZusicAppServiceBuilder {
             config_path: self.config_path,
             history_path: resolved_history_path,
             history,
+            history_save_lock,
             event_bus,
             http_client,
             audio_probe,
@@ -330,6 +337,7 @@ pub struct ZusicAppService {
     config_path: Option<PathBuf>,
     history_path: Option<PathBuf>,
     history: Arc<Mutex<DownloadHistoryStore>>,
+    history_save_lock: Arc<Mutex<()>>,
     event_bus: Arc<EventBus>,
     http_client: Arc<HttpClient>,
     audio_probe: Arc<AudioProbe>,
@@ -1029,13 +1037,21 @@ impl ZusicAppService {
     }
 
     pub fn clear_download_history(&self) -> Result<(), AppError> {
-        let snapshot = {
+        {
             let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
             guard.clear();
-            self.history_path.as_ref().map(|_| guard.clone())
-        };
-        if let (Some(path), Some(store)) = (self.history_path.as_deref(), snapshot) {
-            store.save(Some(path)).map_err(|e| {
+        }
+        if let Some(path) = self.history_path.as_deref() {
+            let _io_guard = self
+                .history_save_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let snapshot = self
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            snapshot.save(Some(path)).map_err(|e| {
                 AppError::with_cause(
                     ErrorCode::InvalidInput,
                     format!("Failed to save download history: {e}"),
@@ -3481,6 +3497,63 @@ mod tests {
         // Reloading after clear confirms empty state persisted to disk.
         let reloaded = DownloadHistoryStore::load(Some(&history_path));
         assert!(reloaded.is_empty());
+    }
+
+    #[test]
+    fn test_service_download_history_concurrent_completions_serialize_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_path = tmp.path().join("history.json");
+
+        let songs: Vec<SongInfo> = (0..6)
+            .map(|idx| {
+                make_valid_song(
+                    "SourceConc",
+                    &format!("Concurrent Song {idx}"),
+                    &format!("conc-{idx}"),
+                )
+            })
+            .collect();
+        let transport = Arc::new(MockTransport::new(|req| {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "audio/mpeg".to_string());
+            headers.insert("content-length".to_string(), "12".to_string());
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                headers,
+                b"ID3MOCKAUDIO".to_vec(),
+            ))
+        }));
+
+        let svc = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                default_threads: 6,
+                auto_supplement_tags: false,
+                ..Default::default()
+            })
+            .history_path(&history_path)
+            .transport(transport)
+            .build();
+
+        let tasks = svc.enqueue_downloads(&songs, "conc").unwrap();
+        let tids: Vec<String> = tasks.into_iter().map(|t| t.task_id).collect();
+        assert!(wait_until(
+            || tids.iter().all(|tid| svc
+                .get_download_task(tid)
+                .is_some_and(|t| t.status == TaskStatus::Completed)),
+            Duration::from_secs(10),
+        ));
+
+        // By the moment every task reports Completed, all 6 entries must already be persisted to disk.
+        assert!(history_path.exists());
+        let on_disk = DownloadHistoryStore::load(Some(&history_path));
+        assert_eq!(on_disk.entries().len(), songs.len());
+        for song in &songs {
+            assert!(on_disk.contains_song(song));
+        }
+
+        svc.shutdown(true);
     }
 
     #[test]
