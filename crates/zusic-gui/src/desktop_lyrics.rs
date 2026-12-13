@@ -8,6 +8,7 @@
 //! - Crisp drop-shadow dual-line synced lyrics readable on any desktop wallpaper
 
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Sense, ViewportBuilder, ViewportId};
+use zusic_core::DesktopLyricsSession;
 
 use crate::icons::{icon_button_colored, Icon};
 use crate::player_bar::PlayerBar;
@@ -28,6 +29,8 @@ pub struct DesktopLyricsState {
     pub open: bool,
     pub locked: bool,
     pub font_size: f32,
+    pub pos: Option<[f32; 2]>,
+    pub size: Option<[f32; 2]>,
 }
 
 impl Default for DesktopLyricsState {
@@ -36,11 +39,56 @@ impl Default for DesktopLyricsState {
             open: false,
             locked: false,
             font_size: 24.0,
+            pos: None,
+            size: None,
         }
     }
 }
 
 impl DesktopLyricsState {
+    pub fn from_session(s: &DesktopLyricsSession) -> Self {
+        let font_size = if s.font_size.is_finite() {
+            s.font_size.clamp(16.0, 38.0)
+        } else {
+            24.0
+        };
+        let pos = match (s.pos_x, s.pos_y) {
+            (Some(x), Some(y))
+                if x.is_finite()
+                    && y.is_finite()
+                    && (-4000.0..=8000.0).contains(&x)
+                    && (-2000.0..=4000.0).contains(&y) =>
+            {
+                Some([x, y])
+            }
+            _ => None,
+        };
+        let size = match (s.width, s.height) {
+            (Some(w), Some(h)) if w.is_finite() && h.is_finite() => {
+                Some([w.clamp(320.0, 2400.0), h.clamp(88.0, 600.0)])
+            }
+            _ => None,
+        };
+        Self {
+            open: s.open,
+            locked: s.open && s.locked,
+            font_size,
+            pos,
+            size,
+        }
+    }
+
+    pub fn to_session(&self) -> DesktopLyricsSession {
+        DesktopLyricsSession {
+            open: self.open,
+            locked: self.open && self.locked,
+            font_size: self.font_size.clamp(16.0, 38.0),
+            pos_x: self.pos.map(|p| p[0]),
+            pos_y: self.pos.map(|p| p[1]),
+            width: self.size.map(|sz| sz[0]),
+            height: self.size.map(|sz| sz[1]),
+        }
+    }
     pub fn show(&mut self, ctx: &egui::Context, player: &PlayerBar) -> DesktopLyricsAction {
         if !self.open {
             return DesktopLyricsAction::None;
@@ -72,22 +120,49 @@ impl DesktopLyricsState {
         let mut action = DesktopLyricsAction::None;
 
         let viewport_id = ViewportId::from_hash_of("zusic_desktop_lyrics_viewport");
-        let builder = ViewportBuilder::default()
+        let initial_size = self.size.unwrap_or([640.0, 122.0]);
+        let mut builder = ViewportBuilder::default()
             .with_title("Zusic 桌面歌词")
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(true)
-            .with_inner_size([640.0, 122.0])
+            .with_inner_size(initial_size)
             .with_min_inner_size([320.0, 88.0])
             .with_mouse_passthrough(locked);
+        if let Some([x, y]) = self.pos {
+            builder = builder.with_position(pos2(x, y));
+        }
+
+        let mut observed_pos = self.pos;
+        let mut observed_size = self.size;
 
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
             // Sync passthrough flag live when toggling lock state
             vp_ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(locked));
 
-            if vp_ctx.input(|i| i.viewport().close_requested()) {
+            let (outer_rect, inner_rect, close_req) = vp_ctx.input(|i| {
+                (
+                    i.viewport().outer_rect,
+                    i.viewport().inner_rect,
+                    i.viewport().close_requested(),
+                )
+            });
+            if let Some(r) = outer_rect {
+                if r.min.x.is_finite() && r.min.y.is_finite() {
+                    observed_pos = Some([r.min.x, r.min.y]);
+                }
+            }
+            if let Some(r) = inner_rect {
+                if r.width().is_finite() && r.height().is_finite() && r.width() >= 200.0 {
+                    observed_size = Some([
+                        r.width().clamp(320.0, 2400.0),
+                        r.height().clamp(88.0, 600.0),
+                    ]);
+                }
+            }
+            if close_req {
                 action = DesktopLyricsAction::Close;
             }
 
@@ -261,6 +336,8 @@ impl DesktopLyricsState {
         });
 
         self.font_size = font_size;
+        self.pos = observed_pos;
+        self.size = observed_size;
         match action {
             DesktopLyricsAction::Close => {
                 self.open = false;

@@ -90,6 +90,7 @@ fn main() -> std::process::ExitCode {
             if withdraw_mode {
                 cc.egui_ctx.request_repaint();
             } else {
+                app.attach_desktop_shell(&cc.egui_ctx);
                 app.trigger_startup_env_check();
             }
             Ok(Box::new(app))

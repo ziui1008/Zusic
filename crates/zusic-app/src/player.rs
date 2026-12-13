@@ -212,12 +212,14 @@ enum PlayerCommand {
         song: Box<SongInfo>,
         bytes: Vec<u8>,
         fallback_duration_ms: Option<u64>,
+        initial_position_ms: Option<u64>,
     },
     PlayFile {
         generation: u64,
         song: Box<SongInfo>,
         path: PathBuf,
         fallback_duration_ms: Option<u64>,
+        initial_position_ms: Option<u64>,
     },
     Pause,
     Resume,
@@ -401,6 +403,17 @@ impl AudioPlayer {
         song: SongInfo,
         bytes: Vec<u8>,
     ) -> Result<(), String> {
+        self.play_bytes_from(generation, song, bytes, None)
+    }
+
+    /// Decode and begin playing `bytes` for `song`, optionally seeking to `initial_position_ms`.
+    pub fn play_bytes_from(
+        &self,
+        generation: u64,
+        song: SongInfo,
+        bytes: Vec<u8>,
+        initial_position_ms: Option<u64>,
+    ) -> Result<(), String> {
         {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.generation != generation {
@@ -412,6 +425,9 @@ impl AudioPlayer {
         if self.mock_mode {
             let probed_duration = probe_audio_bytes(&bytes)?;
             let final_duration = probed_duration.or(fallback_duration_ms);
+            let start_pos = initial_position_ms
+                .unwrap_or(0)
+                .min(final_duration.unwrap_or(u64::MAX));
             let snap = {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation != generation {
@@ -419,14 +435,14 @@ impl AudioPlayer {
                 }
                 guard.snapshot.status = PlaybackStatus::Playing;
                 guard.snapshot.song = Some(song);
-                guard.snapshot.position_ms = 0;
+                guard.snapshot.position_ms = start_pos;
                 guard.snapshot.duration_ms = final_duration;
                 guard.snapshot.can_seek = true;
                 guard.snapshot.ended_naturally = false;
                 guard.snapshot.error = None;
                 guard.mock_clock = Some(MockClockState {
                     started_at: Some(Instant::now()),
-                    accumulated_ms: 0,
+                    accumulated_ms: start_pos,
                     duration_ms: final_duration.unwrap_or(180_000),
                 });
                 guard.snapshot.clone()
@@ -441,6 +457,7 @@ impl AudioPlayer {
             song: Box::new(song),
             bytes,
             fallback_duration_ms,
+            initial_position_ms,
         })
         .map_err(|_| "音频播放线程已停止".to_string())
     }
@@ -448,6 +465,17 @@ impl AudioPlayer {
     /// Stream and play a local audio file directly from disk (`BufReader<File>`) without
     /// buffering the entire file into RAM or imposing an 80 MiB size cap.
     pub fn play_file(&self, generation: u64, song: SongInfo, path: PathBuf) -> Result<(), String> {
+        self.play_file_from(generation, song, path, None)
+    }
+
+    /// Stream and play a local audio file directly from disk, optionally seeking to `initial_position_ms`.
+    pub fn play_file_from(
+        &self,
+        generation: u64,
+        song: SongInfo,
+        path: PathBuf,
+        initial_position_ms: Option<u64>,
+    ) -> Result<(), String> {
         {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if guard.generation != generation {
@@ -459,6 +487,9 @@ impl AudioPlayer {
         if self.mock_mode {
             let probed_duration = probe_audio_file(&path)?;
             let final_duration = probed_duration.or(fallback_duration_ms);
+            let start_pos = initial_position_ms
+                .unwrap_or(0)
+                .min(final_duration.unwrap_or(u64::MAX));
             let snap = {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation != generation {
@@ -466,14 +497,14 @@ impl AudioPlayer {
                 }
                 guard.snapshot.status = PlaybackStatus::Playing;
                 guard.snapshot.song = Some(song);
-                guard.snapshot.position_ms = 0;
+                guard.snapshot.position_ms = start_pos;
                 guard.snapshot.duration_ms = final_duration;
                 guard.snapshot.can_seek = true;
                 guard.snapshot.ended_naturally = false;
                 guard.snapshot.error = None;
                 guard.mock_clock = Some(MockClockState {
                     started_at: Some(Instant::now()),
-                    accumulated_ms: 0,
+                    accumulated_ms: start_pos,
                     duration_ms: final_duration.unwrap_or(180_000),
                 });
                 guard.snapshot.clone()
@@ -488,6 +519,7 @@ impl AudioPlayer {
             song: Box::new(song),
             path,
             fallback_duration_ms,
+            initial_position_ms,
         })
         .map_err(|_| "音频播放线程已停止".to_string())
     }
@@ -884,6 +916,7 @@ fn audio_worker_loop(
                     song,
                     bytes,
                     fallback_duration_ms,
+                    initial_position_ms,
                 } => {
                     if let Some(sink) = active_sink.take() {
                         sink.stop();
@@ -934,17 +967,23 @@ fn audio_worker_loop(
                             Arc::clone(&spectrum),
                         );
                         sink.append(tapped);
+                        let mut actual_start_ms = 0u64;
+                        if let Some(pos_ms) = initial_position_ms.filter(|&p| p > 0) {
+                            if sink.try_seek(Duration::from_millis(pos_ms)).is_ok() {
+                                actual_start_ms = sink.get_pos().as_millis() as u64;
+                            }
+                        }
                         sink.play();
 
                         guard.snapshot.status = PlaybackStatus::Playing;
                         guard.snapshot.song = Some(*song);
-                        guard.snapshot.position_ms = 0;
+                        guard.snapshot.position_ms = actual_start_ms;
                         guard.snapshot.duration_ms = duration_ms;
                         guard.snapshot.can_seek = true;
                         guard.snapshot.ended_naturally = false;
                         guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
                         guard.snapshot.error = None;
-                        guard.position_anchor = Some((Instant::now(), 0));
+                        guard.position_anchor = Some((Instant::now(), actual_start_ms));
                         guard.snapshot.clone()
                     };
                     active_sink = Some(sink);
@@ -955,6 +994,7 @@ fn audio_worker_loop(
                     song,
                     path,
                     fallback_duration_ms,
+                    initial_position_ms,
                 } => {
                     if let Some(sink) = active_sink.take() {
                         sink.stop();
@@ -1017,17 +1057,23 @@ fn audio_worker_loop(
                             Arc::clone(&spectrum),
                         );
                         sink.append(tapped);
+                        let mut actual_start_ms = 0u64;
+                        if let Some(pos_ms) = initial_position_ms.filter(|&p| p > 0) {
+                            if sink.try_seek(Duration::from_millis(pos_ms)).is_ok() {
+                                actual_start_ms = sink.get_pos().as_millis() as u64;
+                            }
+                        }
                         sink.play();
 
                         guard.snapshot.status = PlaybackStatus::Playing;
                         guard.snapshot.song = Some(*song);
-                        guard.snapshot.position_ms = 0;
+                        guard.snapshot.position_ms = actual_start_ms;
                         guard.snapshot.duration_ms = duration_ms;
                         guard.snapshot.can_seek = true;
                         guard.snapshot.ended_naturally = false;
                         guard.snapshot.spectrum = [0.0; SPECTRUM_BANDS];
                         guard.snapshot.error = None;
-                        guard.position_anchor = Some((Instant::now(), 0));
+                        guard.position_anchor = Some((Instant::now(), actual_start_ms));
                         guard.snapshot.clone()
                     };
                     active_sink = Some(sink);

@@ -900,3 +900,75 @@ fn test_phase_b_header_ci_precedence_lrc_bom_and_windows_reserved_names() {
     );
     assert_eq!(sanitize_filename_windows("CONCERT", "_", Some(3)), "CON_");
 }
+
+#[test]
+fn test_v070_session_sanitized_persistence_and_legacy_config_compat() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sess_path = dir.path().join("session.json");
+
+    let mut song = SongInfo {
+        source: Some("NeteaseMusicClient".to_string()),
+        identifier: Some("186016".to_string()),
+        song_name: Some("晴天".to_string()),
+        singers: Some("周杰伦".to_string()),
+        album: Some("叶惠美".to_string()),
+        duration: Some("04:29".to_string()),
+        duration_s: Some(269),
+        ext: Some("flac".to_string()),
+        cover_url: Some("https://img.example/yh.jpg".to_string()),
+        download_url: Some("https://secret-signed.example/audio.flac?token=TOPSECRET".to_string()),
+        raw_data: serde_json::json!({"cookie": "MUSIC_U=secret"}),
+        ..Default::default()
+    };
+    song.file_size = Some("30.00 MB".to_string());
+
+    let session = PlaybackSession {
+        queue: vec![LocalTrackEntry::from_song(&song, 1234.0)],
+        queue_index: Some(0),
+        position_ms: 42_500,
+        volume: 0.72,
+        muted: false,
+        play_mode: "shuffle".to_string(),
+        lyrics_offset_ms: -400,
+        lyrics_font_size: 17.0,
+        desktop_lyrics: DesktopLyricsSession {
+            open: true,
+            locked: true,
+            font_size: 26.0,
+            pos_x: Some(300.0),
+            pos_y: Some(820.0),
+            width: Some(680.0),
+            height: Some(130.0),
+        },
+    };
+    session.save(Some(&sess_path)).unwrap();
+
+    // Verify zero sensitive signed URL / cookie / raw_data persisted on disk
+    let raw = fs::read_to_string(&sess_path).unwrap();
+    assert!(!raw.contains("TOPSECRET"));
+    assert!(!raw.contains("MUSIC_U"));
+    assert!(!raw.contains("download_url"));
+
+    let loaded = PlaybackSession::load(Some(&sess_path));
+    assert_eq!(loaded, session);
+    assert_eq!(loaded.queue[0].song_name, "晴天");
+    assert_eq!(loaded.position_ms, 42_500);
+    assert_eq!(loaded.desktop_lyrics.pos_x, Some(300.0));
+
+    // Corrupt session falls back cleanly and creates .json.corrupt backup
+    fs::write(&sess_path, "{invalid json").unwrap();
+    let recovered = PlaybackSession::load(Some(&sess_path));
+    assert!(recovered.queue.is_empty());
+    assert!(sess_path.with_extension("json.corrupt").exists());
+
+    // Legacy v0.6.2 config JSON without v0.7.0 fields deserializes with expected defaults
+    let legacy_json = r#"{"work_dir": "D:/Music", "search_size_per_source": 8}"#;
+    let legacy_cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_cfg.search_size_per_source, 8);
+    assert!(legacy_cfg.close_to_tray);
+    assert!(legacy_cfg.enable_global_hotkeys);
+    assert!(legacy_cfg.enable_smtc);
+    assert_eq!(legacy_cfg.preview_cache_max_mb, 512);
+    assert!(legacy_cfg.auto_switch_source_on_fail);
+    assert!(legacy_cfg.auto_skip_on_play_error);
+}

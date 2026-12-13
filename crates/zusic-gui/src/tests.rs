@@ -2379,3 +2379,295 @@ fn test_visible_indices_cache_and_native_episode_picker_render() {
     });
     assert_eq!(picker.selected_count(), 2);
 }
+
+#[test]
+fn test_v070_session_restore_export_sanitization_and_desktop_lyrics_geometry() {
+    use crate::player_bar::PlayMode;
+    use zusic_core::{DesktopLyricsSession, LocalTrackEntry, PlaybackSession, PlaybackStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut s1 = make_song(
+        "NeteaseMusicClient",
+        "晴天",
+        "song_1",
+        "https://secret.signed.example/token=abc123.flac",
+    );
+    s1.duration_s = Some(269);
+    s1.raw_data = serde_json::json!({ "secret_cookie": "MUSIC_U=leak" });
+    let mut s2 = make_song(
+        "KuwoMusicClient",
+        "七里香",
+        "song_2",
+        "https://secret.signed.example/token=xyz789.mp3",
+    );
+    s2.duration_s = Some(299);
+
+    let initial_session = PlaybackSession {
+        queue: vec![
+            LocalTrackEntry::from_song(&s1, 100.0),
+            LocalTrackEntry::from_song(&s2, 101.0),
+        ],
+        queue_index: Some(1),
+        position_ms: 83_000,
+        volume: 0.62,
+        muted: true,
+        play_mode: "shuffle".to_string(),
+        lyrics_offset_ms: -450,
+        lyrics_font_size: 18.0,
+        desktop_lyrics: DesktopLyricsSession {
+            open: true,
+            locked: true,
+            font_size: 28.0,
+            pos_x: Some(320.0),
+            pos_y: Some(740.0),
+            width: Some(720.0),
+            height: Some(130.0),
+        },
+    };
+    service.save_session(&initial_session).unwrap();
+
+    // Launch normal GuiApp: restores queue, position, volume/mute, lyrics & desktop lyrics without auto-playing
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    assert_eq!(app.player_bar.queue.len(), 2);
+    assert_eq!(app.player_bar.queue_index, Some(1));
+    assert_eq!(app.player_bar.play_mode, PlayMode::Shuffle);
+    assert_eq!(app.player_bar.lyrics_offset_ms, -450);
+    assert!((app.player_bar.lyrics_font_size - 18.0).abs() < 0.01);
+    assert_eq!(app.player_bar.snapshot.status, PlaybackStatus::Idle);
+    assert_eq!(app.player_bar.snapshot.position_ms, 83_000);
+    assert_eq!(app.player_bar.pending_resume_position_ms, Some(83_000));
+    assert!((app.player_bar.snapshot.volume - 0.62).abs() < 0.02);
+    assert!(app.player_bar.snapshot.muted);
+    assert!(app.desktop_lyrics.open);
+    assert!(app.desktop_lyrics.locked);
+    assert_eq!(app.desktop_lyrics.pos, Some([320.0, 740.0]));
+    assert_eq!(app.desktop_lyrics.size, Some([720.0, 130.0]));
+
+    // Ensure session persistence strictly sanitizes signed URLs & raw_data
+    app.player_bar.queue[0] = s1.clone();
+    app.save_playback_session();
+    let session_raw = std::fs::read_to_string(tmp.path().join("session.json")).unwrap();
+    assert!(!session_raw.contains("token=abc123"));
+    assert!(!session_raw.contains("MUSIC_U=leak"));
+    assert!(!session_raw.contains("raw_data"));
+
+    // Withdraw mode must suppress desktop lyrics viewport auto-open
+    let withdraw_app = GuiApp::new(Arc::clone(&service), true);
+    assert!(!withdraw_app.desktop_lyrics.open);
+    assert!(!withdraw_app.desktop_lyrics.locked);
+
+    app.shutdown();
+}
+
+#[test]
+fn test_v070_close_to_tray_state_machine_and_force_quit() {
+    use crate::desktop_shell::DesktopCommand;
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                close_to_tray: true,
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    let ctx = egui::Context::default();
+
+    // 1. Close button intercepts and minimizes to tray
+    assert!(app.handle_close_requested(&ctx));
+    assert!(app.hidden_to_tray.load(Ordering::Acquire));
+    assert!(!app.force_quit_requested);
+
+    // 2. Tray click restores main window
+    app.handle_desktop_command(DesktopCommand::ShowMainWindow, &ctx);
+    assert!(!app.hidden_to_tray.load(Ordering::Acquire));
+
+    // 3. Hotkey/Tray toggle desktop lyrics unlocks first when locked
+    app.desktop_lyrics.open = true;
+    app.desktop_lyrics.locked = true;
+    app.handle_desktop_command(DesktopCommand::ToggleDesktopLyrics, &ctx);
+    assert!(app.desktop_lyrics.open);
+    assert!(!app.desktop_lyrics.locked);
+    app.handle_desktop_command(DesktopCommand::ToggleDesktopLyrics, &ctx);
+    assert!(!app.desktop_lyrics.open);
+
+    // 4. Tray "QuitApp" sets force_quit_requested so OS close proceeds immediately
+    app.handle_desktop_command(DesktopCommand::QuitApp, &ctx);
+    assert!(app.force_quit_requested);
+    assert!(!app.handle_close_requested(&ctx));
+
+    // 5. When close_to_tray is disabled, close is never intercepted
+    app.force_quit_requested = false;
+    let mut cfg = service.config();
+    cfg.close_to_tray = false;
+    service.update_config(cfg, true).unwrap();
+    assert!(!app.handle_close_requested(&ctx));
+
+    app.shutdown();
+}
+
+#[test]
+fn test_v070_consecutive_play_error_auto_skip_circuit_breaker() {
+    use zusic_core::{AppEvent, PlaybackSnapshot, PlaybackStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                auto_skip_on_play_error: true,
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let songs = vec![
+        make_song("NeteaseMusicClient", "Bad 1", "b1", "https://t/1.mp3"),
+        make_song("QQMusicClient", "Bad 2", "b2", "https://t/2.mp3"),
+        make_song("KuwoMusicClient", "Bad 3", "b3", "https://t/3.mp3"),
+    ];
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    app.player_bar.set_queue(songs.clone(), 0);
+
+    let push_err = |app: &mut GuiApp, song: &SongInfo| {
+        app.handle_event(AppEvent::PlaybackStateChanged {
+            timestamp: 1.0,
+            snapshot: Box::new(PlaybackSnapshot {
+                status: PlaybackStatus::Loading,
+                song: Some(song.clone()),
+                ..Default::default()
+            }),
+        });
+        app.handle_event(AppEvent::PlaybackStateChanged {
+            timestamp: 2.0,
+            snapshot: Box::new(PlaybackSnapshot {
+                status: PlaybackStatus::Error,
+                song: Some(song.clone()),
+                error: Some("network error".to_string()),
+                ..Default::default()
+            }),
+        });
+    };
+
+    // Up to 3 consecutive failures skip forward cleanly
+    push_err(&mut app, &songs[0]);
+    assert_eq!(app.player_bar.take_pending_error_skip(3), Some(true));
+    assert_eq!(app.player_bar.consecutive_play_errors, 1);
+
+    push_err(&mut app, &songs[1]);
+    assert_eq!(app.player_bar.take_pending_error_skip(3), Some(true));
+    assert_eq!(app.player_bar.consecutive_play_errors, 2);
+
+    push_err(&mut app, &songs[2]);
+    assert_eq!(app.player_bar.take_pending_error_skip(3), Some(true));
+    assert_eq!(app.player_bar.consecutive_play_errors, 3);
+
+    // 4th consecutive failure trips the circuit breaker (stops infinite skip loop)
+    push_err(&mut app, &songs[0]);
+    assert_eq!(app.player_bar.take_pending_error_skip(3), Some(false));
+    assert_eq!(app.player_bar.consecutive_play_errors, 4);
+
+    // A successful Playing state resets the consecutive error counter
+    app.handle_event(AppEvent::PlaybackStateChanged {
+        timestamp: 3.0,
+        snapshot: Box::new(PlaybackSnapshot {
+            status: PlaybackStatus::Playing,
+            song: Some(songs[0].clone()),
+            ..Default::default()
+        }),
+    });
+    assert_eq!(app.player_bar.consecutive_play_errors, 0);
+
+    app.shutdown();
+}
+
+#[test]
+fn test_v070_settings_tab_resident_and_cache_config_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+    assert!(app.settings_tab.close_to_tray);
+    assert!(app.settings_tab.enable_global_hotkeys);
+    assert!(app.settings_tab.enable_smtc);
+    assert_eq!(app.settings_tab.preview_cache_max_mb, 512);
+    assert!(app.settings_tab.auto_switch_source_on_fail);
+    assert!(app.settings_tab.auto_skip_on_play_error);
+
+    app.settings_tab.close_to_tray = false;
+    app.settings_tab.enable_global_hotkeys = false;
+    app.settings_tab.enable_smtc = false;
+    app.settings_tab.preview_cache_max_mb = 1024;
+    app.settings_tab.auto_switch_source_on_fail = false;
+    app.settings_tab.auto_skip_on_play_error = false;
+    let saved = app.save_settings().unwrap();
+    assert!(!saved.close_to_tray);
+    assert!(!saved.enable_global_hotkeys);
+    assert!(!saved.enable_smtc);
+    assert_eq!(saved.preview_cache_max_mb, 1024);
+    assert!(!saved.auto_switch_source_on_fail);
+    assert!(!saved.auto_skip_on_play_error);
+
+    let reloaded = AppConfig::load(Some(&cfg_path));
+    assert!(!reloaded.close_to_tray);
+    assert!(!reloaded.enable_global_hotkeys);
+    assert!(!reloaded.enable_smtc);
+    assert_eq!(reloaded.preview_cache_max_mb, 1024);
+    assert!(!reloaded.auto_switch_source_on_fail);
+    assert!(!reloaded.auto_skip_on_play_error);
+
+    // Verify SettingsTab UI renders cleanly in headless mode without panic or spinners
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = app.settings_tab.ui(ui, &app.service);
+        });
+    });
+
+    app.shutdown();
+}

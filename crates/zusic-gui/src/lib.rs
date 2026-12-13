@@ -3,6 +3,7 @@
 pub mod app;
 pub mod cli;
 pub mod desktop_lyrics;
+pub mod desktop_shell;
 pub mod dialogs;
 pub mod downloads_tab;
 pub mod icons;
@@ -19,6 +20,7 @@ pub use app::{ActiveTab, GuiApp, MAX_EVENTS_PER_PUMP, MAX_LOG_LINES};
 pub use cli::{
     attach_console_if_needed_for_help, is_help_or_version_requested, parse_cli_args, CliArgs,
 };
+pub use desktop_shell::{DesktopCommand, DesktopShellBridge, DesktopShellStatus};
 pub use dialogs::{
     CookieHelpDialog, EnvCheckDialog, EnvCheckDialogAction, EnvInstallViewState,
     EpisodePickerDialog, TrackDetailDialog,

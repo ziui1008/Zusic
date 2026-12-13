@@ -12,11 +12,12 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    default_tools_dir, now_epoch_seconds, song_history_key, AccentColor, AppConfig, AppError,
-    AppEvent, CookieInput, DownloadHistoryEntry, DownloadHistoryStore, DownloadTask,
-    EnvironmentReport, ErrorCode, EventBus, LocalPlaylist, LocalPlaylistStore, LogEntry,
-    PlaybackSnapshot, PlaylistResult, QualityPreference, RequestOverrides, RequestPhase,
-    RingBufferHandle, SearchRequest, SongInfo, TaskStatus, ThemeMode,
+    default_config_path, default_preview_cache_dir, default_tools_dir, now_epoch_seconds,
+    song_history_key, AccentColor, AppConfig, AppError, AppEvent, CookieInput,
+    DownloadHistoryEntry, DownloadHistoryStore, DownloadTask, EnvironmentReport, ErrorCode,
+    EventBus, LocalPlaylist, LocalPlaylistStore, LogEntry, PlaybackSession, PlaybackSnapshot,
+    PlaylistResult, QualityPreference, RequestOverrides, RequestPhase, RingBufferHandle,
+    SearchRequest, SongInfo, TaskStatus, ThemeMode,
 };
 use zusic_download::{
     check_environment_with_verify, install_ffmpeg_with_options, DownloadCompletedCallback,
@@ -28,7 +29,9 @@ use zusic_sources::{
     SourceAdapterFactory, SourceMetadata, SourceRegistry, MAINSTREAM_FIVE_IDS,
 };
 
+use crate::fallback_match::rank_cross_source_candidates;
 use crate::player::AudioPlayer;
+use crate::preview_cache::{PreviewAudioCache, PreviewCacheStats};
 
 const DEFAULT_WORKER_THREADS: usize = 4;
 const MAX_CONCURRENT_COVER_FETCHES: usize = 4;
@@ -49,6 +52,8 @@ pub struct ZusicAppServiceBuilder {
     config_path: Option<PathBuf>,
     history_path: Option<PathBuf>,
     playlists_path: Option<PathBuf>,
+    session_path: Option<PathBuf>,
+    preview_cache_dir: Option<Option<PathBuf>>,
     event_bus: Option<Arc<EventBus>>,
     transport: Option<Arc<dyn HttpTransport>>,
     http_client: Option<Arc<HttpClient>>,
@@ -73,6 +78,8 @@ impl Default for ZusicAppServiceBuilder {
             config_path: None,
             history_path: None,
             playlists_path: None,
+            session_path: None,
+            preview_cache_dir: None,
             event_bus: None,
             transport: None,
             http_client: None,
@@ -114,6 +121,16 @@ impl ZusicAppServiceBuilder {
 
     pub fn playlists_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.playlists_path = Some(path.into());
+        self
+    }
+
+    pub fn session_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.session_path = Some(path.into());
+        self
+    }
+
+    pub fn preview_cache_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.preview_cache_dir = Some(dir);
         self
     }
 
@@ -255,6 +272,24 @@ impl ZusicAppServiceBuilder {
         };
         let playlists = Arc::new(Mutex::new(initial_playlists));
         let playlists_save_lock = Arc::new(Mutex::new(()));
+        let resolved_session_path = self.session_path.or_else(|| {
+            self.config_path
+                .as_ref()
+                .map(|p| p.with_file_name("session.json"))
+        });
+        let session_save_lock = Arc::new(Mutex::new(()));
+        let resolved_preview_cache_dir = match self.preview_cache_dir {
+            Some(explicit) => explicit,
+            None => self.config_path.as_ref().and_then(|p| {
+                if *p == default_config_path() {
+                    Some(default_preview_cache_dir())
+                } else {
+                    p.parent().map(|d| d.join("preview_cache"))
+                }
+            }),
+        };
+        let preview_cache =
+            resolved_preview_cache_dir.map(|d| Arc::new(PreviewAudioCache::open(d)));
         let on_download_completed: DownloadCompletedCallback = {
             let history_store = Arc::clone(&history);
             let history_path = resolved_history_path.clone();
@@ -319,6 +354,9 @@ impl ZusicAppServiceBuilder {
             playlists_path: resolved_playlists_path,
             playlists,
             playlists_save_lock,
+            session_path: resolved_session_path,
+            session_save_lock,
+            preview_cache,
             event_bus,
             http_client,
             audio_probe,
@@ -363,6 +401,9 @@ pub struct ZusicAppService {
     playlists_path: Option<PathBuf>,
     playlists: Arc<Mutex<LocalPlaylistStore>>,
     playlists_save_lock: Arc<Mutex<()>>,
+    session_path: Option<PathBuf>,
+    session_save_lock: Arc<Mutex<()>>,
+    preview_cache: Option<Arc<PreviewAudioCache>>,
     event_bus: Arc<EventBus>,
     http_client: Arc<HttpClient>,
     audio_probe: Arc<AudioProbe>,
@@ -1688,11 +1729,58 @@ impl ZusicAppService {
         None
     }
 
+    pub fn load_session(&self) -> PlaybackSession {
+        match self.session_path.as_deref() {
+            Some(path) => PlaybackSession::load(Some(path)),
+            None => PlaybackSession::default(),
+        }
+    }
+
+    pub fn save_session(&self, session: &PlaybackSession) -> Result<(), AppError> {
+        let Some(path) = self.session_path.as_deref() else {
+            return Ok(());
+        };
+        let _io_guard = self
+            .session_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        session.save(Some(path)).map(|_| ()).map_err(|err| {
+            AppError::new(
+                ErrorCode::DownloadFailed,
+                format!("保存播放会话失败: {err}"),
+            )
+        })
+    }
+
+    pub fn preview_cache_stats(&self) -> PreviewCacheStats {
+        self.preview_cache
+            .as_ref()
+            .map(|c| c.stats())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_preview_cache(&self) -> Result<u64, AppError> {
+        match self.preview_cache.as_ref() {
+            Some(cache) => cache.clear(),
+            None => Ok(0),
+        }
+    }
+
     /// Start preview playback directly from a local audio file on disk (streaming via `BufReader<File>`).
     pub fn start_preview_file(
         &self,
         song: SongInfo,
         file_path: PathBuf,
+    ) -> Result<String, AppError> {
+        self.start_preview_file_from(song, file_path, None)
+    }
+
+    /// Start preview playback directly from a local audio file on disk, optionally seeking to `initial_position_ms`.
+    pub fn start_preview_file_from(
+        &self,
+        song: SongInfo,
+        file_path: PathBuf,
+        initial_position_ms: Option<u64>,
     ) -> Result<String, AppError> {
         let op_id = Uuid::new_v4().simple().to_string();
         let cancel_token = CancellationToken::new();
@@ -1754,7 +1842,9 @@ impl ZusicAppService {
             }
             match check_res {
                 Ok(()) => {
-                    if let Err(err) = player.play_file(generation, song, file_path) {
+                    if let Err(err) =
+                        player.play_file_from(generation, song, file_path, initial_position_ms)
+                    {
                         player.fail_loading(generation, err);
                     }
                 }
@@ -1774,11 +1864,48 @@ impl ZusicAppService {
         Ok(op_id)
     }
 
-    /// Start preview playback for `song`: prefers existing local downloaded file, otherwise streams
-    /// audio bytes over HTTP and automatically refreshes expired URLs via `resolve_playable`.
+    /// Start preview playback for `song`: prefers existing local downloaded file, then bounded
+    /// LRU preview disk cache, otherwise fetches over HTTP with automatic URL refresh and
+    /// optional silent cross-source fallback.
     pub fn start_preview_play(&self, song: SongInfo) -> Result<String, AppError> {
+        self.start_preview_play_from(song, None)
+    }
+
+    /// Start preview playback for `song`, optionally seeking to `initial_position_ms`.
+    pub fn start_preview_play_from(
+        &self,
+        mut song: SongInfo,
+        initial_position_ms: Option<u64>,
+    ) -> Result<String, AppError> {
         if let Some(local_path) = self.find_local_audio_file_for_song(&song) {
-            return self.start_preview_file(song, local_path);
+            return self.start_preview_file_from(song, local_path, initial_position_ms);
+        }
+
+        let cfg = self.config();
+        let preview_quality = preview_quality_for_config(&cfg);
+        if cfg.preview_cache_max_mb > 0 {
+            if let Some(ref cache) = self.preview_cache {
+                if let Some(hit) = cache.lookup(&song, preview_quality) {
+                    if song
+                        .lyric
+                        .as_deref()
+                        .is_none_or(|l| l.trim().is_empty() || l == "NULL")
+                    {
+                        if let Some(lrc) = hit.lyric {
+                            song.lyric = Some(lrc);
+                        }
+                    }
+                    if song.ext.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                        song.ext = Some(hit.ext);
+                    }
+                    if song.duration_s.unwrap_or(0) == 0 {
+                        if let Some(dur) = hit.duration_s {
+                            song.duration_s = Some(dur);
+                        }
+                    }
+                    return self.start_preview_file_from(song, hit.path, initial_position_ms);
+                }
+            }
         }
 
         let op_id = Uuid::new_v4().simple().to_string();
@@ -1808,24 +1935,65 @@ impl ZusicAppService {
             }
             self.audio_player.begin_loading(song.clone())
         };
-        let cfg = self.config();
         let http_client = Arc::clone(&self.http_client);
         let audio_probe = Arc::clone(&self.audio_probe);
         let registry = Arc::clone(&self.registry);
         let player = Arc::clone(&self.audio_player);
+        let preview_cache = self.preview_cache.clone();
         let state = Arc::clone(&self.state);
         let op_id_task = op_id.clone();
 
         let jh = self.runtime_handle.spawn(async move {
-            let outcome = resolve_and_fetch_preview_audio(
-                cfg,
-                http_client,
-                audio_probe,
-                registry,
+            let orig_song = song.clone();
+            let mut outcome = resolve_and_fetch_preview_audio(
+                cfg.clone(),
+                Arc::clone(&http_client),
+                Arc::clone(&audio_probe),
+                Arc::clone(&registry),
                 song,
                 &cancel_token,
             )
             .await;
+
+            if let Err(ref primary_err) = outcome {
+                if primary_err.code != ErrorCode::Cancelled
+                    && !cancel_token.is_cancelled()
+                    && cfg.auto_switch_source_on_fail
+                {
+                    if let Some((mut sub_song, sub_bytes)) = attempt_silent_cross_source_fallback(
+                        &cfg,
+                        &http_client,
+                        &audio_probe,
+                        &registry,
+                        &orig_song,
+                        &cancel_token,
+                    )
+                    .await
+                    {
+                        let fallback_src = sub_song.source.clone().unwrap_or_default();
+                        let original_src = orig_song.source.clone().unwrap_or_default();
+                        if !sub_song.raw_data.is_object() {
+                            sub_song.raw_data = serde_json::json!({});
+                        }
+                        if let Some(obj) = sub_song.raw_data.as_object_mut() {
+                            obj.insert(
+                                "zusic_fallback_from".to_string(),
+                                serde_json::Value::String(original_src),
+                            );
+                            obj.insert(
+                                "zusic_fallback_to".to_string(),
+                                serde_json::Value::String(fallback_src.clone()),
+                            );
+                        }
+                        tracing::info!(
+                            "Silent cross-source fallback succeeded for {:?} -> {}",
+                            orig_song.song_name.as_deref().unwrap_or(""),
+                            fallback_src
+                        );
+                        outcome = Ok((sub_song, sub_bytes));
+                    }
+                }
+            }
 
             {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1840,7 +2008,49 @@ impl ZusicAppService {
             }
             match outcome {
                 Ok((resolved_song, bytes)) => {
-                    if let Err(err) = player.play_bytes(generation, resolved_song, bytes) {
+                    let max_cache_bytes = cfg.preview_cache_max_mb.saturating_mul(1024 * 1024);
+                    if max_cache_bytes > 0 {
+                        if let Some(ref cache) = preview_cache {
+                            let cache_c = Arc::clone(cache);
+                            let cache_song = resolved_song.clone();
+                            let cache_orig = orig_song.clone();
+                            let cache_bytes = bytes.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = cache_c.put(
+                                    &cache_song,
+                                    preview_quality,
+                                    &cache_bytes,
+                                    max_cache_bytes,
+                                );
+                                // If substituted from another source, also index under the original
+                                // song key so replaying the original track hits disk cache immediately.
+                                if cache_orig.source != cache_song.source
+                                    || cache_orig.identifier != cache_song.identifier
+                                {
+                                    let mut alias = cache_orig;
+                                    if alias.lyric.is_none() {
+                                        alias.lyric = cache_song.lyric.clone();
+                                    }
+                                    if alias.ext.is_none() {
+                                        alias.ext = cache_song.ext.clone();
+                                    }
+                                    let _ = cache_c.put(
+                                        &alias,
+                                        preview_quality,
+                                        &cache_bytes,
+                                        max_cache_bytes,
+                                    );
+                                }
+                            })
+                            .await;
+                        }
+                    }
+                    if let Err(err) = player.play_bytes_from(
+                        generation,
+                        resolved_song,
+                        bytes,
+                        initial_position_ms,
+                    ) {
                         player.fail_loading(generation, err);
                     }
                 }
@@ -2975,6 +3185,133 @@ async fn resolve_and_fetch_preview_audio(
         }
         Err(err) => Err(err),
     }
+}
+
+async fn attempt_silent_cross_source_fallback(
+    cfg: &AppConfig,
+    http_client: &Arc<HttpClient>,
+    audio_probe: &Arc<AudioProbe>,
+    registry: &Arc<SourceRegistry>,
+    original_song: &SongInfo,
+    cancel: &CancellationToken,
+) -> Option<(SongInfo, Vec<u8>)> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let title = original_song.song_name.as_deref().unwrap_or("").trim();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = original_song.singers.as_deref().unwrap_or("").trim();
+    let query = if artist.is_empty() || artist == "NULL" {
+        title.to_string()
+    } else {
+        format!("{title} {artist}")
+    };
+
+    let orig_src = original_song.source.as_deref().unwrap_or("");
+    let mut fallback_sources: Vec<String> = cfg
+        .enabled_sources
+        .iter()
+        .filter(|sid| {
+            sid.as_str() != orig_src
+                && registry.contains(sid)
+                && cfg
+                    .get_source_override(Some(sid))
+                    .map(|ov| ov.enabled)
+                    .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    if fallback_sources.is_empty() {
+        // If user only enabled 1 source, try the default core 3 sources excluding original.
+        for sid in zusic_core::default_enabled_sources() {
+            if sid != orig_src && registry.contains(&sid) {
+                fallback_sources.push(sid);
+            }
+        }
+    }
+    if fallback_sources.is_empty() {
+        return None;
+    }
+
+    let mut join_set: JoinSet<Vec<SongInfo>> = JoinSet::new();
+    for sid in fallback_sources {
+        let Ok(adapter) = registry.create(&sid) else {
+            continue;
+        };
+        let ctx = AdapterContext::new(
+            cfg.clone(),
+            Arc::clone(http_client),
+            Arc::clone(audio_probe),
+        );
+        let kw = query.clone();
+        let child_cancel = cancel.child_token();
+        join_set.spawn(async move {
+            let opts = SearchOptions {
+                limit: Some(5),
+                metadata_only: true,
+                ..Default::default()
+            };
+            match tokio::time::timeout(
+                Duration::from_millis(3_500),
+                adapter.search(&ctx, &kw, opts, child_cancel.clone(), None),
+            )
+            .await
+            {
+                Ok(Ok(list)) => list,
+                _ => {
+                    child_cancel.cancel();
+                    Vec::new()
+                }
+            }
+        });
+    }
+
+    let mut candidates = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if cancel.is_cancelled() {
+            join_set.abort_all();
+            return None;
+        }
+        if let Ok(list) = joined {
+            candidates.extend(list);
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let ranked = rank_cross_source_candidates(original_song, &candidates);
+    for idx in ranked.into_iter().take(2) {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let cand = candidates[idx].clone();
+        if let Ok((mut resolved, bytes)) = resolve_and_fetch_preview_audio(
+            cfg.clone(),
+            Arc::clone(http_client),
+            Arc::clone(audio_probe),
+            Arc::clone(registry),
+            cand,
+            cancel,
+        )
+        .await
+        {
+            if resolved.cover_url.is_none() {
+                resolved.cover_url = original_song.cover_url.clone();
+            }
+            if resolved
+                .album
+                .as_deref()
+                .is_none_or(|a| a.is_empty() || a == "NULL")
+            {
+                resolved.album = original_song.album.clone();
+            }
+            return Some((resolved, bytes));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -4646,5 +4983,238 @@ mod tests {
         assert_eq!(lists[1].tracks.len(), 1);
         assert_eq!(reloaded.config().search_history, vec!["周杰伦", "晴天"]);
         reloaded.shutdown(true);
+    }
+
+    #[test]
+    fn test_v070_preview_cache_lru_and_silent_cross_source_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Direct LRU PreviewAudioCache eviction & lyric sidecar persistence
+        let cache_dir = TempDir::new().unwrap();
+        let cache = PreviewAudioCache::open(cache_dir.path().to_path_buf());
+        let mut s1 = SongInfo {
+            source: Some("NeteaseMusicClient".to_string()),
+            identifier: Some("id-1".to_string()),
+            song_name: Some("Song 1".to_string()),
+            ext: Some("wav".to_string()),
+            lyric: Some("[00:01.00]Cached Lyric 1".to_string()),
+            ..Default::default()
+        };
+        let s2 = SongInfo {
+            source: Some("KuwoMusicClient".to_string()),
+            identifier: Some("id-2".to_string()),
+            song_name: Some("Song 2".to_string()),
+            ext: Some("wav".to_string()),
+            ..Default::default()
+        };
+        let blob_a = vec![1u8; 600];
+        let blob_b = vec![2u8; 600];
+        assert!(cache
+            .put(&s1, QualityPreference::Standard, &blob_a, 1_000)
+            .is_some());
+        let hit1 = cache
+            .lookup(&s1, QualityPreference::Standard)
+            .expect("cache hit 1");
+        assert_eq!(hit1.lyric.as_deref(), Some("[00:01.00]Cached Lyric 1"));
+        assert_eq!(cache.stats().entry_count, 1);
+
+        // Inserting s2 (600B) exceeds 1000B cap -> evicts s1 via LRU
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(cache
+            .put(&s2, QualityPreference::Standard, &blob_b, 1_000)
+            .is_some());
+        assert!(cache.lookup(&s1, QualityPreference::Standard).is_none());
+        assert!(cache.lookup(&s2, QualityPreference::Standard).is_some());
+        assert_eq!(cache.stats().entry_count, 1);
+        assert!(cache.clear().unwrap() >= 600);
+        assert_eq!(cache.stats().entry_count, 0);
+
+        // 2. End-to-end silent cross-source fallback + cache replay (0 HTTP on second play)
+        struct BrokenPrimarySource {
+            meta: SourceMetadata,
+        }
+        #[async_trait]
+        impl SourceAdapter for BrokenPrimarySource {
+            fn metadata(&self) -> &SourceMetadata {
+                &self.meta
+            }
+            async fn search(
+                &self,
+                _ctx: &AdapterContext,
+                _kw: &str,
+                _opts: SearchOptions,
+                _cancel: CancellationToken,
+                _on_progress: Option<ProgressCallback>,
+            ) -> Result<Vec<SongInfo>, AppError> {
+                Ok(Vec::new())
+            }
+            async fn resolve_playable(
+                &self,
+                _ctx: &AdapterContext,
+                _song: &SongInfo,
+                _quality: QualityPreference,
+                _request_overrides: Option<&RequestOverrides>,
+                _cancel: CancellationToken,
+            ) -> Result<SongInfo, AppError> {
+                Err(AppError::new(
+                    ErrorCode::ParseFailed,
+                    "VIP copyright restricted",
+                ))
+            }
+        }
+
+        struct HealthyFallbackSource {
+            meta: SourceMetadata,
+            wav_url: String,
+        }
+        #[async_trait]
+        impl SourceAdapter for HealthyFallbackSource {
+            fn metadata(&self) -> &SourceMetadata {
+                &self.meta
+            }
+            async fn search(
+                &self,
+                _ctx: &AdapterContext,
+                _kw: &str,
+                _opts: SearchOptions,
+                _cancel: CancellationToken,
+                _on_progress: Option<ProgressCallback>,
+            ) -> Result<Vec<SongInfo>, AppError> {
+                Ok(vec![
+                    SongInfo {
+                        source: Some("HealthyBackup".to_string()),
+                        identifier: Some("cover-1".to_string()),
+                        song_name: Some("晴天 (DJ翻唱版)".to_string()),
+                        singers: Some("路人翻唱".to_string()),
+                        duration_s: Some(265),
+                        ext: Some("mp3".to_string()),
+                        ..Default::default()
+                    },
+                    SongInfo {
+                        source: Some("HealthyBackup".to_string()),
+                        identifier: Some("orig-1".to_string()),
+                        song_name: Some("晴天".to_string()),
+                        singers: Some("周杰伦".to_string()),
+                        duration_s: Some(269),
+                        ext: Some("wav".to_string()),
+                        ..Default::default()
+                    },
+                ])
+            }
+            async fn resolve_playable(
+                &self,
+                _ctx: &AdapterContext,
+                song: &SongInfo,
+                _quality: QualityPreference,
+                _request_overrides: Option<&RequestOverrides>,
+                _cancel: CancellationToken,
+            ) -> Result<SongInfo, AppError> {
+                let mut out = song.clone();
+                out.download_url = Some(self.wav_url.clone());
+                out.lyric = Some("[00:01.00]刮风这天".to_string());
+                Ok(out)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let wav_bytes = make_valid_pcm_wav_bytes(8_000, 30_000);
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_c = Arc::clone(&http_hits);
+        let wav_clone = wav_bytes.clone();
+        let transport = Arc::new(MockTransport::new(move |req| {
+            http_hits_c.fetch_add(1, Ordering::SeqCst);
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::from([("content-type".to_string(), "audio/wav".to_string())]),
+                wav_clone.clone(),
+            ))
+        }));
+
+        let reg = SourceRegistry::new(false);
+        let broken_meta = SourceMetadata::new("BrokenPrimary", "Broken");
+        let backup_meta = SourceMetadata::new("HealthyBackup", "Backup");
+        let _ = reg.register(make_factory(broken_meta.clone(), move || {
+            Arc::new(BrokenPrimarySource {
+                meta: broken_meta.clone(),
+            })
+        }));
+        let _ = reg.register(make_factory(backup_meta.clone(), move || {
+            Arc::new(HealthyFallbackSource {
+                meta: backup_meta.clone(),
+                wav_url: "https://backup.test/qingtian.wav".to_string(),
+            })
+        }));
+
+        let cfg = AppConfig {
+            enabled_sources: vec!["BrokenPrimary".to_string(), "HealthyBackup".to_string()],
+            auto_switch_source_on_fail: true,
+            preview_cache_max_mb: 64,
+            ..Default::default()
+        };
+        let svc = ZusicAppService::builder()
+            .config(cfg)
+            .config_path(tmp.path().join("config.json"))
+            .transport(transport)
+            .registry(Arc::new(reg))
+            .mock_audio_player(true)
+            .build();
+
+        s1 = SongInfo {
+            source: Some("BrokenPrimary".to_string()),
+            identifier: Some("broken-1".to_string()),
+            song_name: Some("晴天".to_string()),
+            singers: Some("周杰伦".to_string()),
+            duration_s: Some(269),
+            ..Default::default()
+        };
+        svc.start_preview_play(s1.clone()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let snap = svc.playback_snapshot();
+            if snap.status == zusic_core::PlaybackStatus::Playing {
+                assert_eq!(
+                    snap.song.as_ref().and_then(|s| s.identifier.as_deref()),
+                    Some("orig-1"),
+                    "silent fallback must pick studio original over DJ cover"
+                );
+                assert_eq!(
+                    snap.song
+                        .as_ref()
+                        .and_then(|s| s.raw_data.get("zusic_fallback_to"))
+                        .and_then(|v| v.as_str()),
+                    Some("HealthyBackup")
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            svc.playback_snapshot().status,
+            zusic_core::PlaybackStatus::Playing
+        );
+        let hits_after_first = http_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_after_first, 1);
+
+        // Second play of the original song hits the local disk preview cache with ZERO HTTP calls!
+        svc.preview_stop();
+        svc.start_preview_play_from(s1, Some(5_000)).unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            let snap = svc.playback_snapshot();
+            if snap.status == zusic_core::PlaybackStatus::Playing {
+                assert!(snap.position_ms >= 5_000);
+                assert_eq!(
+                    snap.song.as_ref().and_then(|s| s.lyric.as_deref()),
+                    Some("[00:01.00]刮风这天")
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(http_hits.load(Ordering::SeqCst), hits_after_first);
+        assert!(svc.preview_cache_stats().entry_count >= 1);
+        svc.shutdown(true);
     }
 }

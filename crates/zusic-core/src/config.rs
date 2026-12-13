@@ -121,6 +121,23 @@ pub fn default_playlists_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("playlists.json"))
 }
 
+pub fn default_session_path() -> PathBuf {
+    BaseDirs::new()
+        .map(|b| b.config_dir().join("zusic").join("session.json"))
+        .unwrap_or_else(|| PathBuf::from("session.json"))
+}
+
+pub fn default_preview_cache_dir() -> PathBuf {
+    BaseDirs::new()
+        .map(|b| {
+            b.data_local_dir()
+                .join("zusic")
+                .join("cache")
+                .join("preview")
+        })
+        .unwrap_or_else(|| PathBuf::from("cache").join("preview"))
+}
+
 pub fn default_log_dir() -> PathBuf {
     BaseDirs::new()
         .map(|b| b.data_local_dir().join("zusic").join("Logs"))
@@ -205,6 +222,14 @@ pub fn default_source_search_timeout_s() -> f64 {
     15.0
 }
 
+pub fn default_true() -> bool {
+    true
+}
+
+pub fn default_preview_cache_max_mb() -> u64 {
+    512
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -238,6 +263,18 @@ pub struct AppConfig {
     pub accent_color: crate::models::AccentColor,
     #[serde(default)]
     pub search_history: Vec<String>,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub enable_global_hotkeys: bool,
+    #[serde(default = "default_true")]
+    pub enable_smtc: bool,
+    #[serde(default = "default_preview_cache_max_mb")]
+    pub preview_cache_max_mb: u64,
+    #[serde(default = "default_true")]
+    pub auto_switch_source_on_fail: bool,
+    #[serde(default = "default_true")]
+    pub auto_skip_on_play_error: bool,
     pub auto_check_env_on_startup: bool,
     pub auto_install_missing_deps: bool,
     pub proxy: ProxyConfig,
@@ -273,6 +310,12 @@ impl Default for AppConfig {
             theme_mode: crate::models::ThemeMode::Light,
             accent_color: crate::models::AccentColor::Ocean,
             search_history: Vec::new(),
+            close_to_tray: true,
+            enable_global_hotkeys: true,
+            enable_smtc: true,
+            preview_cache_max_mb: default_preview_cache_max_mb(),
+            auto_switch_source_on_fail: true,
+            auto_skip_on_play_error: true,
             auto_check_env_on_startup: true,
             auto_install_missing_deps: true,
             proxy: ProxyConfig::default(),
@@ -302,6 +345,7 @@ impl AppConfig {
             self.source_search_timeout_s = default_source_search_timeout_s();
         }
         self.source_search_timeout_s = self.source_search_timeout_s.clamp(2.0, 120.0);
+        self.preview_cache_max_mb = self.preview_cache_max_mb.min(16_384);
         self
     }
 

@@ -8,10 +8,12 @@ pub mod logging;
 pub mod lrc;
 pub mod models;
 pub mod playlists;
+pub mod session;
 
 pub use config::{
     default_config_path, default_enabled_sources, default_history_path, default_log_dir,
-    default_playlists_path, default_preview_quality, default_source_search_timeout_s,
+    default_playlists_path, default_preview_cache_dir, default_preview_cache_max_mb,
+    default_preview_quality, default_session_path, default_source_search_timeout_s,
     default_tools_dir, default_work_dir, merge_request_overrides, parse_cookies_str_to_map,
     AppConfig, CookieInput, ProxyConfig, RequestOverrides, RequestPhase, ResolvedRequestOptions,
     SourceOverrideConfig,
@@ -36,6 +38,7 @@ pub use playlists::{
     LocalPlaylist, LocalPlaylistStore, LocalTrackEntry, FAVORITES_PLAYLIST_ID,
     FAVORITES_PLAYLIST_NAME, MAX_LOCAL_PLAYLISTS, MAX_TRACKS_PER_PLAYLIST,
 };
+pub use session::{DesktopLyricsSession, PlaybackSession, MAX_SESSION_QUEUE_TRACKS};
 
 pub fn crate_name() -> &'static str {
     "zusic-core"

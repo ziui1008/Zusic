@@ -5,9 +5,12 @@
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
 use zusic_app::ZusicAppService;
 use zusic_core::{
-    active_lrc_index, format_duration_ms, parse_lrc, song_history_key, LrcLine, PlaybackSnapshot,
-    PlaybackStatus, SongInfo,
+    active_lrc_index, format_duration_ms, now_epoch_seconds, parse_lrc, song_history_key,
+    LocalTrackEntry, LrcLine, PlaybackSession, PlaybackSnapshot, PlaybackStatus, SongInfo,
+    MAX_SESSION_QUEUE_TRACKS,
 };
+
+use crate::desktop_lyrics::DesktopLyricsState;
 
 use crate::icons::{circle_play_button, icon_button, icon_button_colored, paint_icon, Icon};
 use crate::motion::{
@@ -51,6 +54,22 @@ impl PlayMode {
             Self::Shuffle => Icon::Shuffle,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ListLoop => "list_loop",
+            Self::SingleLoop => "single_loop",
+            Self::Shuffle => "shuffle",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "single_loop" | "single" => Self::SingleLoop,
+            "shuffle" | "random" => Self::Shuffle,
+            _ => Self::ListLoop,
+        }
+    }
 }
 
 /// High-level actions emitted by the player bar or immersive view back to `GuiApp`.
@@ -89,7 +108,10 @@ pub struct PlayerBar {
     previous_status: PlaybackStatus,
     user_stopped: bool,
     pending_auto_advance: bool,
-    shuffle_counter: u64,
+    pub pending_resume_position_ms: Option<u64>,
+    pub consecutive_play_errors: u32,
+    pending_error_skip: bool,
+    pub shuffle_counter: u64,
 }
 
 impl Default for PlayerBar {
@@ -116,6 +138,9 @@ impl Default for PlayerBar {
             previous_status: PlaybackStatus::Idle,
             user_stopped: false,
             pending_auto_advance: false,
+            pending_resume_position_ms: None,
+            consecutive_play_errors: 0,
+            pending_error_skip: false,
             shuffle_counter: 0,
         }
     }
@@ -124,6 +149,113 @@ impl Default for PlayerBar {
 impl PlayerBar {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Restore queue, play mode, audio volume/mute, and last displayed track position from
+    /// sanitized `session.json` without auto-starting audio playback on launch.
+    pub fn restore_from_session(&mut self, session: &PlaybackSession, service: &ZusicAppService) {
+        let norm = session.clone().normalized();
+        self.play_mode = PlayMode::from_str_lossy(&norm.play_mode);
+        self.lyrics_offset_ms = norm.lyrics_offset_ms;
+        self.lyrics_font_size = norm.lyrics_font_size;
+        self.queue = norm
+            .queue
+            .iter()
+            .map(LocalTrackEntry::to_song_info)
+            .collect();
+        self.queue_index = norm.queue_index;
+
+        let mut snap = service.playback_snapshot();
+        if (snap.volume - norm.volume).abs() > 0.005 {
+            snap = service.preview_set_volume(norm.volume);
+        }
+        if norm.muted != snap.muted {
+            snap = service.preview_toggle_mute();
+        }
+
+        if let Some(song) = self
+            .queue_index
+            .and_then(|idx| self.queue.get(idx))
+            .cloned()
+        {
+            let dur_ms = song.duration_s.filter(|&d| d > 0).map(|d| d * 1000);
+            let pos_ms = match dur_ms {
+                Some(d) if d > 0 => norm.position_ms.min(d.saturating_sub(500)),
+                _ => norm.position_ms,
+            };
+            snap.status = PlaybackStatus::Idle;
+            snap.song = Some(song);
+            snap.position_ms = pos_ms;
+            snap.duration_ms = dur_ms;
+            snap.can_seek = false;
+            snap.ended_naturally = false;
+            self.pending_resume_position_ms = (pos_ms >= 2_000).then_some(pos_ms);
+        } else {
+            self.pending_resume_position_ms = None;
+        }
+        self.snapshot = snap;
+        self.previous_status = self.snapshot.status;
+    }
+
+    /// Export sanitized playback session state (zero signed URLs, cookies, or `raw_data`).
+    pub fn export_session(&self, desktop_lyrics: &DesktopLyricsState) -> PlaybackSession {
+        let now = now_epoch_seconds();
+        let queue: Vec<LocalTrackEntry> = self
+            .queue
+            .iter()
+            .take(MAX_SESSION_QUEUE_TRACKS)
+            .map(|s| LocalTrackEntry::from_song(s, now))
+            .collect();
+        let queue_index = self.queue_index.filter(|&i| i < queue.len());
+        let position_ms = match self.snapshot.status {
+            PlaybackStatus::Playing | PlaybackStatus::Paused => self.snapshot.position_ms,
+            _ => self
+                .pending_resume_position_ms
+                .unwrap_or(self.snapshot.position_ms),
+        };
+        PlaybackSession {
+            queue,
+            queue_index,
+            position_ms,
+            volume: self.snapshot.volume,
+            muted: self.snapshot.muted,
+            play_mode: self.play_mode.as_str().to_string(),
+            lyrics_offset_ms: self.lyrics_offset_ms,
+            lyrics_font_size: self.lyrics_font_size,
+            desktop_lyrics: desktop_lyrics.to_session(),
+        }
+        .normalized()
+    }
+
+    /// Consume the saved resume timestamp if `song` matches the restored track; clear otherwise.
+    pub fn take_pending_resume_position_ms(&mut self, song: &SongInfo) -> Option<u64> {
+        let pos = self.pending_resume_position_ms.take()?;
+        if self.is_same_song(song) && pos >= 2_000 {
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
+    pub fn reset_consecutive_play_errors(&mut self) {
+        self.consecutive_play_errors = 0;
+        self.pending_error_skip = false;
+    }
+
+    /// Consume a pending playback-error auto-skip signal with a consecutive-failure circuit breaker.
+    /// Returns `None` if no new error occurred, `Some(true)` to auto-skip to next track,
+    /// or `Some(false)` when the consecutive failure limit was reached (circuit tripped).
+    pub fn take_pending_error_skip(&mut self, max_consecutive: u32) -> Option<bool> {
+        if !self.pending_error_skip {
+            return None;
+        }
+        self.pending_error_skip = false;
+        let cap = max_consecutive.max(1);
+        if self.queue.len() > 1 && self.consecutive_play_errors <= cap {
+            Some(true)
+        } else {
+            Some(false)
+        }
     }
 
     /// Update the active playback queue and record the current playing index.
@@ -283,10 +415,22 @@ impl PlayerBar {
         if natural_finish {
             self.pending_auto_advance = true;
         }
-        if snapshot.status == PlaybackStatus::Playing || snapshot.status == PlaybackStatus::Loading
-        {
+        let became_error = snapshot.status == PlaybackStatus::Error
+            && self.previous_status != PlaybackStatus::Error
+            && !self.user_stopped;
+        if became_error {
+            self.consecutive_play_errors = self.consecutive_play_errors.saturating_add(1);
+            self.pending_error_skip = true;
+        }
+        if snapshot.status == PlaybackStatus::Playing {
+            self.consecutive_play_errors = 0;
+            self.pending_error_skip = false;
             self.user_stopped = false;
             self.pending_auto_advance = false;
+        } else if snapshot.status == PlaybackStatus::Loading {
+            self.user_stopped = false;
+            self.pending_auto_advance = false;
+            self.pending_error_skip = false;
         }
         self.previous_status = snapshot.status;
         self.snapshot = snapshot;

@@ -5,6 +5,15 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- **Windows System Tray & Background Playback Loop (`zusic-gui`)**: Added native Win32 system tray integration (`Shell_NotifyIconW`, dynamic Simplified Chinese context menu, `TaskbarCreated` Explorer-restart recovery, and `close_to_tray` close-interception) on a dedicated 0%-idle-CPU `GetMessageW` thread (`desktop_shell.rs`). Minimizing to tray keeps playback, natural EOF auto-advance, and error auto-skip running seamlessly in the background and restores the main window immediately on click or media raise.
+- **Windows SMTC & Global Media Hotkeys (`zusic-gui`)**: Integrated `souvlaki` v0.8 for Windows System Media Transport Controls (lock screen / volume flyout artwork, title/artist/album, progress sync, hardware & Bluetooth headphone media keys) alongside Win32 `RegisterHotKey` global shortcuts (`Ctrl+Alt+Space`, `Ctrl+Alt+Left/Right`, `Ctrl+Alt+L`, `Ctrl+Alt+S`) with live Settings toggles.
+- **Sanitized Playback Session Persistence & Resume (`zusic-core`, `zusic-app`, `zusic-gui`)**: Added atomic `%APPDATA%\zusic\session.json` persistence (`session.rs`) saving up to 500 sanitized queue entries (zero signed URLs, `raw_data`, or cookies), current index, playback position, volume/mute, play mode, lyrics offset/font size, and Desktop Floating Lyrics geometry/lock state; restores silently to `Idle` on startup and resumes from the saved position via `AudioPlayer::play_bytes_from` / `play_file_from` on Play/Space.
+- **Bounded LRU Preview Audio Disk Cache (`zusic-app`, `zusic-gui`)**: Added SHA-256 keyed `%LOCALAPPDATA%\zusic\cache\preview` LRU cache (`preview_cache.rs`, default `512 MB`, configurable `0..=4096 MB` with live usage stats & one-click clear in Settings) for zero-HTTP, zero-RAM streaming replay with cached cleaned LRC lyrics.
+- **Silent Cross-Source Fallback & Auto-Skip Circuit Breaker (`zusic-app`, `zusic-gui`)**: Added `fallback_match.rs` ranking and concurrent `metadata_only` cross-source fallback (`3.5s` timeout, Top 2 candidates) when preview playback fails on the primary source (with non-blocking status notice), plus consecutive-failure auto-skip with automatic circuit breaking.
+
 ## [0.6.2] - 2026-12-13
 
 ### Performance

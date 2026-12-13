@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{vec2, CornerRadius, RichText, Sense, Stroke};
-use zusic_app::ZusicAppService;
+use zusic_app::{PreviewCacheStats, ZusicAppService};
 use zusic_core::{
     AccentColor, AppConfig, CookieInput, ProxyConfig, QualityPreference, SourceOverrideConfig,
     ThemeMode,
@@ -134,6 +134,15 @@ pub struct SettingsTab {
     pub random_update_ua: bool,
     pub maintain_session: bool,
 
+    // Desktop resident player, media controls & preview cache (v0.7.0)
+    pub close_to_tray: bool,
+    pub enable_global_hotkeys: bool,
+    pub enable_smtc: bool,
+    pub preview_cache_max_mb: u64,
+    pub auto_switch_source_on_fail: bool,
+    pub auto_skip_on_play_error: bool,
+    pub preview_cache_stats: PreviewCacheStats,
+
     // Request Overrides editor
     pub ov_enabled: bool,
     pub ov_search_size: String,
@@ -182,6 +191,13 @@ impl SettingsTab {
             verify_tls: true,
             random_update_ua: false,
             maintain_session: false,
+            close_to_tray: true,
+            enable_global_hotkeys: true,
+            enable_smtc: true,
+            preview_cache_max_mb: 512,
+            auto_switch_source_on_fail: true,
+            auto_skip_on_play_error: true,
+            preview_cache_stats: service.preview_cache_stats(),
             ov_enabled: true,
             ov_search_size: String::new(),
             ov_threads: String::new(),
@@ -241,6 +257,10 @@ impl SettingsTab {
         self.available_sources = service.available_source_ids();
     }
 
+    pub fn refresh_preview_cache_stats(&mut self, service: &ZusicAppService) {
+        self.preview_cache_stats = service.preview_cache_stats();
+    }
+
     pub fn load_from_config(&mut self, cfg: &AppConfig) {
         self.working_config = cfg.clone();
         self.work_dir = cfg.work_dir.clone();
@@ -268,6 +288,13 @@ impl SettingsTab {
         self.verify_tls = cfg.verify_tls;
         self.random_update_ua = cfg.random_update_ua;
         self.maintain_session = cfg.maintain_session;
+
+        self.close_to_tray = cfg.close_to_tray;
+        self.enable_global_hotkeys = cfg.enable_global_hotkeys;
+        self.enable_smtc = cfg.enable_smtc;
+        self.preview_cache_max_mb = cfg.preview_cache_max_mb.min(16_384);
+        self.auto_switch_source_on_fail = cfg.auto_switch_source_on_fail;
+        self.auto_skip_on_play_error = cfg.auto_skip_on_play_error;
 
         let target = self.current_override_key.clone();
         if target != GLOBAL_OVERRIDE_KEY && !self.available_sources.contains(&target) {
@@ -554,6 +581,12 @@ impl SettingsTab {
         new_cfg.verify_tls = self.verify_tls;
         new_cfg.random_update_ua = self.random_update_ua;
         new_cfg.maintain_session = self.maintain_session;
+        new_cfg.close_to_tray = self.close_to_tray;
+        new_cfg.enable_global_hotkeys = self.enable_global_hotkeys;
+        new_cfg.enable_smtc = self.enable_smtc;
+        new_cfg.preview_cache_max_mb = self.preview_cache_max_mb.min(16_384);
+        new_cfg.auto_switch_source_on_fail = self.auto_switch_source_on_fail;
+        new_cfg.auto_skip_on_play_error = self.auto_skip_on_play_error;
 
         // Sync enabled_sources with SourceOverrideConfig.enabled flags
         let mut enabled_list = new_cfg.enabled_sources.clone();
@@ -869,6 +902,103 @@ impl SettingsTab {
                         });
                         if ui.button("立即检测环境 / 安装 FFmpeg...").clicked() {
                             action = SettingsTabAction::OpenEnvDialog;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Desktop Resident Player, Media Controls & Preview Cache (v0.7.0)
+                section_card_frame().show(ui, |ui| {
+                    let t = active_theme();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("桌面常驻、媒体联动与试听缓存")
+                                .size(14.5)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("系统托盘 · Windows 媒体控制 (SMTC) · 全局快捷键 · 自动换源")
+                                .size(12.0)
+                                .color(t.text_muted),
+                        );
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        ui.checkbox(
+                            &mut self.close_to_tray,
+                            "关闭主窗口时最小化到系统托盘（后台继续播放）",
+                        );
+                        ui.checkbox(
+                            &mut self.enable_smtc,
+                            "启用系统媒体控制 (SMTC / 锁屏封面 / 耳机媒体键)",
+                        );
+                        ui.checkbox(&mut self.enable_global_hotkeys, "启用全局快捷键");
+                    });
+                    ui.label(
+                        RichText::new(
+                            "全局快捷键：Ctrl+Alt+Space 播放/暂停 · Ctrl+Alt+←/→ 上下首 · Ctrl+Alt+L 桌面歌词 · Ctrl+Alt+S 收藏当前曲目",
+                        )
+                        .size(11.5)
+                        .color(t.text_muted),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        ui.checkbox(
+                            &mut self.auto_switch_source_on_fail,
+                            "试听失败时自动静默切换其他可用音源",
+                        );
+                        ui.checkbox(
+                            &mut self.auto_skip_on_play_error,
+                            "单曲播放失败时自动跳过至下一首（连续失败自动熔断）",
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label("本地试听缓存上限：");
+                        ui.add(
+                            egui::DragValue::new(&mut self.preview_cache_max_mb)
+                                .range(0..=4096)
+                                .speed(16.0)
+                                .suffix(" MB"),
+                        )
+                        .on_hover_text("设置为 0 可禁用本地试听缓存；默认 512 MB（LRU 自动淘汰）");
+
+                        let used_mb = self.preview_cache_stats.total_bytes as f64 / (1024.0 * 1024.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "当前已用：{used_mb:.1} MB（{} 首）",
+                                self.preview_cache_stats.entry_count
+                            ))
+                            .size(12.0)
+                            .color(t.text_secondary),
+                        );
+
+                        if ui.button("刷新占用").clicked() {
+                            self.refresh_preview_cache_stats(service);
+                        }
+                        if ui.button("清空试听缓存").clicked() {
+                            match service.clear_preview_cache() {
+                                Ok(removed_bytes) => {
+                                    self.refresh_preview_cache_stats(service);
+                                    let freed_mb = removed_bytes as f64 / (1024.0 * 1024.0);
+                                    self.validation_message =
+                                        format!("已清空本地试听缓存（释放 {freed_mb:.1} MB）。");
+                                    self.validation_kind = ValidationKind::Success;
+                                }
+                                Err(err) => {
+                                    self.validation_message = format!("清空试听缓存失败：{err}");
+                                    self.validation_kind = ValidationKind::Error;
+                                }
+                            }
                         }
                     });
                 });

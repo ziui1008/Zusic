@@ -1,17 +1,22 @@
 //! Headless-testable `GuiApp` state machine and `eframe::App` implementation.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke};
 use zusic_app::{SourceMetadata, ZusicAppService, MAINSTREAM_FIVE_IDS};
 use zusic_core::{
     default_enabled_sources, song_history_key, AccentColor, AppConfig, AppError, AppEvent,
-    DownloadTask, EnvironmentReport, LocalPlaylist, PlaybackStatus, QualityPreference,
-    SearchRequest, SongInfo, ThemeMode,
+    DownloadTask, EnvironmentReport, LocalPlaylist, PlaybackSnapshot, PlaybackStatus,
+    QualityPreference, SearchRequest, SongInfo, ThemeMode,
 };
 
 use crate::desktop_lyrics::{DesktopLyricsAction, DesktopLyricsState};
+use crate::desktop_shell::{
+    CommandInterceptor, DesktopCommand, DesktopShellBridge, DesktopShellConfig, DesktopShellStatus,
+};
 pub use crate::dialogs::StartupPrepState;
 use crate::dialogs::{
     CookieHelpDialog, EnvCheckDialog, EnvCheckDialogAction, EnvInstallViewState,
@@ -21,7 +26,7 @@ use crate::downloads_tab::DownloadsTab;
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::local_playlists_tab::{LocalPlaylistTab, LocalPlaylistTabAction};
 use crate::motion::{ease_out_cubic, UiMotionState};
-use crate::player_bar::{PlayerBar, PlayerBarAction};
+use crate::player_bar::{PlayMode, PlayerBar, PlayerBarAction};
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
 use crate::settings_tab::{SettingsTab, SettingsTabAction};
@@ -71,11 +76,110 @@ pub struct PendingDownloadRequest {
     opened_this_frame: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct TrayBgState {
+    queue: Vec<SongInfo>,
+    queue_index: Option<usize>,
+    play_mode: PlayMode,
+    shuffle_counter: u64,
+    auto_skip_on_play_error: bool,
+    consecutive_play_errors: u32,
+    dirty_for_ui: bool,
+    desktop_lyrics_open: bool,
+    desktop_lyrics_locked: bool,
+}
+
+impl TrayBgState {
+    fn next_song(&mut self, manual: bool) -> Option<SongInfo> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let len = self.queue.len();
+        let cur = self.queue_index.unwrap_or(0).min(len - 1);
+        let next_idx = match self.play_mode {
+            PlayMode::SingleLoop if !manual => cur,
+            PlayMode::Shuffle if len > 1 => {
+                self.shuffle_counter = self
+                    .shuffle_counter
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mut candidate = (self.shuffle_counter as usize) % len;
+                if candidate == cur {
+                    candidate = (cur + 1) % len;
+                }
+                candidate
+            }
+            _ => (cur + 1) % len,
+        };
+        self.queue_index = Some(next_idx);
+        self.dirty_for_ui = true;
+        self.queue.get(next_idx).cloned()
+    }
+
+    fn prev_song(&mut self) -> Option<SongInfo> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let len = self.queue.len();
+        let cur = self.queue_index.unwrap_or(0).min(len - 1);
+        let prev_idx = if cur == 0 { len - 1 } else { cur - 1 };
+        self.queue_index = Some(prev_idx);
+        self.dirty_for_ui = true;
+        self.queue.get(prev_idx).cloned()
+    }
+}
+
+fn build_shell_status_from_snapshot(
+    snap: &PlaybackSnapshot,
+    desktop_lyrics_open: bool,
+    desktop_lyrics_locked: bool,
+) -> DesktopShellStatus {
+    let (title, artist, album, cover_url, fallback_dur_ms) = match snap.song.as_ref() {
+        Some(song) => (
+            song.song_name.clone().unwrap_or_default(),
+            song.singers.clone().unwrap_or_default(),
+            song.album.clone().unwrap_or_default(),
+            song.cover_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(str::to_string),
+            song.duration_s.filter(|&d| d > 0).map(|d| d * 1000),
+        ),
+        None => (String::new(), String::new(), String::new(), None, None),
+    };
+    let duration_ms = snap.duration_ms.or(fallback_dur_ms);
+    let rounded_pos_ms = (snap.position_ms / 1000) * 1000;
+    DesktopShellStatus {
+        title,
+        artist,
+        album,
+        cover_url,
+        duration_ms,
+        position_ms: rounded_pos_ms,
+        is_playing: snap.status == PlaybackStatus::Playing,
+        is_paused: snap.status == PlaybackStatus::Paused,
+        desktop_lyrics_open,
+        desktop_lyrics_locked,
+    }
+}
+
 pub struct GuiApp {
     pub service: Arc<ZusicAppService>,
     pub withdraw_mode: bool,
     withdraw_frames_rendered: u8,
     pub shutdown_called: bool,
+
+    // Native Windows desktop shell integration (Tray + SMTC + Global Hotkeys)
+    desktop_shell: DesktopShellBridge,
+    pub hidden_to_tray: Arc<AtomicBool>,
+    pub force_quit_requested: bool,
+    tray_bg_state: Arc<Mutex<TrayBgState>>,
+    last_shell_status: Option<DesktopShellStatus>,
+    last_shell_config: Option<DesktopShellConfig>,
+    last_fallback_notice_key: Option<String>,
+    last_session_save_at: Option<Instant>,
+    last_saved_session_pos_s: u64,
 
     // Top bar & theme state
     pub keyword: String,
@@ -161,6 +265,15 @@ impl GuiApp {
             withdraw_mode,
             withdraw_frames_rendered: 0,
             shutdown_called: false,
+            desktop_shell: DesktopShellBridge::disabled(),
+            hidden_to_tray: Arc::new(AtomicBool::new(false)),
+            force_quit_requested: false,
+            tray_bg_state: Arc::new(Mutex::new(TrayBgState::default())),
+            last_shell_status: None,
+            last_shell_config: None,
+            last_fallback_notice_key: None,
+            last_session_save_at: None,
+            last_saved_session_pos_s: 0,
             keyword: String::new(),
             quality_preference: cfg.quality_preference,
             theme_mode: cfg.theme_mode,
@@ -209,6 +322,15 @@ impl GuiApp {
         app.load_initial_logs();
         app.refresh_download_history_cache();
         app.refresh_local_playlists_cache();
+        let saved_session = app.service.load_session();
+        app.player_bar
+            .restore_from_session(&saved_session, &app.service);
+        app.desktop_lyrics = DesktopLyricsState::from_session(&saved_session.desktop_lyrics);
+        if withdraw_mode {
+            app.desktop_lyrics.open = false;
+            app.desktop_lyrics.locked = false;
+        }
+        app.push_state_to_tray_bg();
         set_active_theme_mode(app.theme_mode);
         set_active_accent_color(app.accent_color);
         app
@@ -288,6 +410,451 @@ impl GuiApp {
             .set_wakeup_callback(Some(Arc::new(move || {
                 ctx_clone.request_repaint();
             })));
+    }
+
+    /// Start the unified Windows desktop shell integration (Tray + SMTC + Global Hotkeys)
+    /// and register the hidden-to-tray background playback listener.
+    pub fn attach_desktop_shell(&mut self, ctx: &egui::Context) {
+        if self.withdraw_mode || self.desktop_shell.is_active() {
+            return;
+        }
+        let cfg = self.service.config();
+        let shell_cfg = DesktopShellConfig {
+            enable_tray: true,
+            enable_hotkeys: cfg.enable_global_hotkeys,
+            enable_smtc: cfg.enable_smtc,
+        };
+        self.push_state_to_tray_bg();
+
+        let hidden_flag = Arc::clone(&self.hidden_to_tray);
+        let bg_state = Arc::clone(&self.tray_bg_state);
+        let svc_ic = Arc::clone(&self.service);
+        let interceptor: CommandInterceptor = Arc::new(move |cmd: DesktopCommand| {
+            if !hidden_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            match cmd {
+                DesktopCommand::TogglePlayPause => {
+                    let cur = svc_ic.playback_snapshot();
+                    match cur.status {
+                        PlaybackStatus::Playing | PlaybackStatus::Paused => {
+                            let _ = svc_ic.preview_toggle_pause();
+                        }
+                        PlaybackStatus::Idle | PlaybackStatus::Error => {
+                            let song = {
+                                let g = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                                g.queue_index
+                                    .and_then(|idx| g.queue.get(idx))
+                                    .cloned()
+                                    .or_else(|| cur.song.clone())
+                            };
+                            if let Some(s) = song {
+                                let _ = svc_ic.start_preview_play(s);
+                            }
+                        }
+                        PlaybackStatus::Loading => {}
+                    }
+                    true
+                }
+                DesktopCommand::Play => {
+                    let cur = svc_ic.playback_snapshot();
+                    match cur.status {
+                        PlaybackStatus::Paused => {
+                            let _ = svc_ic.preview_resume();
+                        }
+                        PlaybackStatus::Idle | PlaybackStatus::Error => {
+                            let song = {
+                                let g = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                                g.queue_index
+                                    .and_then(|idx| g.queue.get(idx))
+                                    .cloned()
+                                    .or_else(|| cur.song.clone())
+                            };
+                            if let Some(s) = song {
+                                let _ = svc_ic.start_preview_play(s);
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                }
+                DesktopCommand::Pause => {
+                    let _ = svc_ic.preview_pause();
+                    true
+                }
+                DesktopCommand::Stop => {
+                    let _ = svc_ic.preview_stop();
+                    true
+                }
+                DesktopCommand::Prev => {
+                    let song = {
+                        let mut g = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.consecutive_play_errors = 0;
+                        g.prev_song()
+                    };
+                    if let Some(s) = song {
+                        let _ = svc_ic.start_preview_play(s);
+                    }
+                    true
+                }
+                DesktopCommand::Next => {
+                    let song = {
+                        let mut g = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.consecutive_play_errors = 0;
+                        g.next_song(true)
+                    };
+                    if let Some(s) = song {
+                        let _ = svc_ic.start_preview_play(s);
+                    }
+                    true
+                }
+                DesktopCommand::SeekToMs(ms) => {
+                    let _ = svc_ic.preview_seek(ms);
+                    true
+                }
+                DesktopCommand::ToggleFavorite => {
+                    if let Some(song) = svc_ic.playback_snapshot().song {
+                        let _ = svc_ic.toggle_favorite(&song);
+                        let mut g = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.dirty_for_ui = true;
+                    }
+                    true
+                }
+                DesktopCommand::ShowMainWindow
+                | DesktopCommand::ToggleDesktopLyrics
+                | DesktopCommand::ToggleDesktopLyricsLock
+                | DesktopCommand::QuitApp => false,
+            }
+        });
+
+        self.desktop_shell =
+            DesktopShellBridge::start(ctx.clone(), shell_cfg, None, Some(interceptor));
+        self.last_shell_config = Some(shell_cfg);
+
+        // Register background EventBus listener so natural track EOF & auto-skip work reliably
+        // even while the main window is hidden to the system tray (when `egui` pauses WM_PAINT).
+        let status_updater = self.desktop_shell.status_updater();
+        let hidden_ev = Arc::clone(&self.hidden_to_tray);
+        let bg_ev = Arc::clone(&self.tray_bg_state);
+        let svc_ev = Arc::clone(&self.service);
+        self.service
+            .event_bus()
+            .add_listener(Arc::new(move |event: &AppEvent| {
+                let AppEvent::PlaybackStateChanged { snapshot, .. } = event else {
+                    return;
+                };
+                if !hidden_ev.load(Ordering::Acquire) {
+                    return;
+                }
+                let (lrc_open, lrc_locked) = {
+                    let g = bg_ev.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.desktop_lyrics_open, g.desktop_lyrics_locked)
+                };
+                if let Some(ref updater) = status_updater {
+                    updater(build_shell_status_from_snapshot(
+                        snapshot, lrc_open, lrc_locked,
+                    ));
+                }
+
+                if snapshot.status == PlaybackStatus::Playing {
+                    let mut g = bg_ev.lock().unwrap_or_else(|e| e.into_inner());
+                    g.consecutive_play_errors = 0;
+                    return;
+                }
+
+                if snapshot.ended_naturally
+                    && snapshot.status == PlaybackStatus::Idle
+                    && snapshot.song.is_some()
+                {
+                    let next = {
+                        let mut g = bg_ev.lock().unwrap_or_else(|e| e.into_inner());
+                        g.next_song(false)
+                    };
+                    if let Some(song) = next {
+                        let _ = svc_ev.start_preview_play(song);
+                    }
+                    return;
+                }
+
+                if snapshot.status == PlaybackStatus::Error {
+                    let next = {
+                        let mut g = bg_ev.lock().unwrap_or_else(|e| e.into_inner());
+                        if !g.auto_skip_on_play_error || g.queue.len() <= 1 {
+                            None
+                        } else {
+                            g.consecutive_play_errors = g.consecutive_play_errors.saturating_add(1);
+                            let cap = (g.queue.len().min(3)) as u32;
+                            if g.consecutive_play_errors <= cap {
+                                g.next_song(true)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(song) = next {
+                        let _ = svc_ev.start_preview_play(song);
+                    }
+                }
+            }));
+
+        self.sync_desktop_shell_status();
+    }
+
+    fn push_state_to_tray_bg(&self) {
+        let mut g = self.tray_bg_state.lock().unwrap_or_else(|e| e.into_inner());
+        g.queue = self.player_bar.queue.clone();
+        g.queue_index = self.player_bar.queue_index;
+        g.play_mode = self.player_bar.play_mode;
+        g.shuffle_counter = self.player_bar.shuffle_counter;
+        g.auto_skip_on_play_error = self.service.config().auto_skip_on_play_error;
+        g.consecutive_play_errors = self.player_bar.consecutive_play_errors;
+        g.desktop_lyrics_open = self.desktop_lyrics.open;
+        g.desktop_lyrics_locked = self.desktop_lyrics.locked;
+    }
+
+    fn reconcile_tray_bg_state(&mut self) {
+        let updated = {
+            let mut g = self.tray_bg_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.dirty_for_ui {
+                None
+            } else {
+                g.dirty_for_ui = false;
+                Some((g.queue_index, g.shuffle_counter, g.consecutive_play_errors))
+            }
+        };
+        if let Some((idx, counter, errs)) = updated {
+            self.player_bar.queue_index = idx;
+            self.player_bar.shuffle_counter = counter;
+            self.player_bar.consecutive_play_errors = errs;
+            self.player_bar
+                .sync_snapshot(self.service.playback_snapshot());
+            self.refresh_local_playlists_cache();
+        }
+    }
+
+    pub fn save_playback_session(&mut self) {
+        if self.withdraw_mode {
+            return;
+        }
+        let session = self.player_bar.export_session(&self.desktop_lyrics);
+        if let Err(err) = self.service.save_session(&session) {
+            tracing::debug!("Failed to persist playback session: {}", err);
+        } else {
+            self.last_session_save_at = Some(Instant::now());
+            self.last_saved_session_pos_s = session.position_ms / 1000;
+        }
+    }
+
+    fn sync_desktop_shell_status(&mut self) {
+        if !self.desktop_shell.is_active() {
+            return;
+        }
+        let status = build_shell_status_from_snapshot(
+            &self.player_bar.snapshot,
+            self.desktop_lyrics.open,
+            self.desktop_lyrics.locked,
+        );
+        if self.last_shell_status.as_ref() != Some(&status) {
+            self.desktop_shell.sync_status(status.clone());
+            self.last_shell_status = Some(status);
+        }
+    }
+
+    fn sync_desktop_shell_config(&mut self, cfg: &AppConfig) {
+        if !self.desktop_shell.is_active() {
+            return;
+        }
+        let shell_cfg = DesktopShellConfig {
+            enable_tray: true,
+            enable_hotkeys: cfg.enable_global_hotkeys,
+            enable_smtc: cfg.enable_smtc,
+        };
+        if self.last_shell_config != Some(shell_cfg) {
+            self.desktop_shell.update_config(shell_cfg);
+            self.last_shell_config = Some(shell_cfg);
+        }
+    }
+
+    fn maybe_notify_cross_source_fallback(&mut self) {
+        let Some(ref song) = self.player_bar.snapshot.song else {
+            return;
+        };
+        if self.player_bar.snapshot.status != PlaybackStatus::Playing {
+            return;
+        }
+        let Some(to_src) = song
+            .raw_data
+            .get("zusic_fallback_to")
+            .and_then(|v| v.as_str())
+        else {
+            return;
+        };
+        let from_src = song
+            .raw_data
+            .get("zusic_fallback_from")
+            .and_then(|v| v.as_str())
+            .unwrap_or("原音源");
+        let notice_key = format!(
+            "{}|{}|{}|{}",
+            song.source.as_deref().unwrap_or(""),
+            song.identifier.as_deref().unwrap_or(""),
+            from_src,
+            to_src
+        );
+        if self.last_fallback_notice_key.as_deref() == Some(notice_key.as_str()) {
+            return;
+        }
+        self.last_fallback_notice_key = Some(notice_key);
+        let from_zh = source_display_name_zh(from_src, from_src);
+        let to_zh = source_display_name_zh(to_src, to_src);
+        self.status_text = format!("原音源（{from_zh}）暂不可播，已自动切换至「{to_zh}」继续播放");
+    }
+
+    /// Handle OS window close request: minimize to tray when `close_to_tray` is active
+    /// unless an explicit quit was requested (e.g. tray menu "退出 Zusic").
+    /// Returns `true` if close was intercepted and hidden to tray.
+    pub fn handle_close_requested(&mut self, ctx: &egui::Context) -> bool {
+        if self.withdraw_mode || self.force_quit_requested || !self.service.config().close_to_tray {
+            return false;
+        }
+        self.save_playback_session();
+        self.push_state_to_tray_bg();
+        self.hidden_to_tray.store(true, Ordering::Release);
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.status_text = "已最小化到系统托盘，音乐将在后台继续播放。".to_string();
+        true
+    }
+
+    pub fn request_force_quit(&mut self, ctx: &egui::Context) {
+        self.force_quit_requested = true;
+        self.hidden_to_tray.store(false, Ordering::Release);
+        self.save_playback_session();
+        self.desktop_shell.restore_main_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub fn handle_desktop_command(&mut self, cmd: DesktopCommand, ctx: &egui::Context) {
+        match cmd {
+            DesktopCommand::ShowMainWindow => {
+                self.hidden_to_tray.store(false, Ordering::Release);
+                self.reconcile_tray_bg_state();
+                self.desktop_shell.restore_main_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            DesktopCommand::TogglePlayPause => {
+                self.toggle_preview_pause();
+            }
+            DesktopCommand::Play => match self.player_bar.snapshot.status {
+                PlaybackStatus::Paused => {
+                    let snap = self.service.preview_resume();
+                    self.player_bar.sync_snapshot(snap);
+                }
+                PlaybackStatus::Idle | PlaybackStatus::Error => {
+                    if let Some(song) = self.player_bar.snapshot.song.clone().or_else(|| {
+                        self.player_bar
+                            .queue_index
+                            .and_then(|i| self.player_bar.queue.get(i))
+                            .cloned()
+                    }) {
+                        self.start_preview_song(song);
+                    }
+                }
+                _ => {}
+            },
+            DesktopCommand::Pause => {
+                let snap = self.service.preview_pause();
+                self.player_bar.sync_snapshot(snap);
+            }
+            DesktopCommand::Stop => {
+                self.stop_preview();
+            }
+            DesktopCommand::Prev => {
+                self.player_bar.reset_consecutive_play_errors();
+                if let Some(prev) = self.player_bar.prev_song() {
+                    self.start_preview_song(prev);
+                }
+            }
+            DesktopCommand::Next => {
+                self.player_bar.reset_consecutive_play_errors();
+                if let Some(next) = self.player_bar.next_song(true) {
+                    self.start_preview_song(next);
+                }
+            }
+            DesktopCommand::SeekToMs(ms) => {
+                self.seek_preview(ms);
+            }
+            DesktopCommand::ToggleFavorite => {
+                if let Some(song) = self.player_bar.snapshot.song.clone() {
+                    self.toggle_favorite_song(&song);
+                }
+            }
+            DesktopCommand::ToggleDesktopLyrics => {
+                if self.desktop_lyrics.open && self.desktop_lyrics.locked {
+                    self.desktop_lyrics.locked = false;
+                    self.status_text = "已解锁桌面悬浮歌词".to_string();
+                } else {
+                    self.desktop_lyrics.open = !self.desktop_lyrics.open;
+                    if !self.desktop_lyrics.open {
+                        self.desktop_lyrics.locked = false;
+                    }
+                    self.status_text = if self.desktop_lyrics.open {
+                        "已打开桌面悬浮歌词".to_string()
+                    } else {
+                        "已关闭桌面悬浮歌词".to_string()
+                    };
+                }
+                self.push_state_to_tray_bg();
+            }
+            DesktopCommand::ToggleDesktopLyricsLock => {
+                if !self.desktop_lyrics.open {
+                    self.desktop_lyrics.open = true;
+                    self.desktop_lyrics.locked = false;
+                    self.status_text = "已打开桌面悬浮歌词".to_string();
+                } else {
+                    self.desktop_lyrics.locked = !self.desktop_lyrics.locked;
+                    self.status_text = if self.desktop_lyrics.locked {
+                        "桌面歌词已锁定穿透（可在托盘或按 Ctrl+Alt+L 解锁）".to_string()
+                    } else {
+                        "桌面歌词已解锁".to_string()
+                    };
+                }
+                self.push_state_to_tray_bg();
+            }
+            DesktopCommand::QuitApp => {
+                self.request_force_quit(ctx);
+            }
+        }
+    }
+
+    /// Handle pending playback-error auto-skip with consecutive-failure circuit breaker.
+    pub fn process_pending_error_skip(&mut self) -> bool {
+        let cfg = self.service.config();
+        let max_cap = self.player_bar.queue.len().clamp(1, 3) as u32;
+        let Some(should_skip) = self.player_bar.take_pending_error_skip(max_cap) else {
+            return false;
+        };
+        if !cfg.auto_skip_on_play_error {
+            return false;
+        }
+        if should_skip {
+            if let Some(next) = self.player_bar.next_song(true) {
+                let next_title = next
+                    .song_name
+                    .clone()
+                    .unwrap_or_else(|| "下一首".to_string());
+                self.start_preview_song_internal(next, false);
+                self.status_text = format!("当前曲目暂不可播，已自动跳至：{next_title}");
+                return true;
+            }
+        } else if self.player_bar.queue.len() > 1 {
+            self.status_text =
+                "连续多首曲目暂不可播，已自动停止跳播（请检查网络、代理或音源配置）。".to_string();
+        }
+        false
     }
 
     fn load_initial_logs(&mut self) {
@@ -846,10 +1413,10 @@ impl GuiApp {
             && !wants_text
             && !has_modal
             && !any_widget_focused
-            && matches!(
+            && (matches!(
                 self.player_bar.snapshot.status,
                 PlaybackStatus::Playing | PlaybackStatus::Paused
-            )
+            ) || self.player_bar.snapshot.song.is_some())
         {
             self.toggle_preview_pause();
         }
@@ -884,16 +1451,29 @@ impl GuiApp {
     }
 
     pub fn start_preview_song(&mut self, song: SongInfo) {
+        self.start_preview_song_internal(song, true);
+    }
+
+    fn start_preview_song_internal(&mut self, song: SongInfo, reset_errors: bool) {
+        if reset_errors {
+            self.player_bar.reset_consecutive_play_errors();
+        }
         let title = song
             .song_name
             .clone()
             .unwrap_or_else(|| "未知歌曲".to_string());
+        let resume_ms = self.player_bar.take_pending_resume_position_ms(&song);
         self.player_bar.ensure_song_in_queue(&song);
-        match self.service.start_preview_play(song) {
+        match self.service.start_preview_play_from(song, resume_ms) {
             Ok(_) => {
                 self.player_bar
                     .sync_snapshot(self.service.playback_snapshot());
-                self.status_text = format!("正在加载试听：{title}...");
+                self.push_state_to_tray_bg();
+                self.status_text = if resume_ms.is_some() {
+                    format!("正在恢复上次进度试听：{title}...")
+                } else {
+                    format!("正在加载试听：{title}...")
+                };
             }
             Err(err) => {
                 self.status_text = format!("启动试听失败: {err}");
@@ -902,6 +1482,7 @@ impl GuiApp {
     }
 
     fn start_preview_from_queue(&mut self, songs: Vec<SongInfo>, song: SongInfo) {
+        self.player_bar.pending_resume_position_ms = None;
         if !songs.is_empty() {
             let start_idx = songs
                 .iter()
@@ -917,15 +1498,21 @@ impl GuiApp {
     }
 
     pub fn start_preview_file(&mut self, song: SongInfo, file_path: std::path::PathBuf) {
+        self.player_bar.reset_consecutive_play_errors();
         let title = song
             .song_name
             .clone()
             .unwrap_or_else(|| "未知歌曲".to_string());
+        let resume_ms = self.player_bar.take_pending_resume_position_ms(&song);
         self.player_bar.ensure_song_in_queue(&song);
-        match self.service.start_preview_file(song, file_path) {
+        match self
+            .service
+            .start_preview_file_from(song, file_path, resume_ms)
+        {
             Ok(_) => {
                 self.player_bar
                     .sync_snapshot(self.service.playback_snapshot());
+                self.push_state_to_tray_bg();
                 self.status_text = format!("正在试听本地文件：{title}");
             }
             Err(err) => {
@@ -935,8 +1522,23 @@ impl GuiApp {
     }
 
     pub fn toggle_preview_pause(&mut self) {
-        let snap = self.service.preview_toggle_pause();
-        self.player_bar.sync_snapshot(snap);
+        match self.player_bar.snapshot.status {
+            PlaybackStatus::Playing | PlaybackStatus::Paused => {
+                let snap = self.service.preview_toggle_pause();
+                self.player_bar.sync_snapshot(snap);
+            }
+            PlaybackStatus::Idle | PlaybackStatus::Error => {
+                if let Some(song) = self.player_bar.snapshot.song.clone().or_else(|| {
+                    self.player_bar
+                        .queue_index
+                        .and_then(|i| self.player_bar.queue.get(i))
+                        .cloned()
+                }) {
+                    self.start_preview_song(song);
+                }
+            }
+            PlaybackStatus::Loading => {}
+        }
     }
 
     pub fn stop_preview(&mut self) {
@@ -966,6 +1568,9 @@ impl GuiApp {
             }
         }
         self.sync_source_checks_from_config(new_cfg);
+        self.sync_desktop_shell_config(new_cfg);
+        self.push_state_to_tray_bg();
+        self.settings_tab.refresh_preview_cache_stats(&self.service);
         self.status_text = format!(
             "设置已保存（输出目录: {}，并发线程: {}，音质: {}，外观: {} · {}）。",
             new_cfg.work_dir,
@@ -1345,7 +1950,10 @@ impl GuiApp {
         self.playlist_tab.cancel_active(&self.service);
         self.search_tab.release_resources();
         self.player_bar.lyrics_panel_open = false;
+        self.save_playback_session();
+        self.desktop_shell.shutdown();
         let _ = self.service.preview_close();
+        self.service.event_bus().clear_listeners();
         self.service.event_bus().set_wakeup_callback(None);
         self.service.shutdown(true);
     }
@@ -1353,6 +1961,18 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.desktop_shell.is_active() {
+            self.desktop_shell.capture_main_hwnd();
+        }
+        self.reconcile_tray_bg_state();
+        for cmd in self.desktop_shell.drain_commands() {
+            self.handle_desktop_command(cmd, ctx);
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && self.handle_close_requested(ctx) {
+            return;
+        }
+
         self.pump_events();
         if self.player_bar.is_active() {
             self.player_bar
@@ -1360,9 +1980,24 @@ impl eframe::App for GuiApp {
         }
         if self.player_bar.take_pending_auto_advance() {
             if let Some(next) = self.player_bar.next_song(false) {
-                self.start_preview_song(next);
+                self.start_preview_song_internal(next, false);
             }
         }
+        self.process_pending_error_skip();
+        self.maybe_notify_cross_source_fallback();
+        self.sync_desktop_shell_status();
+
+        // Throttled playback session checkpoint (at most every 15s while playing, zero writes when idle)
+        if !self.withdraw_mode && self.player_bar.is_playing() {
+            let cur_sec = self.player_bar.snapshot.position_ms / 1000;
+            let due = self
+                .last_session_save_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+            if due && cur_sec != self.last_saved_session_pos_s {
+                self.save_playback_session();
+            }
+        }
+
         self.search_tab.poll_decoded_covers(ctx);
         self.settings_tab.poll_folder_picker();
 
@@ -1567,6 +2202,9 @@ impl eframe::App for GuiApp {
                         self.player_bar.lyrics_panel_open = false;
                         self.active_local_playlist_id = None;
                         self.active_tab = tab;
+                        if tab == ActiveTab::Settings {
+                            self.settings_tab.refresh_preview_cache_stats(&self.service);
+                        }
                         if changed {
                             self.motion.trigger_tab_fade();
                         }
