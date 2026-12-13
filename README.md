@@ -12,7 +12,7 @@
 
 简体中文 | [English](README.eng.md)
 
-使用 Rust（`egui` / `eframe`）编写的轻量级纯原生 Windows 桌面多源音乐搜索与下载工具。
+使用 Rust（`egui` / `eframe` + `rodio`）编写的轻量级纯原生 Windows 桌面多源音乐搜索、试听与无损下载应用。
 
 ## 下载与快速开始
 
@@ -21,50 +21,54 @@
 3. 可对照 `SHA256SUMS.txt` 校验文件 SHA-256 哈希。
 4. 双击 `Zusic.exe` 即可直接运行：单文件免安装、**无控制台黑框**、**不依赖 WebView2 / Electron / 本地网页服务**。
 
-> **开机依赖自检与 FFmpeg 自动安装**：Zusic 启动时会自动检测本地目录与 `ffmpeg.exe` 环境；若检测到缺失 `ffmpeg.exe`（用于无损 HLS `.m3u8` 混流），会自动弹出纯中文原生 **运行环境与依赖检测** 窗口，默认通过国内镜像源（首选 `npmmirror`、`gh-proxy` 次之，免直连 GitHub）流式下载安装至 `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe`（支持实时进度条、取消与设置项开关）。若处于离线或主动取消，程序也会优雅降级为纯本地分片拼接。
+> **Fail-Closed 运行环境自检与 FFmpeg 安装**：Zusic 启动时会自动检测本地目录与 `ffmpeg.exe` 环境（用于 HLS `.m3u8` 无损混流）。缺失时会弹出纯中文原生 **运行环境与依赖检测** 窗口，仅通过固定 SHA-256 校验的镜像源（首选国内 `npmmirror` `b6.0`，回退官方固定 `b6.0`，强制启用 TLS 校验）下载安装至 `%LOCALAPPDATA%\zusic\bin\ffmpeg.exe`（支持进度条、取消与设置开关）。离线或取消时程序也会优雅降级为纯本地分片合并并修正真实文件扩展名。
+>
+> **Fail-Closed 应用内更新**：设置页内置 GitHub Latest Release 更新检查，升级前强制校验 `SHA256SUMS.txt` 一致后再执行自替换。
 
 ## 支持平台
 
-| 音乐平台 | 适配器 ID | 搜索与下载 | 歌单 / 节目单解析 |
-| :--- | :--- | :---: | :---: |
-| 网易云音乐 | `NeteaseMusicClient` | 支持 | 歌单 |
-| QQ 音乐 | `QQMusicClient` | 支持 | 歌单 |
-| 酷狗音乐 | `KugouMusicClient` | 支持 | 歌单 |
-| 酷我音乐 | `KuwoMusicClient` | 支持 | 歌单 |
-| 咪咕音乐 | `MiguMusicClient` | 支持 | 歌单 |
-| 千千音乐 | `QianqianMusicClient` | 支持 | 歌单 |
-| 哔哩哔哩 | `BilibiliMusicClient` | 支持 | — |
-| 喜马拉雅 | `XimalayaMusicClient` | 支持 | 节目单 |
+默认启用 **网易云音乐 / QQ 音乐 / 酷我音乐** 三源两阶段极速并发搜索，可在顶栏选源菜单随时切换至全部 8 源或自定义解析源：
+
+| 音乐平台 | 适配器 ID | 搜索 / 试听 / 下载 | 歌单 / 节目单解析 | 官方榜单 & 搜索联想 |
+| :--- | :--- | :---: | :---: | :---: |
+| 网易云音乐 | `NeteaseMusicClient` | 支持 | 歌单 | 支持 |
+| QQ 音乐 | `QQMusicClient` | 支持 | 歌单 | 支持 |
+| 酷我音乐 | `KuwoMusicClient` | 支持 | 歌单 | 支持 |
+| 酷狗音乐 | `KugouMusicClient` | 支持 | 歌单 | — |
+| 咪咕音乐 | `MiguMusicClient` | 支持 | 歌单 | — |
+| 千千音乐 | `QianqianMusicClient` | 支持 | 歌单 | — |
+| 哔哩哔哩 | `BilibiliMusicClient` | 支持 | — | — |
+| 喜马拉雅 | `XimalayaMusicClient` | 支持 | 节目单 | — |
 
 ## 核心特性
 
-- **100% 纯原生 Windows 桌面界面（轻量化液态玻璃风格）**：基于 `eframe` / `egui`（`glow`）构建，采用雾面液态玻璃卡片与高对比排版，按需重绘门控（静止空闲 `0 Hz` 重绘、活跃进度最高 `10 Hz`，无重型全屏逐帧模糊）；提供「搜索结果 / 歌单解析 / 下载管理 / 设置」四标签页、180×180 封面预览与 LRU 缓存、中文字体加载、模态弹窗、日志抽屉及 `AppUserModelID`（`Zusic.Desktop`）。
-- **多源流式增量搜索与慢源隔离**：8 大内置音源采用单源超时隔离、单曲并发解析、`EndpointHealthTracker` 接口熔断器及 `SearchSourceCompleted` 流式增量回传，快源结果先出，不被慢源拖累阻塞。
-- **全流程异步加载进度条**：在多源搜索、歌单/剧集加载、文件下载（含 HLS 分片进度）与启动环境自检/FFmpeg 安装四大异步流程中均提供直观进度条与状态徽章。
-- **启动依赖自动检测与安装**：开机自动检测运行目录与 `ffmpeg.exe`，缺失时可在纯原生弹窗中自动从镜像下载并解压至 `%LOCALAPPDATA%\zusic\bin`，支持状态栏快捷入口与设置开关。
-- **高并发下载与标签写入流水线**：支持动态并发控制（`Semaphore`）、`.part` 原子写入与重命名、HLS `.m3u8` 分片下载、音频格式探测、LRC 歌词清洗与伴随文件导出，以及基于 `lofty` 的音频标签与封面写入（附带纯 Rust ASF 回退与 `.bak` 失败回滚）。
-- **Trait 隔离的网络传输层**：采用纯 Rust `reqwest`（`rustls-tls` + `ring`）实现 `HttpTransport` trait，支持零外部 C/OpenSSL 依赖的安全 HTTPS 通信与内置 `MockTransport` 离线测试隔离。
-- **清晰易扩展的分层结构**：通过 `SourceRegistry` 与 `SourceAdapterFactory` 可轻松扩展或替换音源适配器。
-- **命令行参数支持**：支持 `--help`、`--config <PATH>`、`--log-dir <PATH>` 与 `--withdraw`（用于自定义运行目录与自动化冒烟检查）。
+- **100% 纯原生现代三栏界面与 `0 Hz` 空闲动效**：基于 `eframe` / `egui`（`glow`）构建，提供「搜索结果 / 发现榜单 / 歌单解析 / 下载管理 / 设置」5 大主视图与左侧「我的列表」歌单区；内置浅色/深色双模式、5 色强调皮肤、37 枚自绘矢量图标与封面主色氛围光；动效引擎在空闲/暂停收束后严格保持 `0 Hz` 重绘（零 CPU/GPU 空转）。
+- **两阶段极速并发搜索、智能排序与内容发现**：全 8 源支持 `metadata_only` 两阶段懒搜索（流式增量出结果，播放与下载时按需解析直链），默认多维智能排序（关键词匹配度 / 原唱识别 / 翻唱与 30s 试听降权 / 跨源均衡热度）；提供 260ms 防抖三源搜索实时联想、搜索历史胶囊以及网易云/QQ/酷我 9 张官方飙升/热歌/新歌榜单。
+- **内建纯 Rust 播放器、双语歌词与原生桌面悬浮歌词**：由 `rodio` + `symphonia` 驱动（MP3 / FLAC / AAC / M4A / OGG / WAV），支持本地文件零内存流式直放、512 MB 有界 LRU 试听磁盘缓存、实时 16 段 Goertzel 频谱、沉浸式双语滚动歌词（「译」一键开关 + 手动滚动暂挂）、原生透明置顶桌面悬浮歌词（鼠标穿透锁 / 配色 / 透明度 / 单双行持久化）、播放失败静默跨源并发回退以及音频输出设备热切换。
+- **Windows 桌面常驻闭环**：原生 Win32 系统托盘（最小化到托盘后台连播、动态中文右键菜单、`TaskbarCreated` 资源管理器重启自恢复）、Windows SMTC 系统媒体控制（锁屏/音量浮层封面与耳机媒体键）、全局热键（`Ctrl+Alt+Space/←/→/L/S`），以及脱敏 `%APPDATA%\zusic\session.json` 队列与断点持久化恢复。
+- **本地歌单与多格式互通**：脱敏持久化「我喜欢的音乐」与自定义本地歌单，支持线上解析歌单一键收藏、跨源换源、下一首播放，以及 **JSON / UTF-8 M3U(M3U8) / LX Music `.lxmc`（明文与 zlib 压缩）** 双向导入导出。
+- **高并发断点续传下载与标签写入**：动态并发控制（`Semaphore`）、下载音质选择弹窗（无损优先 / 320k / 128k）、暂停/恢复 HTTP `Range`/`If-Range` 断点续传、自定义下载命名模板（`{title}`/`{artist}`/`{album}`/`{source}`/`{id}` 与 `/` 子目录）与重名冲突策略（重命名/跳过/覆盖）、HLS `.m3u8` 分片下载（AES-CBC 解密）、`lofty` 元数据与封面写入（MP4 WebP 封面自动转 PNG + 纯 Rust ASF 回退）及脱敏下载历史。
+- **自定义解析源、端点健康监控与隐私安全**：支持声明式 JSON 模板自定义解析源与一键测试，内置 `EndpointHealthTracker` 实时延迟/成功率/熔断诊断与单点重置面板；全链路纯 Rust `rustls` + `ring`、严格 Cookie 分区隔离、历史/歌单/会话均严格脱敏不存直链或凭据。
+- **命令行参数支持**：支持 `--help`、`--version`、`--config <PATH>`、`--log-dir <PATH>` 与 `--withdraw`（用于自定义运行目录与自动化冒烟检查）。
 
 ## 工作区架构
 
-Zusic 采用 6 个 crate 分层组织的 Cargo workspace（位于 `crates/`）：
+Zusic 采用严格单向依赖 DAG 的 6-Crate Cargo Workspace（位于 `crates/`）：
 
 | Crate | 职责 |
 | :--- | :--- |
-| `zusic-core` | 核心领域模型（`AppConfig`、`SongInfo`）、4 层配置覆盖合并、`EventBus`、`ErrorCode` / `AppError` 与环形缓冲日志 |
-| `zusic-net` | `HttpTransport` trait、纯 Rust `ReqwestTransport`（`rustls` + `ring`）、Cookie/Host 隔离、LRC 文本清洗与音频探测 |
-| `zusic-sources` | 各平台加解密模块、8 个内置音源适配器、歌单/节目单解析器、第三方接口解析与 `SourceRegistry` |
-| `zusic-download` | 异步 `DownloadManager`、`HlsDownloader`、`CREATE_NO_WINDOW` `ffmpeg` 静默调用与降级、以及 `TagWriter`（`lofty` + ASF 回退） |
-| `zusic-app` | 无头应用服务门面 `ZusicAppService`，统一编排搜索、歌单解析、封面获取与下载任务 |
-| `zusic-gui` | 原生 Windows GUI 可执行程序（`Zusic.exe`），基于 `eframe` / `egui`、`rfd` 与 `winres` |
+| `zusic-core` | 领域模型（`AppConfig`、`SongInfo`、`PlaybackSnapshot`）、双语 `lrc` 解析、脱敏持久化（`history` / `playlists` JSON·M3U·`.lxmc` / `session`）、4 层配置覆盖合并、`EventBus` 与轮转日志 |
+| `zusic-net` | `HttpTransport` trait、纯 Rust `ReqwestTransport`（`rustls` + `ring`）、分区 Cookie 隔离、RAII `EndpointHealthTracker` 熔断与实时延迟统计、`AudioProbe` |
+| `zusic-sources` | 平台加解密与 QQ QIMEI 磁盘缓存、8 个内置音源（两阶段懒搜索 + 音质分级解析）、6 平台歌单/节目单、三源官方榜单与搜索联想（`discover`）及声明式自定义解析源（`custom_resolver`） |
+| `zusic-download` | 异步断点续传 `DownloadManager`（命名模板与冲突策略）、`HlsDownloader`、Fail-Closed FFmpeg `EnvManager`（`CREATE_NO_WINDOW`）及 `TagWriter`（`lofty` + WebP→PNG + ASF 回退） |
+| `zusic-app` | 无头服务门面 `ZusicAppService`、纯 Rust `AudioPlayer`（流式直放 / 16 段 Goertzel 频谱 / 输出设备热切换）、LRU `PreviewAudioCache`、静默跨源回退与 Fail-Closed `updater` |
+| `zusic-gui` | 纯原生 Windows GUI（`Zusic.exe`，`eframe` / `egui`、`desktop_shell` Win32 托盘 / `souvlaki` SMTC / 全局热键、`desktop_lyrics`、动效引擎与 5 大功能页签） |
 
 ## 从源码构建与测试
 
 ### 环境要求
 
-- **Rust 工具链**：`rustc` / `cargo`（Edition 2021；Windows MSVC 或 `x86_64-pc-windows-gnu`）。
+- **Rust 工具链**：`rustc` / `cargo`（Edition 2021；`x86_64-pc-windows-msvc` 或 `x86_64-pc-windows-gnu`）。
 - **Windows GNU 构建工具**（若使用 `x86_64-pc-windows-gnu`）：需在 `PATH` 中包含 MinGW-W64 的 `gcc` 与 `windres.exe`。
 
 > **Windows GNU（`x86_64-pc-windows-gnu`）路径提示**：若仓库所在本地路径包含中文或非 ASCII 字符，MinGW `ld.exe` 在 CP936 下读取 `@linker-arguments` 可能报错。建议在构建或测试前将 `CARGO_TARGET_DIR` 设为纯 ASCII 路径：
@@ -77,10 +81,12 @@ Zusic 采用 6 个 crate 分层组织的 Cargo workspace（位于 `crates/`）�
 
 ### 常用命令
 
-运行全工作区测试：
+格式检查、零警告静态检查与全量测试：
 
 ```powershell
-cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 ```
 
 构建 Release 单文件桌面程序（`Zusic.exe`）：
@@ -89,15 +95,17 @@ cargo test --workspace
 cargo build --release -p zusic-gui
 ```
 
-查看命令行参数：
+查看版本号与命令行参数：
 
 ```powershell
+.\target\release\Zusic.exe --version
 .\target\release\Zusic.exe --help
 ```
 
 支持的 CLI 参数：
 
-- `--help` — 显示帮助信息并退出
+- `--help` / `-h` — 显示帮助信息并退出
+- `--version` / `-V` — 显示版本号并退出
 - `--config <PATH>` — 指定自定义 `config.json` 配置文件路径
 - `--log-dir <PATH>` — 指定运行时日志输出目录
 - `--withdraw` — 初始化后直接干净退出（用于自动化冒烟测试）
