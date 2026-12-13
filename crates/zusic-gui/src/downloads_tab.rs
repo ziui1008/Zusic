@@ -1,11 +1,11 @@
 //! Downloads tab displaying active/completed queue tasks and management actions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui_extras::{Column, TableBuilder};
 use zusic_app::ZusicAppService;
-use zusic_core::{AppEvent, DownloadTask, TaskStatus};
+use zusic_core::{AppEvent, DownloadTask, SongInfo, TaskStatus};
 
 use crate::search_tab::source_display_name;
 use crate::theme::{
@@ -47,6 +47,7 @@ pub struct DownloadsTab {
     pub last_error: Option<String>,
     pub history_count: usize,
     pub history_dirty: bool,
+    pub pending_preview: Option<(SongInfo, PathBuf)>,
 }
 
 impl Default for DownloadsTab {
@@ -65,7 +66,12 @@ impl DownloadsTab {
             last_error: None,
             history_count: 0,
             history_dirty: false,
+            pending_preview: None,
         }
+    }
+
+    pub fn take_pending_preview(&mut self) -> Option<(SongInfo, PathBuf)> {
+        self.pending_preview.take()
     }
 
     pub fn upsert_task(&mut self, task: DownloadTask) {
@@ -318,8 +324,28 @@ impl DownloadsTab {
             .tasks
             .values()
             .any(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Downloading));
+        let completed_preview_target = self.selected_task_ids.iter().find_map(|tid| {
+            let t = self.tasks.get(tid)?;
+            if t.status != TaskStatus::Completed {
+                return None;
+            }
+            let p = t.output_path.as_deref().map(PathBuf::from)?;
+            p.is_file().then(|| (t.song_info.clone(), p))
+        });
 
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    completed_preview_target.is_some(),
+                    egui::Button::new("▶ 试听本地"),
+                )
+                .clicked()
+            {
+                if let Some(target) = completed_preview_target {
+                    self.pending_preview = Some(target);
+                }
+            }
+            ui.separator();
             if ui
                 .add_enabled(has_pausable_sel, egui::Button::new("暂停所选"))
                 .clicked()

@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use zusic_app::ZusicAppService;
-use zusic_core::{AppConfig, CookieInput, ProxyConfig, SourceOverrideConfig};
+use zusic_core::{AppConfig, CookieInput, ProxyConfig, QualityPreference, SourceOverrideConfig};
 
-use crate::theme::{glass_card_frame, glass_toolbar_frame, source_display_name_zh, Palette};
+use crate::theme::{
+    glass_card_frame, glass_toolbar_frame, quality_preference_zh, source_display_name_zh, Palette,
+};
 
 pub const GLOBAL_OVERRIDE_KEY: &str = "Global";
 
@@ -104,6 +106,7 @@ pub struct SettingsTab {
 
     // General & Output
     pub work_dir: String,
+    pub quality_preference: QualityPreference,
     pub organize_by_source_and_query: bool,
     pub search_size_per_source: usize,
     pub default_threads: usize,
@@ -154,6 +157,7 @@ impl SettingsTab {
             available_sources: sources,
             current_override_key: GLOBAL_OVERRIDE_KEY.to_string(),
             work_dir: String::new(),
+            quality_preference: QualityPreference::default(),
             organize_by_source_and_query: true,
             search_size_per_source: 5,
             default_threads: 5,
@@ -234,6 +238,7 @@ impl SettingsTab {
     pub fn load_from_config(&mut self, cfg: &AppConfig) {
         self.working_config = cfg.clone();
         self.work_dir = cfg.work_dir.clone();
+        self.quality_preference = cfg.quality_preference;
         self.organize_by_source_and_query = cfg.organize_by_source_and_query;
         self.search_size_per_source = cfg.search_size_per_source.max(1);
         self.default_threads = cfg.default_threads.max(1);
@@ -517,6 +522,7 @@ impl SettingsTab {
 
         let mut new_cfg = self.working_config.clone();
         new_cfg.work_dir = work_dir;
+        new_cfg.quality_preference = self.quality_preference;
         new_cfg.organize_by_source_and_query = self.organize_by_source_and_query;
         new_cfg.search_size_per_source = self.search_size_per_source.max(1);
         new_cfg.strict_limit_search_size_per_page = self.strict_limit_search_size_per_page;
@@ -639,6 +645,21 @@ impl SettingsTab {
                             &mut self.organize_by_source_and_query,
                             "按音源与关键词自动归类子目录",
                         );
+
+                        ui.horizontal(|ui| {
+                            ui.label("音质偏好：");
+                            egui::ComboBox::from_id_salt("settings_quality_preference")
+                                .selected_text(quality_preference_zh(self.quality_preference))
+                                .show_ui(ui, |ui| {
+                                    for pref in QualityPreference::ALL {
+                                        ui.selectable_value(
+                                            &mut self.quality_preference,
+                                            pref,
+                                            quality_preference_zh(pref),
+                                        );
+                                    }
+                                });
+                        });
 
                         ui.horizontal(|ui| {
                             ui.label("每源搜索数量：");

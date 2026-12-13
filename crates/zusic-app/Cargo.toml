@@ -10,6 +10,7 @@ zusic-sources.workspace = true
 zusic-download.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+rodio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

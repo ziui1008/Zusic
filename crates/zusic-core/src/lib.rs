@@ -5,6 +5,7 @@ pub mod env;
 pub mod events;
 pub mod history;
 pub mod logging;
+pub mod lrc;
 pub mod models;
 
 pub use config::{
@@ -22,11 +23,12 @@ pub use logging::{
     build_logging_subscriber, has_valid_stderr_handle, setup_logging, LogEntry, LogSystemHandle,
     LoggingConfig, RingBufferHandle, RingBufferLayer,
 };
+pub use lrc::{active_lrc_index, format_duration_ms, parse_lrc, LrcLine};
 pub use models::{
     is_valid_audio_ext, lexical_absolute, map_ext_alias, normalize_ext, sanitize_filename_windows,
     sanitize_filepath_windows, valid_audio_exts, AppError, AudioProbeResult, DownloadTask,
-    ErrorCode, PlaylistResult, QualityPreference, SearchRequest, SongInfo, TaskStatus,
-    VALID_AUDIO_EXTS_LIST,
+    ErrorCode, PlaybackSnapshot, PlaybackStatus, PlaylistResult, QualityPreference, SearchRequest,
+    SongInfo, TaskStatus, VALID_AUDIO_EXTS_LIST,
 };
 
 pub fn crate_name() -> &'static str {

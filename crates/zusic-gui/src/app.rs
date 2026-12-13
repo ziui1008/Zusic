@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use zusic_app::{SourceMetadata, ZusicAppService, MAINSTREAM_FIVE_IDS};
 use zusic_core::{
-    AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, SearchRequest, SongInfo,
+    AppConfig, AppError, AppEvent, DownloadTask, EnvironmentReport, PlaybackStatus,
+    QualityPreference, SearchRequest, SongInfo,
 };
 
 pub use crate::dialogs::StartupPrepState;
@@ -14,11 +15,13 @@ use crate::dialogs::{
     EpisodePickerDialog, TrackDetailDialog,
 };
 use crate::downloads_tab::DownloadsTab;
+use crate::player_bar::PlayerBar;
 use crate::playlist_tab::{PlaylistTab, PlaylistTabAction};
 use crate::search_tab::{SearchTab, SearchTabAction};
 use crate::settings_tab::{SettingsTab, SettingsTabAction};
 use crate::theme::{
-    env_stage_zh, glass_progress_bar, paint_liquid_backdrop, source_display_name_zh, Palette,
+    env_stage_zh, glass_progress_bar, paint_liquid_backdrop, quality_preference_zh,
+    source_display_name_zh, Palette,
 };
 
 pub const MAX_LOG_LINES: usize = 1000;
@@ -58,10 +61,14 @@ pub struct GuiApp {
 
     // Top bar state
     pub keyword: String,
+    pub quality_preference: QualityPreference,
     pub source_metadata: Vec<SourceMetadata>,
     pub source_checks: BTreeMap<String, bool>,
     pub active_search_id: Option<String>,
     superseded_search_ids: VecDeque<String>,
+
+    // Audio preview player bar
+    pub player_bar: PlayerBar,
 
     // Tabs
     pub active_tab: ActiveTab,
@@ -115,10 +122,12 @@ impl GuiApp {
             withdraw_frames_rendered: 0,
             shutdown_called: false,
             keyword: String::new(),
+            quality_preference: cfg.quality_preference,
             source_metadata,
             source_checks,
             active_search_id: None,
             superseded_search_ids: VecDeque::new(),
+            player_bar: PlayerBar::new(),
             active_tab: ActiveTab::Search,
             search_tab: SearchTab::new(),
             playlist_tab: PlaylistTab::new(),
@@ -484,11 +493,80 @@ impl GuiApp {
         }
     }
 
+    pub fn set_quality_preference(&mut self, quality: QualityPreference) {
+        if self.quality_preference == quality {
+            return;
+        }
+        self.quality_preference = quality;
+        self.settings_tab.quality_preference = quality;
+        self.settings_tab.working_config.quality_preference = quality;
+        match self.service.set_quality_preference(quality, true) {
+            Ok(_) => {
+                self.status_text = format!("已切换音质偏好：{}", quality_preference_zh(quality));
+            }
+            Err(err) => {
+                self.status_text = format!("保存音质偏好失败: {err}");
+            }
+        }
+    }
+
+    pub fn start_preview_song(&mut self, song: SongInfo) {
+        let title = song
+            .song_name
+            .clone()
+            .unwrap_or_else(|| "未知歌曲".to_string());
+        match self.service.start_preview_play(song) {
+            Ok(_) => {
+                self.player_bar
+                    .sync_snapshot(self.service.playback_snapshot());
+                self.status_text = format!("正在加载试听：{title}...");
+            }
+            Err(err) => {
+                self.status_text = format!("启动试听失败: {err}");
+            }
+        }
+    }
+
+    pub fn start_preview_file(&mut self, song: SongInfo, file_path: std::path::PathBuf) {
+        let title = song
+            .song_name
+            .clone()
+            .unwrap_or_else(|| "未知歌曲".to_string());
+        match self.service.start_preview_file(song, file_path) {
+            Ok(_) => {
+                self.player_bar
+                    .sync_snapshot(self.service.playback_snapshot());
+                self.status_text = format!("正在试听本地文件：{title}");
+            }
+            Err(err) => {
+                self.status_text = format!("本地试听失败: {err}");
+            }
+        }
+    }
+
+    pub fn toggle_preview_pause(&mut self) {
+        let snap = self.service.preview_toggle_pause();
+        self.player_bar.sync_snapshot(snap);
+    }
+
+    pub fn stop_preview(&mut self) {
+        let snap = self.service.preview_stop();
+        self.player_bar.sync_snapshot(snap);
+    }
+
+    pub fn seek_preview(&mut self, position_ms: u64) {
+        let snap = self.service.preview_seek(position_ms);
+        self.player_bar.sync_snapshot(snap);
+    }
+
     fn on_config_saved(&mut self, new_cfg: &AppConfig) {
+        self.quality_preference = new_cfg.quality_preference;
         self.sync_source_checks_from_config(new_cfg);
         self.status_text = format!(
-            "设置已保存（输出目录: {}，并发线程: {}）。",
-            new_cfg.work_dir, new_cfg.default_threads
+            "设置已保存（输出目录: {}，并发线程: {}，音质: {}）。",
+            new_cfg.work_dir,
+            new_cfg.default_threads,
+            quality_preference_zh(new_cfg.quality_preference)
         );
     }
 
@@ -790,6 +868,17 @@ impl GuiApp {
                     }
                 }
             }
+            AppEvent::PlaybackStateChanged { snapshot, .. } => {
+                let err_msg = if snapshot.status == PlaybackStatus::Error {
+                    snapshot.error.clone()
+                } else {
+                    None
+                };
+                self.player_bar.sync_snapshot(*snapshot);
+                if let Some(msg) = err_msg {
+                    self.status_text = format!("试听失败: {msg}");
+                }
+            }
         }
     }
 
@@ -800,13 +889,24 @@ impl GuiApp {
             || self.env_install_state.installing
             || self.startup_prep.checking
             || self.search_tab.has_pending_cover_decode()
+            || self.player_bar.is_active()
     }
 
     pub fn next_repaint_hint(&self) -> Option<std::time::Duration> {
+        let has_fast_work = self.active_search_id.is_some()
+            || self.playlist_tab.active_request_id.is_some()
+            || self.downloads_tab.has_active_tasks()
+            || self.env_install_state.installing
+            || self.startup_prep.checking
+            || self.search_tab.has_pending_cover_decode()
+            || self.player_bar.is_loading();
+
         if self.service.event_bus().qsize() > 0 {
             Some(std::time::Duration::ZERO)
-        } else if self.has_active_async_work() {
+        } else if has_fast_work {
             Some(std::time::Duration::from_millis(100))
+        } else if self.player_bar.is_playing() {
+            Some(std::time::Duration::from_millis(150))
         } else {
             None
         }
@@ -829,6 +929,8 @@ impl GuiApp {
         self.active_env_install_op = None;
         self.playlist_tab.cancel_active(&self.service);
         self.search_tab.release_resources();
+        self.player_bar.lyrics_panel_open = false;
+        let _ = self.service.preview_close();
         self.service.event_bus().set_wakeup_callback(None);
         self.service.shutdown(true);
     }
@@ -837,6 +939,10 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump_events();
+        if self.player_bar.is_active() {
+            self.player_bar
+                .sync_snapshot(self.service.playback_snapshot());
+        }
         self.search_tab.poll_decoded_covers(ctx);
         self.settings_tab.poll_folder_picker();
 
@@ -891,9 +997,27 @@ impl eframe::App for GuiApp {
 
                 ui.add_space(6.0);
 
-                // Row 2: Source checkboxes + All + Mainstream 5
+                // Row 2: Source checkboxes + Quality preference + All + Mainstream 5
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut selected_quality = self.quality_preference;
+                        egui::ComboBox::from_id_salt("top_quality_preference")
+                            .width(96.0)
+                            .selected_text(quality_preference_zh(selected_quality))
+                            .show_ui(ui, |ui| {
+                                for pref in QualityPreference::ALL {
+                                    ui.selectable_value(
+                                        &mut selected_quality,
+                                        pref,
+                                        quality_preference_zh(pref),
+                                    );
+                                }
+                            });
+                        if selected_quality != self.quality_preference {
+                            self.set_quality_preference(selected_quality);
+                        }
+                        ui.colored_label(Palette::TEXT_SECONDARY, "音质：");
+
                         if ui.button("主流 5 源").clicked() {
                             self.select_mainstream_five();
                         }
@@ -1092,6 +1216,9 @@ impl eframe::App for GuiApp {
                 });
             });
 
+        // Floating Mini Liquid Glass Audio Preview Player Bar (only visible when a track is loaded)
+        self.player_bar.show_bottom_bar(ctx, &self.service);
+
         // Central Tab Area (TRANSPARENT so Liquid Glass atmospheric backdrop shows through)
         egui::CentralPanel::default()
             .frame(
@@ -1100,35 +1227,64 @@ impl eframe::App for GuiApp {
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| match self.active_tab {
-                ActiveTab::Search => match self.search_tab.ui(ui, &self.service) {
-                    SearchTabAction::None => {}
-                    SearchTabAction::OpenEpisodePicker(song) => {
-                        self.episode_picker = Some(EpisodePickerDialog::new(song));
+                ActiveTab::Search => {
+                    match self
+                        .search_tab
+                        .ui_with_player(ui, &self.service, Some(&self.player_bar))
+                    {
+                        SearchTabAction::None => {}
+                        SearchTabAction::OpenEpisodePicker(song) => {
+                            self.episode_picker = Some(EpisodePickerDialog::new(song));
+                        }
+                        SearchTabAction::OpenTrackDetail(song) => {
+                            self.track_detail = Some(TrackDetailDialog::new(song));
+                        }
+                        SearchTabAction::PreviewPlay(song) => {
+                            self.start_preview_song(song);
+                        }
+                        SearchTabAction::PreviewTogglePause => {
+                            self.toggle_preview_pause();
+                        }
+                        SearchTabAction::PreviewSeek(ms) => {
+                            self.seek_preview(ms);
+                        }
+                        SearchTabAction::TasksEnqueued(tasks) => {
+                            self.on_tasks_enqueued(&tasks);
+                        }
+                        SearchTabAction::Status(msg) => {
+                            self.status_text = msg;
+                        }
                     }
-                    SearchTabAction::OpenTrackDetail(song) => {
-                        self.track_detail = Some(TrackDetailDialog::new(song));
+                }
+                ActiveTab::Playlist => {
+                    match self.playlist_tab.ui_with_player(
+                        ui,
+                        &self.service,
+                        Some(&self.player_bar),
+                    ) {
+                        PlaylistTabAction::None => {}
+                        PlaylistTabAction::OpenTrackDetail(song) => {
+                            self.track_detail = Some(TrackDetailDialog::new(*song));
+                        }
+                        PlaylistTabAction::PreviewPlay(song) => {
+                            self.start_preview_song(*song);
+                        }
+                        PlaylistTabAction::PreviewTogglePause => {
+                            self.toggle_preview_pause();
+                        }
+                        PlaylistTabAction::TasksEnqueued(tasks) => {
+                            self.on_tasks_enqueued(&tasks);
+                        }
+                        PlaylistTabAction::Status(msg) => {
+                            self.status_text = msg;
+                        }
                     }
-                    SearchTabAction::TasksEnqueued(tasks) => {
-                        self.on_tasks_enqueued(&tasks);
-                    }
-                    SearchTabAction::Status(msg) => {
-                        self.status_text = msg;
-                    }
-                },
-                ActiveTab::Playlist => match self.playlist_tab.ui(ui, &self.service) {
-                    PlaylistTabAction::None => {}
-                    PlaylistTabAction::OpenTrackDetail(song) => {
-                        self.track_detail = Some(TrackDetailDialog::new(*song));
-                    }
-                    PlaylistTabAction::TasksEnqueued(tasks) => {
-                        self.on_tasks_enqueued(&tasks);
-                    }
-                    PlaylistTabAction::Status(msg) => {
-                        self.status_text = msg;
-                    }
-                },
+                }
                 ActiveTab::Downloads => {
                     self.downloads_tab.ui(ui, &self.service);
+                    if let Some((song, path)) = self.downloads_tab.take_pending_preview() {
+                        self.start_preview_file(song, path);
+                    }
                     if self.downloads_tab.history_dirty {
                         self.refresh_download_history_cache();
                     }
@@ -1147,6 +1303,9 @@ impl eframe::App for GuiApp {
                     }
                 },
             });
+
+        // Floating Synchronized LRC Lyrics Window
+        self.player_bar.show_lyrics_window(ctx, &self.service);
 
         // Modal Dialogs
         if let Some(mut picker) = self.episode_picker.take() {

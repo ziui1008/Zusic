@@ -805,3 +805,49 @@ fn test_paused_status_and_download_history_store_persistence() {
     assert!(recovered.is_empty());
     assert!(history_path.with_extension("json.corrupt").exists());
 }
+
+#[test]
+fn test_lrc_parser_multi_timestamps_offset_and_active_lookup() {
+    let raw = "\
+[ti:Midnight Rain]
+[ar:Alice]
+[offset:500]
+[00:02.00][00:10.500]Chorus line
+[00:05:25]Second verse
+[00:08]Plain seconds
+[00:12.00]
+";
+    let lines = parse_lrc(raw);
+    assert_eq!(lines.len(), 4);
+    // Positive offset 500ms shifts lines earlier by 500ms
+    assert_eq!(lines[0].time_ms, 1_500);
+    assert_eq!(lines[0].text, "Chorus line");
+    assert_eq!(lines[1].time_ms, 4_750);
+    assert_eq!(lines[1].text, "Second verse");
+    assert_eq!(lines[2].time_ms, 7_500);
+    assert_eq!(lines[2].text, "Plain seconds");
+    assert_eq!(lines[3].time_ms, 10_000);
+    assert_eq!(lines[3].text, "Chorus line");
+
+    assert_eq!(active_lrc_index(&lines, 0), None);
+    assert_eq!(active_lrc_index(&lines, 1_499), None);
+    assert_eq!(active_lrc_index(&lines, 1_500), Some(0));
+    assert_eq!(active_lrc_index(&lines, 6_000), Some(1));
+    assert_eq!(active_lrc_index(&lines, 15_000), Some(3));
+
+    // Plain lyrics without timestamps fall back cleanly to empty vector.
+    assert!(parse_lrc("Just plain text\nSecond line").is_empty());
+
+    assert_eq!(format_duration_ms(0), "00:00");
+    assert_eq!(format_duration_ms(65_000), "01:05");
+    assert_eq!(format_duration_ms(3_661_000), "1:01:01");
+}
+
+#[test]
+fn test_playback_status_active_guards_idle_and_paused() {
+    assert!(PlaybackStatus::Loading.is_active());
+    assert!(PlaybackStatus::Playing.is_active());
+    assert!(!PlaybackStatus::Idle.is_active());
+    assert!(!PlaybackStatus::Paused.is_active());
+    assert!(!PlaybackStatus::Error.is_active());
+}

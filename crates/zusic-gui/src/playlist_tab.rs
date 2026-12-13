@@ -7,6 +7,7 @@ use zusic_app::ZusicAppService;
 use zusic_core::{song_history_key, AppError, AppEvent, DownloadTask, SongInfo};
 
 use crate::dialogs::format_song_size;
+use crate::player_bar::PlayerBar;
 use crate::search_tab::source_display_name;
 use crate::theme::{glass_card_frame, glass_progress_bar, glass_toolbar_frame, Palette};
 
@@ -21,6 +22,8 @@ pub enum BannerKind {
 pub enum PlaylistTabAction {
     None,
     OpenTrackDetail(Box<SongInfo>),
+    PreviewPlay(Box<SongInfo>),
+    PreviewTogglePause,
     TasksEnqueued(Vec<DownloadTask>),
     Status(String),
 }
@@ -337,6 +340,15 @@ impl PlaylistTab {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, service: &ZusicAppService) -> PlaylistTabAction {
+        self.ui_with_player(ui, service, None)
+    }
+
+    pub fn ui_with_player(
+        &mut self,
+        ui: &mut egui::Ui,
+        service: &ZusicAppService,
+        player: Option<&PlayerBar>,
+    ) -> PlaylistTabAction {
         let mut action = PlaylistTabAction::None;
 
         // Top URL input bar
@@ -416,6 +428,38 @@ impl PlaylistTab {
             }
             if ui.button("清空").clicked() {
                 self.clear_selection();
+            }
+
+            ui.separator();
+            let preview_target = self
+                .focused_index
+                .and_then(|idx| self.tracks.get(idx).cloned())
+                .or_else(|| {
+                    self.tracks.iter().enumerate().find_map(|(i, s)| {
+                        self.checked
+                            .get(i)
+                            .copied()
+                            .unwrap_or(false)
+                            .then(|| s.clone())
+                    })
+                });
+            let is_playing = preview_target
+                .as_ref()
+                .is_some_and(|s| player.is_some_and(|p| p.is_song_playing(s)));
+            let preview_label = if is_playing {
+                "⏸ 暂停"
+            } else {
+                "▶ 试听"
+            };
+            if ui
+                .add_enabled(preview_target.is_some(), egui::Button::new(preview_label))
+                .clicked()
+            {
+                if is_playing {
+                    action = PlaylistTabAction::PreviewTogglePause;
+                } else if let Some(song) = preview_target {
+                    action = PlaylistTabAction::PreviewPlay(Box::new(song));
+                }
             }
 
             ui.add_space(6.0);
@@ -554,6 +598,15 @@ impl PlaylistTab {
                                 ui.label((idx + 1).to_string());
                             });
                             row.col(|ui| {
+                                if player.is_some_and(|p| p.is_same_song(song)) {
+                                    let note_color =
+                                        if player.is_some_and(|p| p.is_song_playing(song)) {
+                                            Palette::ACCENT
+                                        } else {
+                                            Palette::TEXT_SECONDARY
+                                        };
+                                    ui.colored_label(note_color, "♪");
+                                }
                                 let is_dl = song_history_key(song)
                                     .is_some_and(|k| self.downloaded_keys.contains(&k));
                                 if is_dl {

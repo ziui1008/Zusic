@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::env::EnvironmentReport;
-use crate::models::{SongInfo, TaskStatus};
+use crate::models::{PlaybackSnapshot, SongInfo, TaskStatus};
 
 pub fn now_epoch_seconds() -> f64 {
     SystemTime::now()
@@ -149,6 +149,10 @@ pub enum AppEvent {
         error_message: Option<String>,
         report: Option<EnvironmentReport>,
     },
+    PlaybackStateChanged {
+        timestamp: f64,
+        snapshot: Box<PlaybackSnapshot>,
+    },
 }
 
 impl AppEvent {
@@ -171,6 +175,7 @@ impl AppEvent {
             Self::EnvCheckProgress { .. } => "EnvCheckProgressEvent",
             Self::EnvInstallProgress { .. } => "EnvInstallProgressEvent",
             Self::EnvInstallCompleted { .. } => "EnvInstallCompletedEvent",
+            Self::PlaybackStateChanged { .. } => "PlaybackStateChangedEvent",
         }
     }
 
@@ -192,7 +197,8 @@ impl AppEvent {
             | Self::EnvCheckCompleted { timestamp, .. }
             | Self::EnvCheckProgress { timestamp, .. }
             | Self::EnvInstallProgress { timestamp, .. }
-            | Self::EnvInstallCompleted { timestamp, .. } => *timestamp,
+            | Self::EnvInstallCompleted { timestamp, .. }
+            | Self::PlaybackStateChanged { timestamp, .. } => *timestamp,
         }
     }
 }

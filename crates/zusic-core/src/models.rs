@@ -110,11 +110,69 @@ pub enum QualityPreference {
 }
 
 impl QualityPreference {
+    pub const ALL: [QualityPreference; 3] = [Self::LosslessFirst, Self::High320k, Self::Standard];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::LosslessFirst => "lossless_first",
             Self::High320k => "high_320k",
             Self::Standard => "standard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaybackStatus {
+    #[default]
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Error,
+}
+
+impl PlaybackStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Loading => "loading",
+            Self::Playing => "playing",
+            Self::Paused => "paused",
+            Self::Error => "error",
+        }
+    }
+
+    /// Returns true only when active audio loading or playback requires UI repainting.
+    /// Paused, Idle, and Error states return false so the GUI drops back to 0 Hz idle repaint.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Loading | Self::Playing)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaybackSnapshot {
+    pub status: PlaybackStatus,
+    pub song: Option<SongInfo>,
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub volume: f32,
+    pub muted: bool,
+    pub can_seek: bool,
+    pub error: Option<String>,
+}
+
+impl Default for PlaybackSnapshot {
+    fn default() -> Self {
+        Self {
+            status: PlaybackStatus::Idle,
+            song: None,
+            position_ms: 0,
+            duration_ms: None,
+            volume: 0.85,
+            muted: false,
+            can_seek: false,
+            error: None,
         }
     }
 }

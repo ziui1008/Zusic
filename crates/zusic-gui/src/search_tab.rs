@@ -6,9 +6,12 @@ use std::sync::{mpsc, Arc};
 
 use egui_extras::{Column, TableBuilder};
 use zusic_app::ZusicAppService;
-use zusic_core::{song_history_key, AppError, DownloadTask, SongInfo};
+use zusic_core::{
+    active_lrc_index, song_history_key, AppError, DownloadTask, PlaybackStatus, SongInfo,
+};
 
 use crate::dialogs::format_song_size;
+use crate::player_bar::{render_synced_lrc_view, PlayerBar};
 use crate::theme::{
     glass_card_frame, glass_pill_badge, glass_progress_bar, glass_toolbar_frame,
     source_display_name_zh, Palette,
@@ -47,6 +50,9 @@ pub enum SearchTabAction {
     None,
     OpenEpisodePicker(SongInfo),
     OpenTrackDetail(SongInfo),
+    PreviewPlay(SongInfo),
+    PreviewTogglePause,
+    PreviewSeek(u64),
     TasksEnqueued(Vec<DownloadTask>),
     Status(String),
 }
@@ -280,6 +286,7 @@ pub struct SearchTab {
     pending_decodes: HashSet<String>,
     active_decode_workers: Arc<AtomicUsize>,
     decode_generation: u64,
+    last_inspector_lrc_idx: Option<usize>,
 }
 
 impl Default for SearchTab {
@@ -307,6 +314,7 @@ impl SearchTab {
             pending_decodes: HashSet::new(),
             active_decode_workers: Arc::new(AtomicUsize::new(0)),
             decode_generation: 0,
+            last_inspector_lrc_idx: None,
         }
     }
 
@@ -597,6 +605,15 @@ impl SearchTab {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, service: &ZusicAppService) -> SearchTabAction {
+        self.ui_with_player(ui, service, None)
+    }
+
+    pub fn ui_with_player(
+        &mut self,
+        ui: &mut egui::Ui,
+        service: &ZusicAppService,
+        player: Option<&PlayerBar>,
+    ) -> SearchTabAction {
         self.poll_decoded_covers(ui.ctx());
         let mut action = SearchTabAction::None;
 
@@ -614,6 +631,32 @@ impl SearchTab {
                 }
 
                 ui.separator();
+
+                let preview_target = self
+                    .focused_song()
+                    .cloned()
+                    .or_else(|| self.checked_songs().into_iter().next());
+                let focused_is_playing = preview_target
+                    .as_ref()
+                    .is_some_and(|s| player.is_some_and(|p| p.is_song_playing(s)));
+                let preview_btn_label = if focused_is_playing {
+                    "⏸ 暂停试听"
+                } else {
+                    "▶ 试听"
+                };
+                if ui
+                    .add_enabled(
+                        preview_target.is_some(),
+                        egui::Button::new(preview_btn_label),
+                    )
+                    .clicked()
+                {
+                    if focused_is_playing {
+                        action = SearchTabAction::PreviewTogglePause;
+                    } else if let Some(song) = preview_target {
+                        action = SearchTabAction::PreviewPlay(song);
+                    }
+                }
 
                 let has_focused = self.focused_song().is_some();
                 let has_episodes = self
@@ -851,6 +894,16 @@ impl SearchTab {
                                             ui.label((idx + 1).to_string());
                                         });
                                         row.col(|ui| {
+                                            if player.is_some_and(|p| p.is_same_song(song)) {
+                                                let note_color = if player
+                                                    .is_some_and(|p| p.is_song_playing(song))
+                                                {
+                                                    Palette::ACCENT
+                                                } else {
+                                                    Palette::TEXT_SECONDARY
+                                                };
+                                                ui.colored_label(note_color, "♪");
+                                            }
                                             let is_dl = song_history_key(song)
                                                 .is_some_and(|k| self.downloaded_keys.contains(&k));
                                             if is_dl {
@@ -1041,27 +1094,97 @@ impl SearchTab {
                                     }
                                 }
                                 ui.colored_label(Palette::TEXT_SECONDARY, tech.join(" | "));
+                                ui.add_space(4.0);
+                                let song_cloned = song.clone();
+                                let is_this_playing =
+                                    player.is_some_and(|p| p.is_song_playing(&song_cloned));
+                                let is_this_paused = player.is_some_and(|p| {
+                                    p.is_same_song(&song_cloned)
+                                        && p.snapshot.status == PlaybackStatus::Paused
+                                });
+                                ui.horizontal(|ui| {
+                                    let btn_text = if is_this_playing {
+                                        "⏸ 暂停试听"
+                                    } else if is_this_paused {
+                                        "▶ 继续试听"
+                                    } else {
+                                        "▶ 试听此曲"
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(btn_text).color(Palette::ACCENT_TEXT),
+                                    )
+                                    .fill(Palette::ACCENT);
+                                    if ui.add(btn).clicked() {
+                                        if is_this_playing || is_this_paused {
+                                            action = SearchTabAction::PreviewTogglePause;
+                                        } else {
+                                            action = SearchTabAction::PreviewPlay(song_cloned);
+                                        }
+                                    }
+                                });
                             } else {
                                 ui.strong("请选择一首曲目");
                             }
 
                             ui.add_space(6.0);
-                            ui.colored_label(Palette::TEXT_SECONDARY, "歌词预览");
+                            let focused_is_synced = self.focused_song().is_some_and(|s| {
+                                player
+                                    .is_some_and(|p| p.is_same_song(s) && !p.parsed_lrc.is_empty())
+                            });
+                            if focused_is_synced {
+                                ui.colored_label(Palette::ACCENT, "实时同步歌词（点击可跳转）");
+                            } else {
+                                ui.colored_label(Palette::TEXT_SECONDARY, "歌词预览");
+                            }
                             let lyric_h = (ui.available_height() - 8.0).max(80.0);
-                            let mut lyric_str: &str = self
-                                .focused_song()
-                                .and_then(|s| s.lyric.as_deref())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("（暂无歌词）");
-                            egui::ScrollArea::vertical()
-                                .id_salt("search_inspector_lyrics")
-                                .max_height(lyric_h)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut lyric_str)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                });
+                            if focused_is_synced {
+                                if let Some(p) = player {
+                                    let active_idx =
+                                        active_lrc_index(&p.parsed_lrc, p.snapshot.position_ms);
+                                    let auto_scroll = active_idx.is_some()
+                                        && active_idx != self.last_inspector_lrc_idx;
+                                    if auto_scroll {
+                                        self.last_inspector_lrc_idx = active_idx;
+                                    }
+                                    let can_seek = p.snapshot.can_seek
+                                        && matches!(
+                                            p.snapshot.status,
+                                            PlaybackStatus::Playing | PlaybackStatus::Paused
+                                        );
+                                    let raw_lrc = self
+                                        .focused_song()
+                                        .and_then(|s| s.lyric.as_deref())
+                                        .unwrap_or("");
+                                    if let Some(seek_ms) = render_synced_lrc_view(
+                                        ui,
+                                        "search_inspector_synced_lyrics",
+                                        lyric_h,
+                                        &p.parsed_lrc,
+                                        raw_lrc,
+                                        active_idx,
+                                        auto_scroll,
+                                        can_seek,
+                                    ) {
+                                        action = SearchTabAction::PreviewSeek(seek_ms);
+                                    }
+                                }
+                            } else {
+                                self.last_inspector_lrc_idx = None;
+                                let mut lyric_str: &str = self
+                                    .focused_song()
+                                    .and_then(|s| s.lyric.as_deref())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("（暂无歌词）");
+                                egui::ScrollArea::vertical()
+                                    .id_salt("search_inspector_lyrics")
+                                    .max_height(lyric_h)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut lyric_str)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                            }
                         });
                 },
             );

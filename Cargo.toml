@@ -65,6 +65,7 @@ hex = "0.4"
 url = "2"
 m3u8-rs = "6"
 lofty = "0.22"
+rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-flac", "symphonia-aac", "symphonia-isomp4", "symphonia-vorbis", "symphonia-wav"] }
 tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "persistence"] }

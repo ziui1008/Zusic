@@ -12,10 +12,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use zusic_core::{
-    default_tools_dir, now_epoch_seconds, AppConfig, AppError, AppEvent, CookieInput,
-    DownloadHistoryEntry, DownloadHistoryStore, DownloadTask, EnvironmentReport, ErrorCode,
-    EventBus, LogEntry, PlaylistResult, QualityPreference, RequestOverrides, RequestPhase,
-    RingBufferHandle, SearchRequest, SongInfo,
+    default_tools_dir, now_epoch_seconds, song_history_key, AppConfig, AppError, AppEvent,
+    CookieInput, DownloadHistoryEntry, DownloadHistoryStore, DownloadTask, EnvironmentReport,
+    ErrorCode, EventBus, LogEntry, PlaybackSnapshot, PlaylistResult, QualityPreference,
+    RequestOverrides, RequestPhase, RingBufferHandle, SearchRequest, SongInfo, TaskStatus,
 };
 use zusic_download::{
     check_environment_with_verify, install_ffmpeg_with_options, DownloadCompletedCallback,
@@ -27,14 +27,18 @@ use zusic_sources::{
     SourceAdapterFactory, SourceMetadata, SourceRegistry, MAINSTREAM_FIVE_IDS,
 };
 
+use crate::player::AudioPlayer;
+
 const DEFAULT_WORKER_THREADS: usize = 4;
 const MAX_CONCURRENT_COVER_FETCHES: usize = 4;
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PREVIEW_AUDIO_BYTES: usize = 80 * 1024 * 1024;
 
 struct ServiceState {
     operations: HashMap<String, CancellationToken>,
     op_handles: HashMap<String, JoinHandle<()>>,
     in_flight_covers: HashMap<String, Vec<String>>,
+    active_preview_op: Option<String>,
     ffmpeg_installing: bool,
     shutdown: bool,
 }
@@ -49,6 +53,8 @@ pub struct ZusicAppServiceBuilder {
     audio_probe: Option<Arc<AudioProbe>>,
     registry: Option<Arc<SourceRegistry>>,
     download_manager: Option<Arc<DownloadManager>>,
+    audio_player: Option<Arc<AudioPlayer>>,
+    mock_audio_player: bool,
     log_ring: Option<RingBufferHandle>,
     worker_threads: Option<usize>,
     tools_dir: Option<PathBuf>,
@@ -70,6 +76,8 @@ impl Default for ZusicAppServiceBuilder {
             audio_probe: None,
             registry: None,
             download_manager: None,
+            audio_player: None,
+            mock_audio_player: false,
             log_ring: None,
             worker_threads: None,
             tools_dir: None,
@@ -128,6 +136,16 @@ impl ZusicAppServiceBuilder {
 
     pub fn download_manager(mut self, download_manager: Arc<DownloadManager>) -> Self {
         self.download_manager = Some(download_manager);
+        self
+    }
+
+    pub fn audio_player(mut self, audio_player: Arc<AudioPlayer>) -> Self {
+        self.audio_player = Some(audio_player);
+        self
+    }
+
+    pub fn mock_audio_player(mut self, enabled: bool) -> Self {
+        self.mock_audio_player = enabled;
         self
     }
 
@@ -257,6 +275,14 @@ impl ZusicAppServiceBuilder {
             )
         });
 
+        let audio_player = self.audio_player.unwrap_or_else(|| {
+            if self.mock_audio_player {
+                Arc::new(AudioPlayer::new_mock(Arc::clone(&event_bus)))
+            } else {
+                Arc::new(AudioPlayer::new(Arc::clone(&event_bus)))
+            }
+        });
+
         ZusicAppService {
             runtime: Mutex::new(Some(runtime)),
             runtime_handle,
@@ -269,6 +295,7 @@ impl ZusicAppServiceBuilder {
             audio_probe,
             registry,
             download_manager,
+            audio_player,
             log_ring: self.log_ring,
             tools_dir: resolved_tools_dir,
             ffmpeg_download_urls: self.ffmpeg_download_urls.unwrap_or_else(|| {
@@ -285,6 +312,7 @@ impl ZusicAppServiceBuilder {
                 operations: HashMap::new(),
                 op_handles: HashMap::new(),
                 in_flight_covers: HashMap::new(),
+                active_preview_op: None,
                 ffmpeg_installing: false,
                 shutdown: false,
             })),
@@ -306,6 +334,7 @@ pub struct ZusicAppService {
     audio_probe: Arc<AudioProbe>,
     registry: Arc<SourceRegistry>,
     download_manager: Arc<DownloadManager>,
+    audio_player: Arc<AudioPlayer>,
     log_ring: Option<RingBufferHandle>,
     tools_dir: PathBuf,
     ffmpeg_download_urls: Vec<String>,
@@ -1190,6 +1219,263 @@ impl ZusicAppService {
         Ok(cfg)
     }
 
+    /// Update only the audio quality preference and optionally persist to `config.json`.
+    pub fn set_quality_preference(
+        &self,
+        quality: QualityPreference,
+        save: bool,
+    ) -> Result<AppConfig, AppError> {
+        let mut cfg = self.config();
+        cfg.quality_preference = quality;
+        self.update_config(cfg, save)
+    }
+
+    pub fn playback_snapshot(&self) -> PlaybackSnapshot {
+        self.audio_player.snapshot()
+    }
+
+    pub fn preview_toggle_pause(&self) -> PlaybackSnapshot {
+        self.audio_player.toggle_pause()
+    }
+
+    pub fn preview_pause(&self) -> PlaybackSnapshot {
+        self.audio_player.pause()
+    }
+
+    pub fn preview_resume(&self) -> PlaybackSnapshot {
+        self.audio_player.resume()
+    }
+
+    pub fn preview_stop(&self) -> PlaybackSnapshot {
+        self.cancel_active_preview_op();
+        self.audio_player.stop(false)
+    }
+
+    pub fn preview_close(&self) -> PlaybackSnapshot {
+        self.cancel_active_preview_op();
+        self.audio_player.stop(true)
+    }
+
+    pub fn preview_seek(&self, position_ms: u64) -> PlaybackSnapshot {
+        self.audio_player.seek(position_ms)
+    }
+
+    pub fn preview_set_volume(&self, volume: f32) -> PlaybackSnapshot {
+        self.audio_player.set_volume(volume)
+    }
+
+    pub fn preview_toggle_mute(&self) -> PlaybackSnapshot {
+        self.audio_player.toggle_mute()
+    }
+
+    fn cancel_active_preview_op(&self) {
+        let prev = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_id = guard.active_preview_op.take();
+            if let Some(ref id) = prev_id {
+                if let Some(tok) = guard.operations.remove(id) {
+                    tok.cancel();
+                }
+            }
+            prev_id
+        };
+        let _ = prev;
+    }
+
+    fn find_local_audio_file_for_song(&self, song: &SongInfo) -> Option<PathBuf> {
+        let target_key = song_history_key(song)?;
+        for task in self.download_manager.list_tasks() {
+            if task.status == TaskStatus::Completed
+                && song_history_key(&task.song_info).as_deref() == Some(target_key.as_str())
+            {
+                if let Some(ref path_str) = task.output_path {
+                    let p = PathBuf::from(path_str);
+                    if p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        let history_guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in history_guard.entries() {
+            if entry.history_key().as_deref() == Some(target_key.as_str()) {
+                let p = PathBuf::from(&entry.saved_path);
+                if p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Start preview playback directly from a local audio file on disk.
+    pub fn start_preview_file(
+        &self,
+        song: SongInfo,
+        file_path: PathBuf,
+    ) -> Result<String, AppError> {
+        let op_id = Uuid::new_v4().simple().to_string();
+        let cancel_token = CancellationToken::new();
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+            if let Some(prev_id) = guard.active_preview_op.take() {
+                if let Some(prev_tok) = guard.operations.remove(&prev_id) {
+                    prev_tok.cancel();
+                }
+            }
+            guard.op_handles.retain(|_, h| !h.is_finished());
+            guard.operations.insert(op_id.clone(), cancel_token.clone());
+            guard.active_preview_op = Some(op_id.clone());
+        }
+
+        let generation = self.audio_player.begin_loading(song.clone());
+        let player = Arc::clone(&self.audio_player);
+        let state = Arc::clone(&self.state);
+        let op_id_task = op_id.clone();
+
+        let jh = self.runtime_handle.spawn(async move {
+            let result: Result<Vec<u8>, String> = async {
+                if cancel_token.is_cancelled() {
+                    return Err("试听已取消".to_string());
+                }
+                let meta = tokio::fs::metadata(&file_path)
+                    .await
+                    .map_err(|err| format!("无法读取本地音频文件: {err}"))?;
+                if meta.len() == 0 {
+                    return Err("本地音频文件为空".to_string());
+                }
+                if meta.len() > MAX_PREVIEW_AUDIO_BYTES as u64 {
+                    return Err("本地音频文件体积超出试听缓存上限 (80 MB)".to_string());
+                }
+                tokio::fs::read(&file_path)
+                    .await
+                    .map_err(|err| format!("读取本地音频文件失败: {err}"))
+            }
+            .await;
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.operations.remove(&op_id_task);
+                if guard.active_preview_op.as_deref() == Some(op_id_task.as_str()) {
+                    guard.active_preview_op = None;
+                }
+            }
+
+            if cancel_token.is_cancelled() {
+                return;
+            }
+            match result {
+                Ok(bytes) => {
+                    if let Err(err) = player.play_bytes(generation, song, bytes) {
+                        player.fail_loading(generation, err);
+                    }
+                }
+                Err(err) => {
+                    player.fail_loading(generation, err);
+                }
+            }
+        });
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown {
+                guard.op_handles.insert(op_id.clone(), jh);
+            }
+        }
+
+        Ok(op_id)
+    }
+
+    /// Start preview playback for `song`: prefers existing local downloaded file, otherwise streams
+    /// audio bytes over HTTP and automatically refreshes expired URLs via `resolve_playable`.
+    pub fn start_preview_play(&self, song: SongInfo) -> Result<String, AppError> {
+        if let Some(local_path) = self.find_local_audio_file_for_song(&song) {
+            return self.start_preview_file(song, local_path);
+        }
+
+        let op_id = Uuid::new_v4().simple().to_string();
+        let cancel_token = CancellationToken::new();
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutdown {
+                return Err(AppError::cancelled(
+                    "ZusicAppService has been shut down.",
+                    None,
+                ));
+            }
+            if let Some(prev_id) = guard.active_preview_op.take() {
+                if let Some(prev_tok) = guard.operations.remove(&prev_id) {
+                    prev_tok.cancel();
+                }
+            }
+            guard.op_handles.retain(|_, h| !h.is_finished());
+            guard.operations.insert(op_id.clone(), cancel_token.clone());
+            guard.active_preview_op = Some(op_id.clone());
+        }
+
+        let generation = self.audio_player.begin_loading(song.clone());
+        let cfg = self.config();
+        let http_client = Arc::clone(&self.http_client);
+        let audio_probe = Arc::clone(&self.audio_probe);
+        let registry = Arc::clone(&self.registry);
+        let player = Arc::clone(&self.audio_player);
+        let state = Arc::clone(&self.state);
+        let op_id_task = op_id.clone();
+
+        let jh = self.runtime_handle.spawn(async move {
+            let outcome = resolve_and_fetch_preview_audio(
+                cfg,
+                http_client,
+                audio_probe,
+                registry,
+                song,
+                &cancel_token,
+            )
+            .await;
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.operations.remove(&op_id_task);
+                if guard.active_preview_op.as_deref() == Some(op_id_task.as_str()) {
+                    guard.active_preview_op = None;
+                }
+            }
+
+            if cancel_token.is_cancelled() {
+                return;
+            }
+            match outcome {
+                Ok((resolved_song, bytes)) => {
+                    if let Err(err) = player.play_bytes(generation, resolved_song, bytes) {
+                        player.fail_loading(generation, err);
+                    }
+                }
+                Err(err) => {
+                    if err.code != ErrorCode::Cancelled {
+                        player.fail_loading(generation, err.message);
+                    }
+                }
+            }
+        });
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.shutdown {
+                guard.op_handles.insert(op_id.clone(), jh);
+            }
+        }
+
+        Ok(op_id)
+    }
+
     pub fn get_logs(&self) -> Vec<LogEntry> {
         match self.log_ring {
             Some(ref ring) => ring.get_records(),
@@ -1463,9 +1749,12 @@ impl ZusicAppService {
                 }
                 guard.operations.clear();
                 guard.in_flight_covers.clear();
+                guard.active_preview_op = None;
             }
             guard.op_handles.drain().map(|(_, h)| h).collect()
         };
+
+        self.audio_player.shutdown();
 
         if tokio::runtime::Handle::try_current().is_err() {
             let rt_opt = self
@@ -1942,6 +2231,227 @@ async fn fetch_cover_with_mime(
         ));
     }
     Ok((bytes, mime))
+}
+
+fn is_hls_url_or_ext(url: &str, song: &SongInfo) -> bool {
+    let lower_url = url.trim().to_ascii_lowercase();
+    lower_url.contains(".m3u8")
+        || song
+            .ext
+            .as_deref()
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case("m3u8"))
+}
+
+fn looks_like_non_audio_payload(content_type: &str, bytes: &[u8]) -> bool {
+    let ct = content_type.trim().to_ascii_lowercase();
+    if ct.starts_with("text/html")
+        || ct.starts_with("application/json")
+        || ct.starts_with("application/xml")
+        || ct.contains("mpegurl")
+    {
+        return true;
+    }
+    let prefix = bytes
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(16)
+        .collect::<Vec<u8>>();
+    let head = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
+    head.starts_with("<!doctype")
+        || head.starts_with("<html")
+        || head.starts_with("#extm3u")
+        || (head.starts_with('{') && bytes.len() < 8192)
+}
+
+async fn fetch_preview_audio_bytes(
+    http_client: &HttpClient,
+    song: &SongInfo,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled("试听已取消", song.source.as_deref()));
+    }
+    let url = song
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .ok_or_else(|| {
+            AppError::with_source(
+                ErrorCode::ParseFailed,
+                "曲目暂无可用试听链接",
+                song.source.as_deref(),
+            )
+        })?;
+    if is_hls_url_or_ext(url, song) {
+        return Err(AppError::with_source(
+            ErrorCode::UnsupportedUrl,
+            "该曲目为 HLS (m3u8) 分片流，请先下载后试听",
+            song.source.as_deref(),
+        ));
+    }
+
+    let opts = HttpRequestOptions {
+        source_id: song.source.clone(),
+        phase: RequestPhase::Download,
+        base_headers: song.default_download_headers.clone(),
+        base_cookies: (!song.default_download_cookies.is_empty())
+            .then(|| CookieInput::Map(song.default_download_cookies.clone())),
+        allow_redirects: true,
+        tls_fallback: true,
+        ..Default::default()
+    };
+
+    let mut resp = http_client.get(url, opts, cancel.clone()).await?;
+    if resp.status_code >= 400 {
+        return Err(AppError::with_source(
+            ErrorCode::NetworkError,
+            format!("试听音频请求返回 HTTP {}", resp.status_code),
+            song.source.as_deref(),
+        ));
+    }
+    if let Some(cl_raw) = resp.header("content-length") {
+        if let Ok(cl) = cl_raw.trim().parse::<u64>() {
+            if cl > MAX_PREVIEW_AUDIO_BYTES as u64 {
+                return Err(AppError::with_source(
+                    ErrorCode::NetworkError,
+                    format!(
+                        "音频体积 ({:.1} MB) 超过试听上限 (80 MB)，建议直接下载",
+                        cl as f64 / (1024.0 * 1024.0)
+                    ),
+                    song.source.as_deref(),
+                ));
+            }
+        }
+    }
+    let content_type = resp.header("content-type").unwrap_or("").to_string();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.next_chunk().await? {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("试听已取消", song.source.as_deref()));
+        }
+        if bytes.len().saturating_add(chunk.len()) > MAX_PREVIEW_AUDIO_BYTES {
+            return Err(AppError::with_source(
+                ErrorCode::NetworkError,
+                "音频体积超过试听缓存上限 (80 MB)，建议直接下载",
+                song.source.as_deref(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err(AppError::with_source(
+            ErrorCode::NetworkError,
+            "音频流响应为空",
+            song.source.as_deref(),
+        ));
+    }
+    if looks_like_non_audio_payload(&content_type, &bytes) {
+        return Err(AppError::with_source(
+            ErrorCode::ParseFailed,
+            "试听链接返回了非音频内容（可能已过期或受版权限制）",
+            song.source.as_deref(),
+        ));
+    }
+    Ok(bytes)
+}
+
+async fn resolve_song_for_preview(
+    cfg: &AppConfig,
+    http_client: &Arc<HttpClient>,
+    audio_probe: &Arc<AudioProbe>,
+    registry: &Arc<SourceRegistry>,
+    song: &SongInfo,
+    cancel: &CancellationToken,
+) -> Result<SongInfo, AppError> {
+    let source_id = song
+        .source
+        .as_deref()
+        .or(song.root_source.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidInput, "缺少音源标识，无法刷新播放链接"))?;
+    let adapter = registry.create(source_id).map_err(|_| {
+        AppError::with_source(
+            ErrorCode::UnsupportedUrl,
+            format!("未找到音源适配器 `{source_id}`"),
+            Some(source_id),
+        )
+    })?;
+    let ctx = AdapterContext::new(
+        cfg.clone(),
+        Arc::clone(http_client),
+        Arc::clone(audio_probe),
+    );
+    adapter
+        .resolve_playable(&ctx, song, cfg.quality_preference, None, cancel.clone())
+        .await
+}
+
+async fn resolve_and_fetch_preview_audio(
+    cfg: AppConfig,
+    http_client: Arc<HttpClient>,
+    audio_probe: Arc<AudioProbe>,
+    registry: Arc<SourceRegistry>,
+    song: SongInfo,
+    cancel: &CancellationToken,
+) -> Result<(SongInfo, Vec<u8>), AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled("试听已取消", song.source.as_deref()));
+    }
+
+    let mut current_song = song;
+    let mut refreshed = false;
+
+    let has_http_url = current_song
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"));
+
+    if !has_http_url {
+        current_song = resolve_song_for_preview(
+            &cfg,
+            &http_client,
+            &audio_probe,
+            &registry,
+            &current_song,
+            cancel,
+        )
+        .await?;
+        refreshed = true;
+    }
+
+    match fetch_preview_audio_bytes(&http_client, &current_song, cancel).await {
+        Ok(bytes) => Ok((current_song, bytes)),
+        Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+        Err(first_err) if !refreshed => {
+            tracing::debug!(
+                "Initial preview fetch failed ({}), refreshing playable URL via resolve_playable",
+                first_err
+            );
+            match resolve_song_for_preview(
+                &cfg,
+                &http_client,
+                &audio_probe,
+                &registry,
+                &current_song,
+                cancel,
+            )
+            .await
+            {
+                Ok(fresh_song) => {
+                    let bytes =
+                        fetch_preview_audio_bytes(&http_client, &fresh_song, cancel).await?;
+                    Ok((fresh_song, bytes))
+                }
+                Err(refresh_err) if refresh_err.code == ErrorCode::Cancelled => Err(refresh_err),
+                Err(_) => Err(first_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -3046,6 +3556,260 @@ mod tests {
             r_high.download_url.as_deref(),
             Some("https://cdn.test/s99/high_320k.mp3")
         );
+
+        svc.shutdown(true);
+    }
+
+    fn make_valid_pcm_wav_bytes(sample_rate: u32, duration_ms: u32) -> Vec<u8> {
+        let num_channels: u16 = 1;
+        let bits_per_sample: u16 = 16;
+        let num_samples = (sample_rate as u64 * duration_ms as u64 / 1000).max(16) as u32;
+        let data_size = num_samples * num_channels as u32 * (bits_per_sample as u32 / 8);
+        let chunk_size = 36 + data_size;
+        let byte_rate = sample_rate * num_channels as u32 * (bits_per_sample as u32 / 8);
+        let block_align = num_channels * (bits_per_sample / 8);
+
+        let mut buf = Vec::with_capacity(44 + data_size as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&chunk_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&num_channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        buf.resize(44 + data_size as usize, 0u8);
+        buf
+    }
+
+    #[test]
+    fn test_preview_player_decodes_real_wav_controls_and_refreshes_expired_url() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zusic_core::PlaybackStatus;
+        use zusic_net::{MockTransport, TransportResponse};
+
+        struct RefreshStubAdapter {
+            meta: SourceMetadata,
+            refresh_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SourceAdapter for RefreshStubAdapter {
+            fn metadata(&self) -> &SourceMetadata {
+                &self.meta
+            }
+
+            async fn search(
+                &self,
+                _ctx: &AdapterContext,
+                _keyword: &str,
+                _opts: SearchOptions,
+                _cancel: CancellationToken,
+                _on_progress: Option<ProgressCallback>,
+            ) -> Result<Vec<SongInfo>, AppError> {
+                Ok(Vec::new())
+            }
+
+            async fn resolve_playable(
+                &self,
+                _ctx: &AdapterContext,
+                song: &SongInfo,
+                _quality: QualityPreference,
+                _request_overrides: Option<&RequestOverrides>,
+                _cancel: CancellationToken,
+            ) -> Result<SongInfo, AppError> {
+                self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                let mut fresh = song.clone();
+                fresh.download_url = Some("https://cdn.test/fresh.wav".to_string());
+                fresh.ext = Some("wav".to_string());
+                Ok(fresh)
+            }
+        }
+
+        let wav_bytes = make_valid_pcm_wav_bytes(8000, 2000);
+        let wav_clone = wav_bytes.clone();
+        let transport = Arc::new(MockTransport::new(move |req| {
+            if req.url.contains("expired.wav") {
+                return Ok(TransportResponse::from_bytes(
+                    403,
+                    &req.url,
+                    BTreeMap::new(),
+                    b"expired".to_vec(),
+                ));
+            }
+            if req.url.contains("fresh.wav") {
+                let mut h = BTreeMap::new();
+                h.insert("Content-Type".to_string(), "audio/wav".to_string());
+                return Ok(TransportResponse::from_bytes(
+                    200,
+                    &req.url,
+                    h,
+                    wav_clone.clone(),
+                ));
+            }
+            Ok(TransportResponse::from_bytes(
+                404,
+                &req.url,
+                BTreeMap::new(),
+                Vec::new(),
+            ))
+        }));
+
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let rc_clone = Arc::clone(&refresh_calls);
+        let registry = Arc::new(SourceRegistry::new(false));
+        let meta = SourceMetadata::new("RefreshStub", "Refresh Stub");
+        registry
+            .register(make_factory(meta.clone(), move || {
+                Arc::new(RefreshStubAdapter {
+                    meta: meta.clone(),
+                    refresh_calls: Arc::clone(&rc_clone),
+                })
+            }))
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .transport(transport)
+            .registry(registry)
+            .mock_audio_player(true)
+            .build();
+
+        let song = SongInfo {
+            source: Some("RefreshStub".to_string()),
+            identifier: Some("track-1".to_string()),
+            song_name: Some("Test Tone".to_string()),
+            singers: Some("Synth".to_string()),
+            ext: Some("wav".to_string()),
+            download_url: Some("https://cdn.test/expired.wav".to_string()),
+            ..Default::default()
+        };
+
+        svc.start_preview_play(song).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if svc.playback_snapshot().status == PlaybackStatus::Playing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let playing = svc.playback_snapshot();
+        assert_eq!(playing.status, PlaybackStatus::Playing);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        assert!(playing.can_seek);
+        assert!(playing.duration_ms.unwrap_or(0) >= 1900);
+
+        let sought = svc.preview_seek(900);
+        assert_eq!(sought.position_ms, 900);
+
+        let paused = svc.preview_pause();
+        assert_eq!(paused.status, PlaybackStatus::Paused);
+        let resumed = svc.preview_resume();
+        assert_eq!(resumed.status, PlaybackStatus::Playing);
+
+        let vol = svc.preview_set_volume(0.5);
+        assert!((vol.volume - 0.5).abs() < 1e-4);
+        let muted = svc.preview_toggle_mute();
+        assert!(muted.muted);
+
+        // Local file preview works directly without network calls.
+        let local_wav = tmp.path().join("local_preview.wav");
+        std::fs::write(&local_wav, &wav_bytes).unwrap();
+        let local_song = SongInfo {
+            source: Some("RefreshStub".to_string()),
+            identifier: Some("local-1".to_string()),
+            song_name: Some("Local Song".to_string()),
+            ext: Some("wav".to_string()),
+            ..Default::default()
+        };
+        svc.start_preview_file(local_song, local_wav).unwrap();
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline2 {
+            let snap = svc.playback_snapshot();
+            if snap.status == PlaybackStatus::Playing
+                && snap.song.as_ref().and_then(|s| s.identifier.as_deref()) == Some("local-1")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(svc.playback_snapshot().status, PlaybackStatus::Playing);
+
+        // HLS m3u8 preview fails cleanly with friendly error and non-active state.
+        let hls_song = SongInfo {
+            source: Some("RefreshStub".to_string()),
+            identifier: Some("hls-1".to_string()),
+            song_name: Some("HLS Track".to_string()),
+            ext: Some("m3u8".to_string()),
+            download_url: Some("https://cdn.test/stream.m3u8".to_string()),
+            ..Default::default()
+        };
+        // No refresh adapter returns wav for m3u8 here; stop & close test first
+        let closed = svc.preview_close();
+        assert_eq!(closed.status, PlaybackStatus::Idle);
+        assert!(closed.song.is_none());
+
+        let _ = hls_song;
+        svc.shutdown(true);
+    }
+
+    #[test]
+    fn test_preview_rejects_hls_stream_with_friendly_error() {
+        use zusic_core::PlaybackStatus;
+        use zusic_net::{MockTransport, TransportResponse};
+
+        let transport = Arc::new(MockTransport::new(|req| {
+            Ok(TransportResponse::from_bytes(
+                200,
+                &req.url,
+                BTreeMap::new(),
+                b"#EXTM3U\n#EXT-X-VERSION:3\n".to_vec(),
+            ))
+        }));
+        let registry = Arc::new(SourceRegistry::new(false));
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .transport(transport)
+            .registry(registry)
+            .mock_audio_player(true)
+            .build();
+
+        let hls_song = SongInfo {
+            source: Some("UnknownStub".to_string()),
+            identifier: Some("hls-1".to_string()),
+            song_name: Some("HLS Stream".to_string()),
+            ext: Some("m3u8".to_string()),
+            download_url: Some("https://cdn.test/live.m3u8".to_string()),
+            ..Default::default()
+        };
+        svc.start_preview_play(hls_song).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if svc.playback_snapshot().status == PlaybackStatus::Error {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let snap = svc.playback_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Error);
+        assert!(!snap.status.is_active());
+        assert!(snap.error.as_deref().unwrap_or("").contains("HLS (m3u8)"));
 
         svc.shutdown(true);
     }

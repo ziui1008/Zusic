@@ -1,8 +1,13 @@
 //! Headless `ZusicAppService` facade, Tokio runtime lifecycle, and domain re-exports for GUI/tests.
 
+pub mod player;
 pub mod service;
 
-pub use zusic_core::{DependencyItem, DependencyStatus, EnvironmentReport};
+pub use player::{probe_audio_bytes, AudioPlayer};
+pub use zusic_core::{
+    active_lrc_index, format_duration_ms, parse_lrc, DependencyItem, DependencyStatus,
+    EnvironmentReport, LrcLine, PlaybackSnapshot, PlaybackStatus,
+};
 pub use zusic_download::DownloadManager;
 pub use zusic_net::{
     clean_lrc, cookies2dict, cookies2string, legalize_string, AudioProbe, HttpClient,

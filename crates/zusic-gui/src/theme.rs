@@ -508,3 +508,11 @@ pub fn env_stage_zh(stage: &str) -> &str {
         _ => stage,
     }
 }
+
+pub fn quality_preference_zh(quality: zusic_core::QualityPreference) -> &'static str {
+    match quality {
+        zusic_core::QualityPreference::LosslessFirst => "无损优先",
+        zusic_core::QualityPreference::High320k => "320k 高品",
+        zusic_core::QualityPreference::Standard => "标准音质",
+    }
+}

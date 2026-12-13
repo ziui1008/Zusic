@@ -1419,3 +1419,128 @@ fn test_gui_paused_task_is_idle_and_history_cache_syncs() {
 
     app.shutdown();
 }
+
+#[test]
+fn test_gui_preview_player_bar_lrc_sync_quality_pref_and_zero_hz_on_pause() {
+    use zusic_core::{PlaybackStatus, QualityPreference};
+
+    // Build a valid 3-second PCM WAV payload so real rodio/symphonia decoding runs in CI.
+    let sample_rate: u32 = 8000;
+    let num_samples: u32 = sample_rate * 3;
+    let data_size: u32 = num_samples * 2;
+    let mut wav = Vec::with_capacity(44 + data_size as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_size.to_le_bytes());
+    wav.resize(44 + data_size as usize, 0u8);
+
+    let wav_clone = wav.clone();
+    let transport = Arc::new(MockTransport::new(move |req| {
+        let mut h = BTreeMap::new();
+        h.insert("Content-Type".to_string(), "audio/wav".to_string());
+        Ok(TransportResponse::from_bytes(
+            200,
+            &req.url,
+            h,
+            wav_clone.clone(),
+        ))
+    }));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                auto_supplement_tags: false,
+                ..Default::default()
+            })
+            .config_path(&cfg_path)
+            .transport(transport)
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    // Quality preference selector syncs GuiApp, SettingsTab, and persists to config.json.
+    assert_eq!(app.quality_preference, QualityPreference::LosslessFirst);
+    app.set_quality_preference(QualityPreference::High320k);
+    assert_eq!(app.quality_preference, QualityPreference::High320k);
+    assert_eq!(
+        app.settings_tab.quality_preference,
+        QualityPreference::High320k
+    );
+    assert_eq!(
+        AppConfig::load(Some(&cfg_path)).quality_preference,
+        QualityPreference::High320k
+    );
+
+    // Start preview playback with LRC lyrics.
+    let mut song = make_song(
+        "NeteaseMusicClient",
+        "LRC Demo",
+        "lrc-1",
+        "https://cdn.test/demo.wav",
+    );
+    song.ext = Some("wav".to_string());
+    song.lyric =
+        Some("[00:00.20]First lyric\n[00:01.20]Second lyric\n[00:02.20]Third lyric".into());
+    app.search_tab
+        .set_results(vec![song.clone()], "demo".to_string());
+    app.search_tab.select_row(0, &app.service);
+    app.start_preview_song(song);
+
+    let reached_playing = pump_until(
+        &mut app,
+        |a| a.player_bar.snapshot.status == PlaybackStatus::Playing,
+        Duration::from_secs(5),
+    );
+    assert!(reached_playing, "Preview player should enter Playing state");
+    // Drain any leftover queued events before inspecting steady-state repaint hint.
+    let _ = app.pump_events();
+    assert!(app.has_active_async_work());
+    assert_eq!(app.next_repaint_hint(), Some(Duration::from_millis(150)));
+
+    // Seek moves active synchronized LRC line accurately.
+    app.seek_preview(1_500);
+    let _ = app.pump_events();
+    let active_line = app.player_bar.active_lrc_line().expect("active lrc line");
+    assert_eq!(active_line.0, 1);
+    assert_eq!(active_line.1.text, "Second lyric");
+
+    // Headless render of mini player bar, synced lyrics window, and SearchTab inspector succeeds.
+    app.player_bar.lyrics_panel_open = true;
+    let egui_ctx = egui::Context::default();
+    let _ = egui_ctx.run(egui::RawInput::default(), |ctx| {
+        app.player_bar.show_bottom_bar(ctx, &app.service);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = app
+                .search_tab
+                .ui_with_player(ui, &app.service, Some(&app.player_bar));
+        });
+        app.player_bar.show_lyrics_window(ctx, &app.service);
+    });
+
+    // Pausing preview immediately drops GUI back to strict 0 Hz idle repaint.
+    app.toggle_preview_pause();
+    let _ = app.pump_events();
+    assert_eq!(app.player_bar.snapshot.status, PlaybackStatus::Paused);
+    assert!(!app.has_active_async_work());
+    assert_eq!(app.next_repaint_hint(), None);
+
+    app.shutdown();
+}
