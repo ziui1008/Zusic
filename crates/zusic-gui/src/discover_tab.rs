@@ -86,6 +86,10 @@ impl DiscoverTab {
         if !force_refresh && self.loaded_key.as_ref() == Some(&key) && !self.tracks.is_empty() {
             return;
         }
+        if self.loaded_key.as_ref() != Some(&key) {
+            self.tracks.clear();
+            self.loaded_key = None;
+        }
         self.loading = true;
         self.error_message = None;
         let ctx_c = ctx.clone();
@@ -97,6 +101,7 @@ impl DiscoverTab {
             Some(Arc::new(move || ctx_c.request_repaint())),
         );
         self.pending_rx = Some(rx);
+        self.poll_pending();
     }
 
     pub fn poll_pending(&mut self) -> bool {
@@ -327,46 +332,63 @@ impl DiscoverTab {
             return action;
         }
 
-        // Column header
+        // Column header (exact fixed-width zero-gap columns aligned with virtualized rows)
         let total_w = ui.available_width().max(520.0);
-        let rank_w = 40.0_f32;
-        let dur_w = 64.0_f32;
-        let ops_w = 128.0_f32;
-        let rem_w = (total_w - rank_w - dur_w - ops_w - 32.0).max(240.0);
+        let rank_w = 44.0_f32;
+        let dur_w = 72.0_f32;
+        let ops_w = 132.0_f32;
+        let rem_w = (total_w - rank_w - dur_w - ops_w - 12.0).max(240.0);
         let title_w = (rem_w * 0.44).max(120.0);
         let artist_w = (rem_w * 0.28).max(80.0);
         let album_w = (rem_w - title_w - artist_w).max(80.0);
 
         let cell_layout = egui::Layout::left_to_right(egui::Align::Center);
-        let hdr_h = 22.0_f32;
+        let rank_layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
+        let hdr_h = 24.0_f32;
         ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            fixed_column_cell(ui, rank_w, hdr_h, cell_layout, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            fixed_column_cell(ui, rank_w, hdr_h, rank_layout, |ui| {
                 ui.label(RichText::new("#").size(11.5).color(t.text_muted));
             });
             fixed_column_cell(ui, title_w, hdr_h, cell_layout, |ui| {
+                ui.add_space(6.0);
                 ui.label(RichText::new("歌曲").size(11.5).color(t.text_muted));
             });
             fixed_column_cell(ui, artist_w, hdr_h, cell_layout, |ui| {
+                ui.add_space(6.0);
                 ui.label(RichText::new("歌手").size(11.5).color(t.text_muted));
             });
             fixed_column_cell(ui, album_w, hdr_h, cell_layout, |ui| {
+                ui.add_space(6.0);
                 ui.label(RichText::new("专辑").size(11.5).color(t.text_muted));
             });
             fixed_column_cell(ui, dur_w, hdr_h, cell_layout, |ui| {
+                ui.add_space(6.0);
                 ui.label(RichText::new("时长").size(11.5).color(t.text_muted));
             });
-            ui.label(RichText::new("操作").size(11.5).color(t.text_muted));
+            fixed_column_cell(ui, ops_w, hdr_h, cell_layout, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("操作").size(11.5).color(t.text_muted));
+            });
         });
-        ui.separator();
+        let (sep_rect, _) = ui.allocate_exact_size(vec2(total_w, 1.0), Sense::hover());
+        ui.painter()
+            .rect_filled(sep_rect, CornerRadius::ZERO, t.divider);
+        ui.add_space(4.0);
 
         let row_h = 44.0_f32;
-        let cell_h = row_h - 10.0;
+        let list_h = ui.available_height().max(140.0);
         let spectrum_bands = player.map(|p| p.snapshot.spectrum).unwrap_or([0.0; 16]);
         egui::ScrollArea::vertical()
-            .id_salt("discover_chart_tracks_scroll")
+            .id_salt((
+                "discover_chart_tracks_scroll",
+                self.selected_source.as_str(),
+                self.selected_kind,
+            ))
+            .max_height(list_h)
             .auto_shrink([false, false])
             .show_rows(ui, row_h, self.tracks.len(), |ui, row_range| {
+                ui.set_width(ui.available_width());
                 for idx in row_range {
                     let Some(song) = self.tracks.get(idx) else {
                         continue;
@@ -379,22 +401,36 @@ impl DiscoverTab {
                     let is_loading_song = is_same
                         && player.is_some_and(|p| p.snapshot.status == PlaybackStatus::Loading);
 
-                    let row_bg = if is_same {
-                        t.accent_soft
-                    } else if idx % 2 == 1 {
-                        t.row_alt
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let row_frame = egui::Frame::NONE
-                        .fill(row_bg)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(6, 4));
-                    let resp = row_frame.show(ui, |ui| {
-                        ui.set_min_height(cell_h);
-                        ui.horizontal_centered(|ui| {
-                            fixed_column_cell(ui, rank_w, cell_h, cell_layout, |ui| {
-                                if is_playing {
+                    ui.push_id(("disc_row", idx), |ui| {
+                        let (row_rect, row_resp) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                        let hovered = ui.rect_contains_pointer(row_rect);
+
+                        if ui.is_rect_visible(row_rect) {
+                            let row_bg = if is_same {
+                                t.accent_soft
+                            } else if hovered {
+                                t.row_hover
+                            } else if idx % 2 == 1 {
+                                t.row_alt
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if row_bg != Color32::TRANSPARENT {
+                                ui.painter()
+                                    .rect_filled(row_rect, CornerRadius::same(8), row_bg);
+                            }
+
+                            let mut rui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("disc_row_inner", idx))
+                                    .max_rect(row_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            rui.spacing_mut().item_spacing.x = 0.0;
+
+                            fixed_column_cell(&mut rui, rank_w, row_h, rank_layout, |ui| {
+                                if is_same {
                                     let (eq_r, _) =
                                         ui.allocate_exact_size(vec2(18.0, 16.0), Sense::hover());
                                     paint_dancing_eq_bars(
@@ -402,7 +438,7 @@ impl DiscoverTab {
                                         eq_r,
                                         &spectrum_bands,
                                         t.accent,
-                                        true,
+                                        is_playing,
                                     );
                                 } else {
                                     let rank_color = match idx {
@@ -413,6 +449,7 @@ impl DiscoverTab {
                                     };
                                     ui.label(
                                         RichText::new(format!("{:02}", idx + 1))
+                                            .monospace()
                                             .size(12.5)
                                             .strong()
                                             .color(rank_color),
@@ -420,25 +457,27 @@ impl DiscoverTab {
                                 }
                             });
 
-                            fixed_column_cell(ui, title_w, cell_h, cell_layout, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    let name = song.song_name.as_deref().unwrap_or("未知歌曲");
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(name).size(13.0).strong().color(
-                                                if is_same { t.accent } else { t.text_primary },
-                                            ),
-                                        )
-                                        .truncate(),
-                                    );
-                                    if is_dl {
-                                        micro_badge(ui, "已下载", t.success, t.success_soft);
-                                    }
-                                });
+                            fixed_column_cell(&mut rui, title_w, row_h, cell_layout, |ui| {
+                                ui.add_space(6.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let name = song.song_name.as_deref().unwrap_or("未知歌曲");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(name).size(13.0).strong().color(if is_same {
+                                            t.accent
+                                        } else {
+                                            t.text_primary
+                                        }),
+                                    )
+                                    .truncate(),
+                                );
+                                if is_dl {
+                                    micro_badge(ui, "已下载", t.success, t.success_soft);
+                                }
                             });
 
-                            fixed_column_cell(ui, artist_w, cell_h, cell_layout, |ui| {
+                            fixed_column_cell(&mut rui, artist_w, row_h, cell_layout, |ui| {
+                                ui.add_space(6.0);
                                 let artist = song.singers.as_deref().unwrap_or("未知歌手");
                                 ui.add(
                                     egui::Label::new(
@@ -448,7 +487,8 @@ impl DiscoverTab {
                                 );
                             });
 
-                            fixed_column_cell(ui, album_w, cell_h, cell_layout, |ui| {
+                            fixed_column_cell(&mut rui, album_w, row_h, cell_layout, |ui| {
+                                ui.add_space(6.0);
                                 let album = clean_album_display(song.album.as_deref());
                                 ui.add(
                                     egui::Label::new(
@@ -458,12 +498,19 @@ impl DiscoverTab {
                                 );
                             });
 
-                            fixed_column_cell(ui, dur_w, cell_h, cell_layout, |ui| {
+                            fixed_column_cell(&mut rui, dur_w, row_h, cell_layout, |ui| {
+                                ui.add_space(6.0);
                                 let dur = song.duration.as_deref().unwrap_or("--:--");
-                                ui.label(RichText::new(dur).size(12.0).color(t.text_muted));
+                                ui.label(
+                                    RichText::new(dur)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
                             });
 
-                            ui.horizontal(|ui| {
+                            fixed_column_cell(&mut rui, ops_w, row_h, cell_layout, |ui| {
+                                ui.add_space(4.0);
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 let play_icon = if is_playing { Icon::Pause } else { Icon::Play };
                                 if icon_button(
@@ -527,20 +574,15 @@ impl DiscoverTab {
                                     };
                                 }
                             });
-                        });
-                    });
+                        }
 
-                    let row_interact = ui.interact(
-                        resp.response.rect,
-                        ui.id().with(("disc_row", idx)),
-                        Sense::click(),
-                    );
-                    if row_interact.double_clicked() {
-                        action = DiscoverTabAction::PlayFromQueue {
-                            queue: self.tracks.clone(),
-                            song: song.clone(),
-                        };
-                    }
+                        if row_resp.double_clicked() {
+                            action = DiscoverTabAction::PlayFromQueue {
+                                queue: self.tracks.clone(),
+                                song: song.clone(),
+                            };
+                        }
+                    });
                 }
             });
 

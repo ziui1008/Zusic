@@ -5,6 +5,11 @@ All notable changes to **Zusic** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-18
+
+### Fixed
+- **Discover Charts Tab Virtual Row Layout & Column Alignment (`zusic-gui`)**: Replaced the unbounded `Frame::show` + `ui.horizontal_centered` row wrapper inside `ScrollArea::show_rows` (which expanded Row 01 to fill the entire scroll viewport and pushed subsequent chart tracks off-screen) with exact `44px` `allocate_exact_size` rows and zero-gap `fixed_column_cell` columns across all 6 columns (`#`, `歌曲`, `歌手`, `专辑`, `时长`, `操作`); moved row click allocation ahead of child buttons so action buttons are never shadowed, added row hover highlight and static paused EQ indicator, keyed scroll state on `(source, chart_kind)` to reset to rank `01` when switching charts, cleared stale tracks on uncached chart switches (with instant same-frame cache hits), and added a headless `egui` multi-row geometry & `0 Hz` idle regression test.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added

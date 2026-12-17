@@ -2805,3 +2805,123 @@ fn test_v075_v080_discover_bilingual_lyrics_playlist_io_and_phase3_settings() {
 
     app.shutdown();
 }
+
+#[test]
+fn discover_tab_renders_compact_multi_row_list_without_vertical_explosion() {
+    use std::collections::HashMap;
+
+    fn collect_text_positions(shape: &egui::Shape, out: &mut HashMap<String, Vec<(f32, f32)>>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.entry(t.galley.text().to_string())
+                    .or_default()
+                    .push((t.pos.x, t.pos.y));
+            }
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_positions(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let service = Arc::new(
+        ZusicAppService::builder()
+            .config_path(&cfg_path)
+            .config(AppConfig {
+                work_dir: tmp.path().join("out").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .mock_audio_player(true)
+            .env_search_exe_dir(false)
+            .env_search_system_path(false)
+            .env_verify_exec(false)
+            .build(),
+    );
+    let mut app = GuiApp::new_headless(Arc::clone(&service));
+
+    app.discover_tab.tracks = (1..=20)
+        .map(|i| SongInfo {
+            source: Some("NeteaseMusicClient".to_string()),
+            identifier: Some(format!("chart_id_{i}")),
+            song_name: Some(format!("榜单热曲 {i}")),
+            singers: Some(format!("歌手 {i}")),
+            album: Some(format!("专辑 {i}")),
+            duration_s: Some(200 + i as u64),
+            duration: Some(format!("00:03:{:02}", 20 + i)),
+            ..Default::default()
+        })
+        .collect();
+
+    let ctx = egui::Context::default();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 640.0));
+
+    // Advance several frames so ScrollArea measurements and scrollbar fade settle cleanly.
+    let mut out = None;
+    for frame in 0..4 {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            time: Some(frame as f64 * 0.5),
+            ..Default::default()
+        };
+        out = Some(ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = app.discover_tab.ui(
+                    ui,
+                    &app.service,
+                    &app.favorite_keys_cache,
+                    &app.search_tab.downloaded_keys,
+                    Some(&app.player_bar),
+                );
+            });
+        }));
+    }
+    let out = out.unwrap();
+
+    let mut positions: HashMap<String, Vec<(f32, f32)>> = HashMap::new();
+    for clipped in &out.shapes {
+        collect_text_positions(&clipped.shape, &mut positions);
+    }
+
+    // Verify multiple consecutive rows render visibly inside the 640px viewport (not 1 giant row)
+    let mut rank_ys = Vec::new();
+    for rank in 1..=6 {
+        let label = format!("{rank:02}");
+        let coords = positions.get(&label).unwrap_or_else(|| {
+            panic!("expected discover row rank `{label}` to be rendered in viewport")
+        });
+        rank_ys.push(coords[0].1);
+    }
+
+    // Row 01 must start cleanly below the switcher card + header, not vertically centered mid-screen
+    assert!(
+        rank_ys[0] < 240.0,
+        "row 01 y={} was pushed too far down (possible vertical centering explosion)",
+        rank_ys[0]
+    );
+
+    // Consecutive row stride must match ~44px row_h + vertical item_spacing
+    for pair in rank_ys.windows(2) {
+        let dy = pair[1] - pair[0];
+        assert!(
+            (40.0..=56.0).contains(&dy),
+            "unexpected vertical stride between consecutive discover rows: dy={dy} (ys={rank_ys:?})"
+        );
+    }
+
+    // Verify 0 Hz idle repaint contract is preserved
+    let repaint_delay = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .unwrap_or_default();
+    assert!(
+        !repaint_delay.is_zero(),
+        "discover tab should stay 0 Hz idle when not animating, got repaint_delay={repaint_delay:?}"
+    );
+
+    app.shutdown();
+}
